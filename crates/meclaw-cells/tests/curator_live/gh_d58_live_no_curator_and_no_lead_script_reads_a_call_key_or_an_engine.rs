@@ -30,7 +30,7 @@ use meclaw_core::serde_json::{self as sj, Value, json};
 
 /// The literal sites that stay: `(cell, literal, a piece of the line)`. All
 /// are the column `call_id` of a ledger table (the id of one model call).
-const KEPT: [(&str, &str, &str); 14] = [
+const KEPT: [(&str, &str, &str); 20] = [
     (
         "curator/policy",
         "call_id",
@@ -100,10 +100,34 @@ const KEPT: [(&str, &str, &str); 14] = [
         "call_id",
         "sel(\"calls\", [\"turn_id\"], {\"call_id\": call})",
     ),
+    // GH #1672: the REPL core of GH #1668 sits verbatim in
+    // ./policy; its `call_id` is the id of a call a script makes, never the
+    // voice's call -- two sites in the block, one in the code lane (where
+    // the script's calls are settled, step 2).
+    (
+        "curator/policy",
+        "call_id",
+        "res = self._resume_now(st, res[\"calls\"][0][\"call_id\"], stale)",
+    ),
+    ("curator/policy", "call_id", "\"call_id\": cid,"),
+    ("curator/policy", "call_id", "cid = str(c.get(\"call_id\"))"),
     (
         "curator/reader",
         "call_id",
         "SNAP_COLS = [\"seq\", \"call_id\", \"session_id\"",
+    ),
+    // GH #1659 (wandtraeger): the porter names what makes a row of the three
+    // tables THE SAME row when a wall travels -- the column, never a session.
+    ("curator/porter", "call_id", "\"calls\": [\"call_id\"],"),
+    (
+        "curator/porter",
+        "call_id",
+        "\"call_blocks\": [\"call_id\", \"pos\"],",
+    ),
+    (
+        "curator/porter",
+        "call_id",
+        "\"snapshots\": [\"seq\", \"call_id\"]}",
     ),
 ];
 

@@ -456,6 +456,49 @@ async fn recv_lane(rx: &mut mpsc::Receiver<Message>, route: &str) -> Option<Mess
     None
 }
 
+/// The message log around the collector, the brain and the curator's push,
+/// oldest first, one line per row -- what a count assertion names when a
+/// provider call too many arrived.
+async fn trace_of(h: &ColonyHandle) -> Vec<String> {
+    let mut rows = h
+        .read_log(meclaw_colony::api_dto::MessageLogFilter::default())
+        .await;
+    rows.reverse();
+    let watched = ["/talky/collector", "/talky/brain", "/talky/curator/push"];
+    rows.into_iter()
+        .filter(|r| {
+            watched
+                .iter()
+                .any(|p| r.to_path.contains(p) || r.from_path.contains(p))
+        })
+        .map(|r| {
+            let hd: Value = meclaw_core::serde_json::from_str(&r.headers_json).unwrap_or_default();
+            let s = |v: &Value| {
+                v.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string())
+            };
+            format!(
+                "{} {} <- {} {} -> {} route={} phase={} col_phase={} op={} turn={} gate={}",
+                r.created_at,
+                &r.id[r.id.len().saturating_sub(6)..],
+                r.parent_message_id
+                    .as_deref()
+                    .map(|p| &p[p.len().saturating_sub(6)..])
+                    .unwrap_or("-"),
+                r.from_path,
+                r.to_path,
+                s(&hd["hop"]["route"]),
+                s(&hd["hop"]["phase"]),
+                s(&hd["context"]["col_phase"]),
+                s(&hd["hop"]["operation"]),
+                s(&hd["context"]["turn_id"]),
+                s(&hd["context"]["col_gate"]),
+            )
+        })
+        .collect()
+}
+
 // ═══════════════════════════════════════════════════════════════════════ pins
 
 /// The whole point of the composite: one turn runs through keeper, collector,
@@ -628,10 +671,33 @@ async fn a_close_leaves_on_the_write_port_and_costs_one_note_off_the_brain() {
     h.send(turn("still there?")).await;
     recv_bounded(&mut sink_rx).await.expect("the second answer");
     let reqs = mock.recorded_requests().await;
+    // Which call is the extra one, when there is one: the title and the head
+    // of the first and the last message of every recorded request.
+    let calls: Vec<String> = reqs
+        .iter()
+        .map(|r| {
+            let msgs = r.messages().cloned().unwrap_or_default();
+            let head = |m: Option<&Value>| -> String {
+                let s = m.map(|m| m["content"].to_string()).unwrap_or_default();
+                s.chars().take(160).collect()
+            };
+            format!(
+                "title={:?} first={} last={}",
+                r.headers.get("x-title").cloned().unwrap_or_default(),
+                head(msgs.first()),
+                head(msgs.last())
+            )
+        })
+        .collect();
     assert_eq!(
         reqs.len(),
         3,
-        "the second turn is the third provider call -- the close added the note alone"
+        "the second turn is the third provider call -- the close added the note alone: {calls:#?}\n{:#?}",
+        if reqs.len() == 3 {
+            Vec::new()
+        } else {
+            trace_of(&h).await
+        }
     );
     let msgs = reqs[2].messages().expect("wire messages");
     let sys_text = msgs
@@ -745,6 +811,7 @@ else:
 /// edge); this one asks whether they are wired to each other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tool_round_without_its_call_is_answered_by_the_brain() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     // The two quick answers differ, so the reply exit tells the bridge from
     // the prose of the required call (delta review G m-2). Which request the
     // one quick cell answers first is not fixed, so the test asks for exactly

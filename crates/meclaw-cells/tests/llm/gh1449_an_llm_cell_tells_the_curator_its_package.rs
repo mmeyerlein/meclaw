@@ -106,6 +106,7 @@ const PACKAGE: &str = r#"{"model": "test/m2", "input_soft": 90000, "input_hard":
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_push_is_answered_with_one_package_line() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let td = TempDir::new().unwrap();
     let (mut c, mut db) = cell(&td, "http://127.0.0.1:9/v1", true);
     let package: Value = meclaw_core::serde_json::from_str(PACKAGE).unwrap();
@@ -157,6 +158,7 @@ async fn a_push_is_answered_with_one_package_line() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reset_and_the_empty_question_are_answered_too_a_turn_never() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let mock = MockOpenAI::start(vec![canned_chat_completion("hi back", "stop")]).await;
     let td = TempDir::new().unwrap();
     let (mut c, mut db) = cell(&td, &format!("{}/v1", mock.base_url), true);
@@ -513,6 +515,7 @@ fn build_tree(td: &TempDir, base_url: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_push_reaches_the_curators_catalog_lane_before_any_call() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !shipped() {
         return;
     }

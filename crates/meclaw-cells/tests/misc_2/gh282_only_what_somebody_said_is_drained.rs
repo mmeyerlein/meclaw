@@ -212,7 +212,7 @@ fn the_prompt_window_still_shows_the_advice_turn_and_its_consult_id() {
         {"turn_id": "t1", "iter": 0, "role": "leg-memory", "fired": 0,
          "turn": json!({"system": {}, "messages": []}).to_string()}
     ]);
-    let out = collector_with(&[("memory_tier", "0")], collect_reply("t1", rows));
+    let out = collector_with(&[("memory_leg", "1")], collect_reply("t1", rows));
     // GH #889: the seam is route `curate` (to the curator, which owns the
     // window) where it was `brain`; the round it carries is the same.
     let seam = out

@@ -63,7 +63,7 @@ use std::path::{Path, PathBuf};
 use meclaw_core::serde_json::{Value, from_str};
 
 /// Context the templates pass between hives on purpose. Never cleared at a rim.
-const SHARED: [&str; 40] = [
+const SHARED: [&str; 41] = [
     "actor",
     "asker",
     "audience_now",
@@ -198,6 +198,12 @@ const SHARED: [&str; 40] = [
     // GH #1532 -- the image cost of the asker's row, see `chars_per_token`.
     "tokens_per_image",
     "turn_id",
+    // GH #1664 -- the episode's row on the curator's wall, the shape of
+    // `happened_at`: the member promotes it off the curator's `turn_write` hop
+    // onto the memory hive's `in_episode` door, and the writer reads it off the
+    // context one rim further in and files it beside the episode. Cleared at a
+    // rim, every per-turn episode would be refused as `missing_wall_ref`.
+    "wall_ref",
 ];
 
 /// `(template, key, why)` — a hive's own key that has to survive its own rim.

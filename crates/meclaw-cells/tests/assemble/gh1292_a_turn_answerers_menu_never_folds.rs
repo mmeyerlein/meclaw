@@ -18,8 +18,6 @@ use assemble_cell::*;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-const TURN: &str = "chan#0001";
-
 fn decl(name: &str) -> Value {
     json!({"name": name, "description": format!("{name} does it."),
            "parameters": {"type": "object", "properties": {}}})
@@ -33,10 +31,7 @@ fn rows(client: &[&str]) -> Value {
 }
 
 fn turn_on() -> Vec<(&'static str, Value)> {
-    vec![
-        ("fold_tools", json!("1")),
-        ("turn_answerers", json!(["client"])),
-    ]
+    vec![("turn_answerers", json!(["client"]))]
 }
 
 fn names(msg: &Value) -> BTreeSet<String> {
@@ -71,23 +66,38 @@ fn empty_answer(over: &[(&str, Value)]) -> Vec<Value> {
     assemble(over, doc)
 }
 
+/// GH #1671 (R-78-4): the fold is the policy's, so the collector writes every
+/// row whole and MARKS a turn answerer's tools (`turn_answerer`); the policy
+/// keeps the marked ones single beside its fold and strips the mark. The fold
+/// half of this statement and `the_seam_names_no_family_of_a_turn_answerer`
+/// moved to `curator_lead/gh1671_the_policy_folds_what_the_collector_folded.rs`
+/// (`a_turn_answerers_tools_stay_flat_in_the_policys_form`).
 #[test]
 fn a_turn_answerers_rows_never_fold() {
     let out = merge(&turn_on(), rows(&["look_at", "look_around"]));
     let menu = out.first().unwrap_or_else(|| panic!("nothing written"));
     assert_eq!(
         names(menu),
-        want(&["look_around", "look_at", "web"]),
-        "the client tools stay single, the own family folds: {menu}"
+        want(&["look_around", "look_at", "web_fetch", "web_search"]),
+        "the collector folds nothing: {menu}"
     );
-    assert_eq!(hop_str(menu, "menu_folded"), "web", "{menu}");
+    let text = |n: &str| {
+        menu["system"]["tools"][n]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert!(text("look_at").contains("\"turn_answerer\""), "{menu}");
+    assert!(text("look_around").contains("\"turn_answerer\""), "{menu}");
+    assert!(!text("web_search").contains("turn_answerer"), "{menu}");
 
-    // Shipped default: every row folds as before.
-    let out = merge(
-        &[("fold_tools", json!("1"))],
-        rows(&["look_at", "look_around"]),
+    // Shipped default: no row is marked.
+    let out = merge(&[], rows(&["look_at", "look_around"]));
+    assert!(
+        !out[0]["system"]["tools"]
+            .to_string()
+            .contains("turn_answerer")
     );
-    assert_eq!(names(&out[0]), want(&["look", "web"]));
 }
 
 #[test]
@@ -109,57 +119,4 @@ fn an_emptied_turn_menu_revokes_even_when_it_was_the_only_one() {
 
     // Shipped default: no rows with a declaration write nothing.
     assert!(merge(&[], json!([{"answerer": "client", "tools": []}])).is_empty());
-}
-
-#[test]
-fn the_seam_names_no_family_of_a_turn_answerer() {
-    let opened = assemble(
-        &turn_on(),
-        lane(
-            "in_turn",
-            json!({"turn_id": TURN}),
-            json!({"turn_id": TURN, "channel": "room-1"}),
-            json!([{"origin": "user", "type": "text", "text": "hello"}]),
-        ),
-    );
-    assert_eq!(
-        call(in_phase(&opened, "turn-open"), "c-open-menu")["table"],
-        "menu"
-    );
-    let mut reply = bundle_reply(
-        "turn-open",
-        TURN,
-        &[
-            ("c-open-turn", Value::Null),
-            ("c-open-round", json!([])),
-            (
-                "c-open-win",
-                json!([{"id": "0001", "session_id": SESSION, "turn_id": TURN,
-                        "role": "user", "content": "hello", "deferred": 0,
-                        "consult_id": ""}]),
-            ),
-            ("c-open-scope", json!([])),
-            ("c-open-roster", json!([])),
-            ("c-open-menu", rows(&["look_at", "look_around"])),
-        ],
-    );
-    reply["header"]["context"]["channel"] = json!("room-1");
-    let (parked, stderr) = run_cell(ASSEMBLE, &turn_on(), reply);
-    let mut w = calls_of(in_phase(&parked, "collect"))
-        .into_iter()
-        .filter(|(_, a)| a["operation"] == "insert")
-        .map(|(_, a)| a["row"].clone())
-        .find(|r| r["role"] == "leg-window")
-        .unwrap_or_else(|| panic!("no leg-window parked: {parked:?} {stderr}"));
-    w["fired"] = json!(0);
-    let out = assemble(
-        &turn_on(),
-        bundle_reply("collect", TURN, &[("c-collect-read", json!([w]))]),
-    );
-    let c = on_route(&out, "curate");
-    assert_eq!(
-        hop_str(c, "tools_folded"),
-        "web",
-        "a client tool pair is no family the dispatcher unfolds: {c}"
-    );
 }

@@ -168,6 +168,7 @@ fn the_one_error(ems: &[CellEmission]) -> (String, String) {
 
 #[test]
 fn the_calibration_is_a_package_key_of_a_fixed_form() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     assert!(MODEL_PACKAGE_KEYS.contains(&"decision_calibration"));
     let good = raw_params(
         "https://decide.example/api",
@@ -588,6 +589,7 @@ async fn a_question_without_its_group_curve_is_not_answered_on_another() {
 /// `apply_update_over_start`), so the curve the first push brought is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_push_without_a_calibration_leaves_the_decider_uncalibrated() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let mock = MockOpenAI::start(vec![five_answers()]).await;
     let base = format!("{}/api", mock.base_url);
     let (mut cell, _td, mut db) = cell_of(&raw_params(&base, "vendor/decider-b", None));

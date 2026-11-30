@@ -588,6 +588,7 @@ fn both_composites_open_the_door_straight_onto_their_brain() {
 /// model change as a leftover of the previous package.
 #[test]
 fn the_hand_knows_the_package_keys_the_llm_cell_knows() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !shipped() {
         return;
     }

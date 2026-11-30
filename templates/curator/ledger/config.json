@@ -280,7 +280,10 @@
       }
     },
     "write_surface": "internal",
-    "query_timeout_ms": 5000
+    "query_timeout_ms": 5000,
+    "transfer": {
+      "base_path": "export"
+    }
   },
   "contract": {
     "version": "1.0.0",

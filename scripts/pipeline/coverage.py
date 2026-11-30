@@ -83,6 +83,12 @@ DEADLINE_S = 7200   # the outer `timeout` of a lane run: LANE_DEADLINE_S + 200
 LANE_DEADLINE_S = 7000
 LOCAL_DEADLINE_S = 4 * 3600
 LOCK_WAIT_S = 3600
+# `timeout --kill-after` of the lane run: the build may live this long past
+# its outer timeout, and the outer timeout starts after the token check
+KILL_AFTER_S = 60
+# covlane review m1: the lane lease outlives the kill of the build by this
+# much beyond `KILL_AFTER_S` (the token check before the lane run)
+LEASE_MARGIN_S = 60
 RUNNER = "scripts/pipeline/coverage_runner.sh"
 LANE_SCRIPT = "scripts/pipeline/coverage_lane.sh"
 
@@ -831,7 +837,11 @@ def _take_lane(args):
         db.close()
         return None, "lane %s runs %s -- skipped, never beside a live pass" % (args.lane, live[0]["run"])
     _host_s, outer_s = lane_deadlines(lane_entry(args.lane)[0])
-    if not store.lease_take(db, resource, holder, ttl_s=int(outer_s)):
+    # covlane review m1: the lease counts from the take, the build's timeout only
+    # after the token check and it lives `--kill-after` past it -- a TTL of
+    # `outer_s` let the pool put a pass on the lane beside the dying build
+    if not store.lease_take(db, resource, holder,
+                            ttl_s=int(outer_s) + KILL_AFTER_S + LEASE_MARGIN_S):
         who = (store.lease_who(db, resource) or {}).get("holder")
         db.close()
         return None, "lane %s is leased to %s -- skipped" % (args.lane, who)
@@ -839,6 +849,9 @@ def _take_lane(args):
     def release():
         try:
             store.lease_release(db, resource, holder)
+            # covlane review m2: the end of the lease wakes the pool's waiters
+            # (`take --wait`, `gate --wait-admission`), not their 30 s watchdog
+            _schedule._wake(_schedule._db_path(db))
         finally:
             db.close()
     return release, ""
@@ -856,7 +869,7 @@ def _build_on_lane(args, ssh, opts, sha):
     host_s, outer_s = lane_deadlines(ssh)
     env = lane_env(args.lane, opts)
     env["MECLAW_COVERAGE_DEADLINE_S"] = str(host_s)
-    cmd = ["timeout", "--kill-after=60", str(outer_s), "scripts/pipeline/coverage_lane.sh",
+    cmd = ["timeout", "--kill-after=%d" % KILL_AFTER_S, str(outer_s), "scripts/pipeline/coverage_lane.sh",
            ssh, args.strand, args.out_dir] + (["browser"] if args.scope == "browser" else ["full", sha])
     print("coverage: %s" % " ".join(shlex.quote(c) for c in cmd), file=sys.stderr)
     _pass(args, 0, 0)   # GH #1199: the one pass of a build, said before the lane runs

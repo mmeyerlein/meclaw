@@ -24,7 +24,7 @@ const FRESH: &str = "2999-01-01T00:00:00.000000Z";
 
 fn knobs(wait_recall: &str) -> Vec<(&'static str, Value)> {
     vec![
-        ("memory_tier", json!("1")),
+        ("memory_leg", json!("1")),
         ("route_wait_ms", json!(150)),
         ("needs_wait_recall", json!(wait_recall)),
         // d58-3 namen (GH #1525, O6): the need names the compositions set.

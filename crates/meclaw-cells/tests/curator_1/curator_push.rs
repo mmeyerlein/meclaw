@@ -88,7 +88,8 @@ fn things_as(h: &mut Hive, round: &Value, session: &str, turn: &str, names: &[&s
     );
 }
 
-/// The hop of the collector's ask (collector `head` + `recall_ask`).
+/// The keys of the ask `./push` builds when a round opens (`own_ask`, GH
+/// #1658), as the collector's `head` + `recall_ask` once spelled them.
 fn ask_hop(session: &str, turn: &str, text: &str) -> Value {
     json!({"phase": "recall", "turn_id": turn, "session_id": session, "iter": "0",
            "recall_query": text, "memory_tier": "1",
@@ -105,8 +106,8 @@ fn test_round() -> Value {
     json!(TEST_ROUND)
 }
 
-/// The collector's ask of one turn, as its `recall_ask` spells it; returns
-/// every `recall` that left the hive for it.
+/// The round of one turn opens (`in_round_open`, GH #1658) at a curator that
+/// asks; returns every `recall` that left the hive for it.
 fn ask(h: &mut Hive, session: &str, turn: &str, text: &str) -> Vec<Msg> {
     ask_as(h, &test_round(), session, turn, text)
 }
@@ -114,11 +115,11 @@ fn ask(h: &mut Hive, session: &str, turn: &str, text: &str) -> Vec<Msg> {
 /// The same ask spoken in `round` (`null`: a round nobody declared).
 fn ask_as(h: &mut Hive, round: &Value, session: &str, turn: &str, text: &str) -> Vec<Msg> {
     h.out.clear();
-    h.lane(
-        "in_recall_ask",
+    h.open_round(
         json!({"session_id": session, "channel": "test", "audience_set": round}),
-        ask_hop(session, turn, text),
-        json!({"messages": [user(text)]}),
+        session,
+        turn,
+        text,
     );
     h.routed("recall")
 }
@@ -310,7 +311,11 @@ fn the_push_is_a_cell_of_the_hive_behind_the_policy() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert_eq!(routes, ["lstore", "recall", "sidecar", "in_addendum"]);
+    // GH #1658: `bundle`, the empty leg of a round the curator does not ask.
+    assert_eq!(
+        routes,
+        ["lstore", "recall", "bundle", "sidecar", "in_addendum"]
+    );
     let policy = cell_config("policy");
     let emits: Vec<&str> = policy["contract"]["emits"]["hop"]["route"]["values"]
         .as_array()
@@ -318,7 +323,7 @@ fn the_push_is_a_cell_of_the_hive_behind_the_policy() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    for r in ["push_ask", "push_gap"] {
+    for r in ["push_open", "push_gap"] {
         assert!(emits.contains(&r), "policy declares `{r}`");
     }
     let hive = read_json(&repo("templates/curator/config.json"));
@@ -330,7 +335,7 @@ fn the_push_is_a_cell_of_the_hive_behind_the_policy() {
             .map(|l| l["route"].as_str().unwrap().to_string())
             .collect()
     };
-    for l in ["in_recall_ask", "in_gap_bundle"] {
+    for l in ["in_round_open", "in_gap_bundle"] {
         assert!(lanes("accepts").contains(&l.to_string()), "accepts {l}");
     }
     for l in ["recall", "sidecar"] {
@@ -414,16 +419,18 @@ fn the_push_emits_the_collectors_key_set() {
         "memory_tier",
         "recall_window_from",
         "recall_window_to",
+        // GH #1658: since when the window holds the session raw.
+        "recall_held_since",
         // GH #1040: the answering model's package, which only this hive knows.
         "recall_input_soft",
     ]
     .into_iter()
     .collect();
-    assert_eq!(got, want, "the collector's keys and no other");
+    assert_eq!(got, want, "the keys of its own ask and no other");
     let sent = obj(ask_hop("s1", "t2", "Where does she live now?"));
     for (k, v) in &sent {
         if k != "recall_query" {
-            assert_eq!(&asks[0].hop[k], v, "{k} is the collector's");
+            assert_eq!(&asks[0].hop[k], v, "{k} is the ask's own");
         }
     }
     // The body is the question the hop names, as the collector's ask has it.
@@ -633,7 +640,15 @@ fn recall_push_off_passes_the_collectors_query_through() {
     // GH #1044: the question as it came, sized by the model's package like a
     // pushed one -- no answer named a package here, so the key is empty.
     want.insert("recall_input_soft".into(), json!(""));
-    assert_eq!(asks[0].hop, want, "the ask as it came");
+    // GH #1658: the ask of a round that opens names since when the window
+    // holds the session raw -- the wall time of t1, set, and compared apart.
+    let mut got = asks[0].hop.clone();
+    let held = got.remove("recall_held_since").unwrap_or(Value::Null);
+    assert!(
+        held.as_str().is_some_and(|t| !t.is_empty()),
+        "the window of t1 holds the session: {held:?}"
+    );
+    assert_eq!(got, want, "the ask as it came");
     assert_eq!(asks[0].messages(), vec![user("where again?")]);
 }
 
@@ -1908,12 +1923,12 @@ fn a_held_find_is_said_though_a_later_message_is_delegated() {
     assert!(h.refuse_legs.is_empty(), "the refusal struck");
     h.ledger_may_refuse = false;
     h.out.clear();
-    h.lane(
-        "in_recall_ask",
+    h.open_round(
         json!({"session_id": "s1", "channel": "test", "audience_set": test_round(),
                "delegation_id": "dl-2"}),
-        ask_hop("s1", "t2", "and when?"),
-        json!({"messages": [user("and when?")]}),
+        "s1",
+        "t2",
+        "and when?",
     );
     let said = said_facts(&h);
     assert_eq!(said.len(), 1, "{:?} {:?}", h.out, h.stderr);

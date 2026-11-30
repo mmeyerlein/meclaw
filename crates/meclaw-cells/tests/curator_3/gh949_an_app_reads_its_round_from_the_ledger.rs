@@ -799,9 +799,11 @@ fn sessions_and_a_session_are_the_rounds_own() {
         rows_of(&body),
         [
             json!({"session_id": "s3", "first_seq": seq_of(5), "last_seq": seq_of(5),
-                   "first_at": rows_first_at(5), "last_at": rows_first_at(5), "turns": 1}),
+                   "first_at": rows_first_at(5), "last_at": rows_first_at(5), "turns": 1,
+                   "more_on_next_page": false}),
             json!({"session_id": "s1", "first_seq": seq_of(1), "last_seq": seq_of(4),
-                   "first_at": rows_first_at(1), "last_at": rows_first_at(4), "turns": 2}),
+                   "first_at": rows_first_at(1), "last_at": rows_first_at(4), "turns": 2,
+                   "more_on_next_page": false}),
         ],
         "{body:?}"
     );
@@ -820,6 +822,25 @@ fn sessions_and_a_session_are_the_rounds_own() {
         Some(&json!(true)),
         "more sessions than the answer holds is said"
     );
+    // GH #1655: and where they go on -- the cursor is the oldest row of the
+    // page, asked with as `before`.
+    assert_eq!(next_of(&body), seq_of(5).to_string());
+    let (_, body) = w.ask(
+        json!(EA),
+        tag("t-two"),
+        json!({"messages": [], "what": "sessions", "limit": 1, "before": next_of(&body)}),
+    );
+    assert_eq!(
+        rows_of(&body),
+        [
+            json!({"session_id": "s1", "first_seq": seq_of(1), "last_seq": seq_of(4),
+                "first_at": rows_first_at(1), "last_at": rows_first_at(4), "turns": 2,
+                "more_on_next_page": false})
+        ],
+        "{body:?}"
+    );
+    assert_eq!(next_of(&body), "");
+    assert_eq!(body.get("truncated"), Some(&json!(false)));
 
     // After a cursor only the sessions with later rows.
     let (_, body) = w.ask(
@@ -834,6 +855,224 @@ fn sessions_and_a_session_are_the_rounds_own() {
             .collect::<Vec<_>>(),
         [json!("s3")]
     );
+}
+
+/// The paging wall of GH #1655: six sessions of {e,a} over twelve rows ten
+/// seconds apart (room for hidden rows between), two
+/// of them side by side (s3 and s4), every row a turn of its own -- so the
+/// turns of a session summed over the pages are its rows.
+fn paging_wall() -> Vec<Row> {
+    [
+        (1, "s1", "t01"),
+        (2, "s1", "t02"),
+        (3, "s2", "t03"),
+        (4, "s1", "t04"),
+        (5, "s3", "t05"),
+        (6, "s3", "t06"),
+        (7, "s4", "t07"),
+        (8, "s3", "t08"),
+        (9, "s5", "t09"),
+        (10, "s5", "t10"),
+        (11, "s6", "t11"),
+        (12, "s6", "t12"),
+    ]
+    .into_iter()
+    .map(|(s, session, turn)| {
+        (
+            10 * s,
+            Some(CANON_EA),
+            session,
+            turn,
+            "user",
+            user(&format!("rw949 paging row {s}")),
+            0,
+        )
+    })
+    .collect()
+}
+
+/// Every page of `sessions` from the newest, asked with `before` the `next`
+/// of the page before, until `next` is ''.
+fn session_pages(w: &mut World, limit: i64) -> Vec<(Vec<Value>, String)> {
+    let mut out = Vec::new();
+    let mut before = String::new();
+    for _ in 0..20 {
+        let (hop, body) = w.ask(
+            json!(EA),
+            tag("t-pages"),
+            json!({"messages": [], "what": "sessions", "limit": limit, "before": before}),
+        );
+        assert_eq!(code(&hop), "", "{hop:?}");
+        let next = next_of(&body);
+        assert_eq!(
+            body.get("truncated"),
+            Some(&json!(!next.is_empty())),
+            "`truncated` says that a next page exists: {body:?}"
+        );
+        out.push((rows_of(&body), next.clone()));
+        if next.is_empty() {
+            return out;
+        }
+        before = next;
+    }
+    panic!("the pages never ended: {out:?}");
+}
+
+/// GH #1655 (R-67-2): `sessions` read the newest `scan_budget` rows and
+/// listed `limit` sessions of them; what was older was never reachable and
+/// `next` was always ''. Now every answer is a page: at most `limit`
+/// sessions out of at most `scan_budget` rows, `next` the `seq` of its oldest
+/// row while older rows of the round exist, and `before` asks for the page
+/// behind it. Walked to the end, the pages list every session of the round,
+/// each with its true first and last row, every row on exactly one page; a
+/// session a page cuts is marked `more_on_next_page` and stands again on the next.
+#[test]
+fn a_reader_lists_every_session_in_pages() {
+    if !shipped() {
+        return;
+    }
+    the_reader_ships();
+    let wall = paging_wall();
+    let mut w = World::hive(&wall, &[("scan_budget", json!(3))]);
+    let pages = session_pages(&mut w, 2);
+
+    // The cursors run strictly back, each the oldest row of its page.
+    let cursors: Vec<i64> = pages
+        .iter()
+        .filter(|(_, n)| !n.is_empty())
+        .map(|(_, n)| n.parse().expect("a cursor is a seq"))
+        .collect();
+    assert!(cursors.len() >= 2, "more than one page: {pages:?}");
+    assert!(
+        cursors.windows(2).all(|c| c[0] > c[1]),
+        "the cursors run back: {cursors:?}"
+    );
+    for (rows, next) in &pages {
+        assert!(rows.len() <= 2, "at most `limit` sessions a page: {rows:?}");
+        if !next.is_empty() {
+            let oldest = rows
+                .iter()
+                .map(|s| s["first_seq"].as_i64().expect("first_seq"))
+                .min()
+                .expect("a page with a next is not empty");
+            assert_eq!(
+                next,
+                &oldest.to_string(),
+                "the cursor is the page's oldest row"
+            );
+        }
+    }
+
+    // Every session, whole across its pages; every row counted once.
+    let mut got: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
+    for (rows, _) in &pages {
+        for s in rows {
+            let e = got
+                .entry(s["session_id"].as_str().expect("session_id").to_string())
+                .or_insert((i64::MAX, i64::MIN, 0));
+            e.0 = e.0.min(s["first_seq"].as_i64().expect("first_seq"));
+            e.1 = e.1.max(s["last_seq"].as_i64().expect("last_seq"));
+            e.2 += s["turns"].as_i64().expect("turns");
+        }
+    }
+    let mut want: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
+    for (s, _, session, ..) in &wall {
+        let e = want
+            .entry((*session).to_string())
+            .or_insert((i64::MAX, i64::MIN, 0));
+        e.0 = e.0.min(seq_of(*s));
+        e.1 = e.1.max(seq_of(*s));
+        e.2 += 1;
+    }
+    assert_eq!(
+        got, want,
+        "the pages together are the round's sessions: {pages:?}"
+    );
+    assert!(
+        got.contains_key("s1"),
+        "the oldest session lies past the first scan_budget rows and is reached"
+    );
+
+    // A session a page cuts is marked and goes on on the next page.
+    let mut marked = 0;
+    for (i, (rows, _)) in pages.iter().enumerate() {
+        for s in rows {
+            if s["more_on_next_page"] == json!(true) {
+                marked += 1;
+                let id = &s["session_id"];
+                assert!(
+                    pages
+                        .get(i + 1)
+                        .is_some_and(|(n, _)| n.iter().any(|t| &t["session_id"] == id)),
+                    "{id} goes on but is not on the next page: {pages:?}"
+                );
+            } else {
+                assert_eq!(s["more_on_next_page"], json!(false), "{s}");
+            }
+        }
+    }
+    assert!(
+        marked > 0,
+        "the paging wall has a session a page cuts: {pages:?}"
+    );
+    assert!(
+        pages
+            .last()
+            .is_some_and(|(rows, _)| rows.iter().all(|s| s["more_on_next_page"] == json!(false))),
+        "the last page names nothing past it"
+    );
+}
+
+/// GH #1655 with GH #925/#932: the pages of `sessions` -- their sessions,
+/// counts, marks and cursors -- are word for word the same on a wall with rows
+/// of other rounds, rows from before the rule and round-less rows between and
+/// around the visible ones as on the wall without them.
+#[test]
+fn a_page_is_the_same_beside_rows_the_round_may_not_see() {
+    if !shipped() {
+        return;
+    }
+    the_reader_ships();
+    let alone = paging_wall();
+    let mut beside = alone.clone();
+    for s in [5, 35, 55, 65, 75, 95, 125, 135] {
+        beside.push((
+            s,
+            Some(CANON_EB),
+            "s4",
+            "t99",
+            "user",
+            user(&format!("rw949 eb {s}")),
+            0,
+        ));
+    }
+    beside.push((85, None, "s9", "t98", "user", user("rw949 null"), 0));
+    beside.push((105, Some("[]"), "s5", "t97", "user", user("rw949 empty"), 0));
+    beside.push((
+        25,
+        Some(CANON_EB),
+        "s7",
+        "t96",
+        "user",
+        user("rw949 eb only"),
+        0,
+    ));
+    for (budget, limit) in [(3, 2), (2, 1), (5000, 20)] {
+        let a = session_pages(
+            &mut World::hive(&alone, &[("scan_budget", json!(budget))]),
+            limit,
+        );
+        let b = session_pages(
+            &mut World::hive(&beside, &[("scan_budget", json!(budget))]),
+            limit,
+        );
+        assert_eq!(
+            a, b,
+            "scan_budget {budget}, limit {limit}: a page moved beside rows the round may not see"
+        );
+        let all = sj::to_string(&b).expect("serialise");
+        assert!(!all.contains("s7") && !all.contains("s9"), "{all}");
+    }
 }
 
 fn rows_first_at(second: i64) -> String {
@@ -971,6 +1210,26 @@ fn a_bad_question_is_named_and_reads_nothing() {
         (tag("t"), json!({"what": "turns", "limit": 20.0}), "limit"),
         (tag("t"), json!({"what": "turns", "limit": "x"}), "limit"),
         (tag("t"), json!({"what": "sessions", "limit": 0}), "limit"),
+        (
+            tag("t"),
+            json!({"what": "sessions", "before": -1}),
+            "before",
+        ),
+        (
+            tag("t"),
+            json!({"what": "sessions", "before": "1.5"}),
+            "before",
+        ),
+        (
+            tag("t"),
+            json!({"what": "sessions", "before": "99999999999999999999"}),
+            "before",
+        ),
+        (
+            tag("t"),
+            json!({"what": "sessions", "before": "x", "limit": 0}),
+            "before",
+        ),
     ];
     for (hop, body, key) in cases {
         let (h, b) = w.ask(json!(EA), hop.clone(), body.clone());
@@ -995,6 +1254,8 @@ fn a_bad_question_is_named_and_reads_nothing() {
         json!({"what": "turns", "limit": "100"}),
         json!({"what": "turns", "since": "0", "session_id": ""}),
         json!({"what": "sessions", "session_id": 3}),
+        json!({"what": "sessions", "before": "1", "since": "0"}),
+        json!({"what": "turns", "before": "x"}),
     ] {
         let (h, _) = w.ask(json!(EA), tag(&"t".repeat(64)), body.clone());
         assert_eq!(code(&h), "", "{body}: {h:?}");

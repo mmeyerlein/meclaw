@@ -1,0 +1,32 @@
+{
+  "source": "hand: the template's script (export walk and the ledger's export answer; import probe of an empty wall and the import slot; the ledger's import receipt)",
+  "probes": [
+    {
+      "hop": {"export_to": "/exports/run-1"},
+      "context": {"port_phase": "export"},
+      "body": {"messages": [{"origin": "user", "type": "text", "text": "export"}]}
+    },
+    {
+      "hop": {"operation": "export", "duration_ms": 0},
+      "context": {"port_phase": "export"},
+      "body": {"messages": [{"id": "m-2", "origin": "tool", "type": "tool_result",
+        "text": "{\"seed_dir\":\"exports/run-1/talky/curator/seed\",\"tables\":[\"blocks\",\"wall\"],\"rows\":{\"blocks\":2,\"wall\":1}}"}]}
+    },
+    {
+      "hop": {"import_from": "/exports/run-1"},
+      "context": {"port_phase": "import"},
+      "body": {"messages": [{"origin": "user", "type": "text", "text": "import"}]}
+    },
+    {
+      "hop": {"operation": "select", "duration_ms": 0, "rows_affected": 0},
+      "context": {"port_phase": "import-probe", "port_from": "/exports/run-1", "port_run": ""},
+      "body": {"messages": [{"id": "m-4", "origin": "tool", "type": "tool_result", "text": "[]"}]}
+    },
+    {
+      "hop": {"operation": "import", "duration_ms": 0},
+      "context": {"port_phase": "import-file", "port_from": "/exports/run-1"},
+      "body": {"messages": [{"id": "m-5", "origin": "tool", "type": "tool_result",
+        "text": "{\"tables\":[\"blocks\",\"wall\"],\"rows_written\":3}"}]}
+    }
+  ]
+}

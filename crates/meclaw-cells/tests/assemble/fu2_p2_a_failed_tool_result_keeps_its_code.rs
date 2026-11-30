@@ -34,6 +34,33 @@ fn parked_tool(err: &str) -> Value {
         ),
     );
     assert_eq!(out.len(), 1, "{out:?}");
+    // GH #1671: the collector folds nothing any more, so a call
+    // that never ran (`unknown_tool`, a lookup error) is looked up in the menu
+    // store whatever the fold: the request is parked as a `help` row and the
+    // bundle's answer parks the result. The pin follows that one step.
+    let help = calls_of(&out[0])
+        .into_iter()
+        .map(|(_, a)| a)
+        .find(|a| a["table"] == "round" && a["row"]["role"] == "help");
+    let out = match help {
+        Some(h) => {
+            let back = assemble(
+                &[],
+                bundle_reply(
+                    "help",
+                    TURN,
+                    &[
+                        ("c-help-ask", json!([h["row"]])),
+                        ("c-help-calls", json!([])),
+                        ("c-help-menu", json!([])),
+                    ],
+                ),
+            );
+            assert_eq!(back.len(), 1, "{back:?}");
+            back
+        }
+        None => out,
+    };
     let row = calls_of(&out[0])
         .into_iter()
         .map(|(_, a)| a)

@@ -301,6 +301,13 @@ jobs:
       # GH #907: file-space/extract turns a PDF into pages with poppler's
       # pdftotext, and the gh907 locks read the two-page fixture through it.
       - run: sudo apt-get update && sudo apt-get install -y poppler-utils
+      # GH #1666: the one set of third-party Python packages a code cell may
+      # import (pydantic-monty with its `monty` worker), from the wheels and
+      # hashes of scripts/pydeps.lock, unpacked below /usr/local of the system
+      # Python -- the same step the build lanes and the hosts take. No pip, no
+      # venv. `install` ends with `check`, so a missing piece is red here.
+      - name: python packages for code cells (scripts/pydeps.lock)
+        run: sudo /usr/bin/python3 -I scripts/pydeps.py install
       # t2 is the whole suite in the vocabulary of scripts/test-tier.sh, which
       # is also what the maintainer runs before a tag -- one definition of the
       # tiers, in one file, invoked the same way from both sides. The script

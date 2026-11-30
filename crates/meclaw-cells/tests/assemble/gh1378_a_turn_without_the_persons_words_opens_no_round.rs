@@ -81,9 +81,9 @@ fn a_greeting_turn_goes_to_the_curator_as_the_agents_line_and_opens_no_round() {
         // and the `user` half missing altogether
         json!([{"origin": "assistant", "type": "text", "text": GREETING}]),
     ] {
-        // a memory tier on, so a round would ask the recall with the turn's text
+        // the memory leg on, so a round would wait for the curator's leg
         let out = assemble(
-            &[("memory_tier", json!("episodic"))],
+            &[("memory_leg", json!("1"))],
             voice_turn(GREET_TURN, messages.clone()),
         );
         assert!(
@@ -112,7 +112,7 @@ fn a_greeting_turn_goes_to_the_curator_as_the_agents_line_and_opens_no_round() {
 #[test]
 fn a_turn_with_the_persons_words_opens_its_round_as_before() {
     let out = assemble(
-        &[("memory_tier", json!("episodic"))],
+        &[("memory_leg", json!("1"))],
         voice_turn(
             NEXT_TURN,
             json!([
@@ -148,10 +148,12 @@ fn a_turn_with_the_persons_words_opens_its_round_as_before() {
         ],
         "{out:?}"
     );
-    assert_eq!(
-        hop_str(on_route(&out, "recall"), "recall_query"),
-        "Fine, thanks.",
-        "the recall asks with the person's words: {out:?}"
+    // GH #1658: the recall is the curator's -- it asks with the person's
+    // words when the round opens (`the_ask_carries_the_persons_words_and_its_own_keys`);
+    // the collector asks none.
+    assert!(
+        out.iter().all(|m| m["header"]["route"] != "recall"),
+        "no recall leaves the collector: {out:?}"
     );
 }
 

@@ -1148,10 +1148,16 @@ fn talky_edges() -> Vec<Value> {
 /// row `talky/inner_source` of gh494). A pair (from, route).
 /// D58 target (contract point 8): an errand of either class leaves on the one
 /// route `errand`, no longer on `consult` or `research`.
-const INNER_SOURCE_ROUND_TRIPS: [(&str, &str); 3] = [
+/// GH #1670 (D78 code mode): a call a script makes from inside the curator
+/// leaves on `./curator -> .` `tool` and is the same tool round trip as the
+/// dispatcher's: its result comes home through `in_tool` (to the curator, by
+/// its mark), and the `code` call's answer reaches the collector in the chain
+/// of that result.
+const INNER_SOURCE_ROUND_TRIPS: [(&str, &str); 4] = [
     ("./curator", "recall"),
     ("./curator", "errand"),
     ("./dispatcher", "tool"),
+    ("./curator", "tool"),
 ];
 
 /// Lock (GH #1320, re-check C1/I1): `inner_source` leaves talky only on its
@@ -1184,8 +1190,9 @@ fn gh1320_inner_source_leaves_talky_only_on_its_round_trips() {
         }
     }
     assert!(leaks.is_empty(), "{leaks:#?}");
-    // recall twice (with and without a gap ask), errand, tool.
-    assert_eq!(kept.len(), 4, "{kept:#?}");
+    // recall twice (with and without a gap ask), errand, tool, a script's
+    // inner call (GH #1670).
+    assert_eq!(kept.len(), 5, "{kept:#?}");
 }
 
 /// Lock (re-check m4): the person's and the inner edge of each round

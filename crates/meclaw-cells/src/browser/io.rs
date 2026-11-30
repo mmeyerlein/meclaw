@@ -1163,12 +1163,10 @@ impl Browser {
 
     /// When the next page's idle time runs out, if one is counting.
     pub fn next_suspend(&self) -> Option<Instant> {
-        self.register
-            .due_suspends(
-                Instant::now(),
-                Duration::from_millis(self.params.suspend_after_ms),
-            )
-            .1
+        self.register.next_suspend(
+            Instant::now(),
+            Duration::from_millis(self.params.suspend_after_ms),
+        )
     }
 
     /// When the next acknowledgement is due, if one is.

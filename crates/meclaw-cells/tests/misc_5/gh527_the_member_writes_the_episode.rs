@@ -91,6 +91,11 @@ const CHANNEL: &str = "tg:527";
 const AUDIENCE: &str = r#"["member:alex","agent:egon"]"#;
 const SAID: &str = "the roof beam is spruce, not oak";
 const HAPPENED_AT: &str = "2026-08-29T09:15:00Z";
+/// GH #1664: the reference to the wall row the curator's writer puts on the
+/// hop of every episode (`curator`, `seq`, `hash`, `nth`), as JSON. The
+/// per-turn lane refuses an episode without it.
+const WALL_REF: &str =
+    r#"{"curator": "./assistants/probe527", "seq": 7, "hash": "c527", "nth": 0}"#;
 const DEADLINE: Duration = Duration::from_secs(30);
 /// What an UNWIRED run waits before "no episode" is the answer. The wired run
 /// needs about a second on this path; five is a wide margin under a full nextest.
@@ -408,7 +413,8 @@ json.load(sys.stdin)
 sys.stdout.write(json.dumps({{
     "header": {{"route": "turn_write", "phase": "", "iter": "1",
                 "session_id": "{SESSION}", "turn_id": "{SESSION}#0",
-                "turn_index": "0", "happened_at": "{HAPPENED_AT}"}},
+                "turn_index": "0", "happened_at": "{HAPPENED_AT}",
+                "wall_ref": {WALL_REF}}},
     "messages": [{{"origin": "user", "type": "text", "text": "{SAID}"}}]}}))
 "#
     );
@@ -675,7 +681,7 @@ async fn one_turn(wired: bool) -> Run {
         json!({"manifest": [{
             "scope": "/members",
             "diff": {
-                "add_nodes": [{"name": MEMBER, "template": "member@2.11.2",
+                "add_nodes": [{"name": MEMBER, "template": "member@2.12.0",
                                "override_params": {
                                    "memory-hive/clock": quiet_night(),
                                    "affinity/clock": quiet_push()}}],
@@ -753,8 +759,8 @@ async fn one_turn(wired: bool) -> Run {
     let run = Run {
         episodes: rows(
             &db,
-            "SELECT turn_id, session_id, sender, channel, content, happened_at, recorded_at \
-             FROM episodes ORDER BY id",
+            "SELECT turn_id, session_id, sender, channel, content, happened_at, recorded_at, \
+             wall_ref FROM episodes ORDER BY id",
         ),
         left_the_level: !lane_entries(&turn_flag).is_empty(),
         dead_letters: h
@@ -817,6 +823,19 @@ async fn a_turn_becomes_an_episode_in_the_memory_of_the_member_that_produced_it(
         "`recorded_at` is the system half of the bi-temporal split and must be NOW: \
          expected a row recorded today ({today}), got {:?}",
         row[6]
+    );
+
+    let filed: Value = from_str(&row[7]).unwrap_or_else(|e| {
+        panic!(
+            "the episode names no wall row (GH #1664): {:?} ({e})",
+            row[7]
+        )
+    });
+    assert_eq!(
+        filed,
+        from_str::<Value>(WALL_REF).expect("json"),
+        "the member's edge carries the curator's `wall_ref` off the hop into the \
+         episode's own column, the way it carries `turn_id` (GH #1664)"
     );
 
     assert!(

@@ -254,6 +254,18 @@ impl Register {
         (due, next)
     }
 
+    /// When the loop has to wake for the next suspension, if a page is counting.
+    ///
+    /// Every counting page, the ones already due included: `due_suspends`
+    /// leaves a due page out of its `next`, and a loop that reached its head
+    /// only after a page's time ran out (open plus `after_load` under a 15 %
+    /// CPU quota, GH #1699 fix round 2) slept on `None` for ever. A deadline
+    /// in the past wakes it at once.
+    pub fn next_suspend(&self, now: Instant, after: Duration) -> Option<Instant> {
+        let (due, next) = self.due_suspends(now, after);
+        if due.is_empty() { next } else { Some(now) }
+    }
+
     /// The oldest page that is suspended, if there is one.
     ///
     /// What gets given up when `max_pages` is reached — and only that. A page
@@ -459,6 +471,29 @@ mod tests {
             "a `page` emission reports a change, not a heartbeat"
         );
         assert_eq!(r.set_state("card-2", PageState::Active), None);
+    }
+
+    /// GH #1699 (fix round 2): under a 15 % CPU quota the I/O half reached its
+    /// loop head only after card-1's 1500 ms had run out (open plus
+    /// `after_load`); `due_suspends` lists such a page as due and leaves it
+    /// out of `next`, so the loop slept on `None` and the page never fell
+    /// asleep (5 of 8 runs, `HANG: card-1 to report \`suspended\``).
+    #[tokio::test(start_paused = true)]
+    async fn a_page_whose_idle_time_ran_out_unseen_is_due_now_and_not_never() {
+        let r = register_with(&[("card-1", PageState::Opening)]);
+        let after = Duration::from_millis(1500);
+        tokio::time::advance(after * 2).await;
+        let now = Instant::now();
+        assert_eq!(r.due_suspends(now, after).0, vec!["card-1".to_string()]);
+        assert!(
+            r.next_suspend(now, after).is_some_and(|at| at <= now),
+            "a page already due wakes the loop now, never not at all"
+        );
+        assert_eq!(
+            r.next_suspend(now, Duration::ZERO),
+            None,
+            "zero is still an operator turning it off"
+        );
     }
 
     #[test]

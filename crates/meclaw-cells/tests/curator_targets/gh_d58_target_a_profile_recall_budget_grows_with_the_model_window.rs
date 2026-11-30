@@ -110,13 +110,11 @@ fn question(over: &[(&str, &str, Value)], profile: Value) -> String {
         json!({"messages": [], "section": "things", "payload": {"items": items}}),
     );
     h.out.clear();
-    h.lane(
-        "in_recall_ask",
+    h.open_round(
         json!({"session_id": "s1", "channel": "test", "audience_set": ROUND_E}),
-        json!({"phase": "recall", "turn_id": "t2", "session_id": "s1", "iter": "0",
-               "recall_query": LONG, "memory_tier": "1",
-               "recall_window_from": "", "recall_window_to": ""}),
-        json!({"messages": [user(LONG)]}),
+        "s1",
+        "t2",
+        LONG,
     );
     let asks = h.routed("recall");
     assert_eq!(asks.len(), 1, "{:?} {:?}", h.out, h.stderr);

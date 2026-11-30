@@ -1,6 +1,6 @@
 {
   "cell": {
     "type": "ref",
-    "template": "llm-registry@2.16.2"
+    "template": "llm-registry@2.17.0"
   }
 }

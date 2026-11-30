@@ -163,7 +163,10 @@ const REFERENCED_SUB_UNITS: [(&str, &str); 5] = [
 /// 47 in the strand's gate).
 /// GH #1584: the speculation's cell (`quick_spec`) leaves talky --
 /// forty-seven.
-const CELLS_AFTER_GROW: usize = 47;
+/// GH #1659 (wandtraeger): the curator's porter (`curator/porter`), the
+/// transfer of its wall across a rebirth -- forty-eight. MEASURED (48 against
+/// 47 in the strand's gate).
+const CELLS_AFTER_GROW: usize = 48;
 
 /// Plus five from `cogny`: the brain, the cell that declares the core's own
 /// errand (`cogny@4.4.0`, GH #528), the two collector cells and the split. The
@@ -218,7 +221,9 @@ const CELLS_AFTER_GROW: usize = 47;
 /// probe).
 /// GH #1584: talky's `quick_spec` leaves, in [`CELLS_AFTER_GROW`] and so in
 /// this total too -- sixty-eight.
-const CELLS_AFTER_COGNY: usize = 68;
+/// GH #1659 (wandtraeger): the curator's porter grows in every curator --
+/// talky's in [`CELLS_AFTER_GROW`], cogny's one more -- seventy.
+const CELLS_AFTER_COGNY: usize = 70;
 
 fn read_json(p: &std::path::Path) -> Value {
     let raw = std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));

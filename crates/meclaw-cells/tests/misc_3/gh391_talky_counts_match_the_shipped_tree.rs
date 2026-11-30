@@ -325,6 +325,41 @@ fn word(n: usize) -> &'static str {
         // fifty-six leaving), the round unchanged.
         (98, "ninety-eight"),
         (170, "one hundred and seventy"),
+        // w3 anstoss (GH #1658): the keeper's turn into `./curator` on
+        // `in_round_open` -- one hundred and seventy-one, seventy-three of round,
+        // the boundary unchanged (the memory leg's way back replaced the
+        // collector's `recall` edge one for one).
+        (171, "one hundred and seventy-one"),
+        // w3 heard turn (GH #1555), stacked on anstoss: the silent call's
+        // sections reach the curator by the policy's stamp, `./splitter ->
+        // ./curator` on `in_section` -- one hundred and seventy-two,
+        // seventy-four of round, the boundary unchanged.
+        (172, "one hundred and seventy-two"),
+        // GH #1670: the model's `code` call `./dispatcher ->
+        // ./curator`, its inner calls `./curator -> .` and their results back
+        // `. -> ./curator` -- one hundred and seventy-four, seventy-four of
+        // round, the boundary one hundred (forty-three doors, fifty-seven
+        // leaving).
+        (100, "one hundred"),
+        (174, "one hundred and seventy-four"),
+        // Both stacked (GH #1672 after master e3bdee31b): GH #1670's three edges
+        // and the heard turn's one -- one hundred and seventy-five,
+        // seventy-five of round, the boundary one hundred.
+        (75, "seventy-five"),
+        (175, "one hundred and seventy-five"),
+        // w3 wandtraeger (GH #1659): the curator's transfer doors `in_export`
+        // and `in_import` and its three exits `export_done`, `dump` and the
+        // refusal as `error` -- with the heard turn's edge one hundred and
+        // seventy-seven, the boundary one hundred and three (forty-four doors,
+        // fifty-nine leaving), the round unchanged.
+        (103, "one hundred and three"),
+        (177, "one hundred and seventy-seven"),
+        // Both stacked (GH #1673 after master af0dd7750): GH #1670's three
+        // edges, wandtraeger's five and the heard turn's one -- one hundred and
+        // eighty, seventy-five of round, the boundary one hundred and five
+        // (forty-five doors, sixty leaving).
+        (180, "one hundred and eighty"),
+        (105, "one hundred and five"),
     ]
     .into_iter()
     .collect();

@@ -662,6 +662,41 @@ pub struct LlmParams {
     /// package key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_calibration: Option<crate::llm::calibration::DecisionCalibration>,
+    /// GH #1665 (R-78-4, R-W3-3): the form the model writes its tool calls
+    /// in, as its catalogue row states it. `None` (the default) = the classic
+    /// form, one call object per tool; `code` = the model writes the calls as
+    /// code. The cell never sends it to a provider: it travels in the package
+    /// line to the curator, which builds the window by it. A package key.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "tool_form_named"
+    )]
+    pub tool_form: Option<ToolForm>,
+}
+
+/// GH #1665: the forms a model writes its tool calls in beside the classic
+/// one (which is the absent key, never a value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolForm {
+    /// The model writes its tool calls as code.
+    Code,
+}
+
+/// GH #1665: a `tool_form` other than `"code"` is refused by the param's
+/// name (serde's own message names only the variant); `null` is absent.
+fn tool_form_named<'de, D>(de: D) -> Result<Option<ToolForm>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(de)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s == "code" => Ok(Some(ToolForm::Code)),
+        Some(_) => Err(serde::de::Error::custom(
+            "tool_form must be \"code\" (absent = the classic form)",
+        )),
+    }
 }
 
 /// GH #1260: a host takes a forced tool call unless its package says not.
@@ -845,47 +880,16 @@ fn with_cache_knobs_checked(raw: &Value) -> Result<Value, String> {
 /// prompt prices the curator weighs a cached window with; GH #1085 the two
 /// rates the window estimate counts a prompt with; GH #1318 the price steps
 /// by prompt length; GH #1431 the cache-write price; GH #1558 the decider's
-/// calibration.
-pub const MODEL_PACKAGE_KEYS: &[&str] = &[
-    "model",
-    "base_url",
-    "wire_dialect",
-    "reasoning_effort",
-    "reasoning_wire",
-    "reasoning",
-    "thinking_budget",
-    "max_tokens",
-    "temperature",
-    "external_timeout_ms",
-    "provider_extra",
-    "model_prompt",
-    "cache_mode",
-    "cache_ttl_s",
-    "context_window",
-    "supported_params",
-    "max_output",
-    "input_soft",
-    "input_hard",
-    "cost_in",
-    "cost_cached_in",
-    // GH #1431: the cache-write price -- a contract change, made on purpose.
-    "cost_cache_write",
-    // GH #1318: the price steps by prompt length.
-    "price_tiers",
-    "chars_per_token",
-    "tokens_per_image",
-    "tool_choice_required",
-    // GH #1273: the protocol and the credential the model's row needs -- a
-    // registry push moves the cell onto another provider.
-    "provider",
-    "credential_ref",
-    // GH #1350 (I1): the row's output rate, from which the operation
-    // timeout of the served model is derived.
-    "output_tps",
-    // GH #1558: the decider's calibration -- a contract change, made on
-    // purpose: a push moves the model and its curves together.
-    "decision_calibration",
-];
+/// calibration; GH #1665 the form the model writes its tool calls in.
+///
+/// GH #1678 (R-W3-4): the list is the `model_package_keys` of
+/// `llm-registry/package-schema.json` of the colony's template tree, read once
+/// at start ([`crate::llm::package_schema::install_from`]); a new key is a
+/// line there, no build.
+/// Its history (GH #1273 provider and credential, GH #1350 `output_tps`,
+/// GH #1558 calibration, GH #1665 `tool_form`) is that file's in git.
+pub static MODEL_PACKAGE_KEYS: crate::llm::package_schema::SchemaKeys =
+    crate::llm::package_schema::SchemaKeys::new(|s| s.model_package_keys.as_slice());
 
 /// GH #1097: the allowance for the first token on top of the output time in
 /// the timeout chain (`docs/cell-types.md` § timeout chain): three times the
@@ -1120,6 +1124,10 @@ impl LlmParams {
     /// message never echoes the `api_key` value (Plan § 12-API_KEY).
     #[doc(hidden)]
     pub fn parse(raw: &serde_json::Value) -> Result<Self, String> {
+        // GH #1678 (K ruling B): a start that found no package schema in its
+        // template tree builds no llm cell -- at boot, in --validate, on a
+        // growth (`llm_package_schema_missing`).
+        crate::llm::package_schema::require()?;
         let raw = with_cache_knobs_checked(raw)?;
         let p: Self = serde_json::from_value(raw).map_err(|e| format!("invalid LlmParams: {e}"))?;
         // `provider` is the wire protocol, not the vendor: a closed list, one
@@ -1690,6 +1698,8 @@ pub(crate) const KNOWN_PARAM_KEYS: &[&str] = &[
     "tool_choice_required",
     // GH #1558: the decider's calibration, a package key.
     "decision_calibration",
+    // GH #1665: the form the model writes its tool calls in, a package key.
+    "tool_form",
     // P10 auth dimension.
     "auth",
     "auth_ref",
@@ -2579,7 +2589,7 @@ mod tests {
 
     #[test]
     fn the_package_keys_are_known_and_mutable() {
-        for key in MODEL_PACKAGE_KEYS {
+        for key in MODEL_PACKAGE_KEYS.iter() {
             assert!(KNOWN_PARAM_KEYS.contains(key), "{key} unknown");
             assert!(!IMMUTABLE_PARAM_KEYS.contains(key), "{key} immutable");
         }
@@ -2590,6 +2600,7 @@ mod tests {
     /// the model lists.
     #[test]
     fn gh1037_the_budget_is_own_cap_then_package_then_default() {
+        meclaw_testing::install_repo_package_schema(crate::llm::package_schema::install_from);
         let budget = |extra: Value| {
             let mut raw = api_key_raw();
             for (k, v) in extra.as_object().cloned().unwrap_or_default() {
@@ -2683,6 +2694,7 @@ mod tests {
     /// by name; unstated they are the cell's defaults.
     #[test]
     fn the_rates_of_the_window_are_package_keys() {
+        meclaw_testing::install_repo_package_schema(crate::llm::package_schema::install_from);
         for key in ["chars_per_token", "tokens_per_image"] {
             assert!(MODEL_PACKAGE_KEYS.contains(&key), "{key}");
         }
@@ -3005,6 +3017,7 @@ mod tests {
 
     #[test]
     fn the_cache_keys_are_package_keys() {
+        meclaw_testing::install_repo_package_schema(crate::llm::package_schema::install_from);
         for key in ["cache_mode", "cache_ttl_s", "context_window"] {
             assert!(MODEL_PACKAGE_KEYS.contains(&key), "{key} is no package key");
             assert!(KNOWN_PARAM_KEYS.contains(&key), "{key} unknown");

@@ -478,6 +478,15 @@ pub fn curator(extra: &[(&str, &str, Value)]) -> Hive {
             "sections",
             json!({"memory": {"lane": "sidecar", "mark": "topic"}}),
         ),
+        // GH #1555: the sections talky's silent call may write, as talky's
+        // curator marker ships them (the curator itself ships none).
+        (
+            "policy",
+            "silent_sections",
+            read_json(&repo("templates/talky/curator/config.json"))["override_params"]["policy"]
+                ["silent_sections"]
+                .clone(),
+        ),
     ];
     for c in NOTE_KNOB_CELLS {
         over.push((c, NOTE_KNOB, json!("1")));

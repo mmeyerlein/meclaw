@@ -623,8 +623,9 @@ async fn await_catalog(h: &ColonyHandle, root: &std::path::Path, composite: &str
     .await
 }
 
-/// Waits until the history tools (cogny: their family) stand in the curator's
-/// menu -- the boot receipt asks, the curator answers. The hang mark is the
+/// Waits until the history tools stand in the curator's menu -- the boot
+/// receipt asks, the curator answers. GH #1671: the ledger holds them whole
+/// (the collector folds nothing); the family is the policy's form per call. The hang mark is the
 /// abort, never a verdict.
 async fn await_menu(h: &ColonyHandle, root: &std::path::Path, composite: &str) {
     let desc = format!(
@@ -635,7 +636,7 @@ async fn await_menu(h: &ColonyHandle, root: &std::path::Path, composite: &str) {
         &desc,
         || {
             let names = ledger_tools(root, composite);
-            let ready = names.iter().any(|n| n == HISTORY_FAMILY);
+            let ready = HISTORY_TOOLS.iter().all(|t| names.iter().any(|n| n == t));
             async move { ready.then_some(()) }
         },
         || async move {
@@ -730,6 +731,7 @@ async fn deliveries_of(h: &ColonyHandle, to: &str, route: &str, call_id: &str) -
 /// search in the core finds the core's block and nothing of the talky's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_model_reads_its_own_wall_and_never_another() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !shipped() {
         eprintln!("a template of this road did not travel into this tree -- skipped (GH #49)");
         return;

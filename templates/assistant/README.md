@@ -1,7 +1,7 @@
-# `assistant@4.1.2`
+# `assistant@4.1.3`
 
 One generation of one person's agent.
-**Four refs at three templates, one cell with its own store, no container at all,** and one hundred and fifty-two edges.
+**Four refs at three templates, one cell with its own store, no container at all,** and one hundred and fifty-six edges.
 
 | what | it is | why it is at THIS level |
 |---|---|---|
@@ -142,6 +142,8 @@ and names that path on `export_done`; the member (since 1.9.3) routes every part
 `crates/meclaw-cells/tests/misc_6/gh712_the_transfer_rim_of_every_talky_is_the_rule.rs` renders it
 for a node the template does not have and holds the template's own talkys to it.
 
+**The curators travel on the same rim (since [#1659](https://github.com/mmeyerlein/meclaw/issues/1659)).** Every talky's `in_export` reaches its curator beside its keeper, and a part addressed `talky/curator` or `talky-chat/curator` is taken by the talky its first segment names, exactly like a keeper's; inside the talky the edge on `hop.import_hive.endsWith('/curator')` hands it to `./curator` instead of the keeper. `./cogny` has a pair of its own: `. -> ./cogny` on `in_export`, `. -> ./cogny` on `in_import` with `hop.import_hive.startsWith('cogny/')`, and `./cogny -> .` on `export_done` and `dump`. An export that names a generation therefore says `export_done` once per keeper and once per curator, five times with the shipped generation. The set, its format and the empty-wall rule are the curator's (`templates/curator/README.md` § The wall travels).
+
 **What the SENDER draws.** A connect point is a permission, not an edge: `in_pack`,
 `pack_ack`, `recall`, `in_bundle`, `tool` and `schemas` now name `./talky-chat` beside
 `./talky` and `./cogny`. The identity pack in and its receipt out are drawn for that rim by
@@ -174,7 +176,7 @@ And since 2.0.0, a **channel, no**:
 
 ```
 assistant/
-  config.json            the level: forty-six lanes, four drain pairings, one hundred and fifty-two edges
+  config.json            the level: forty-six lanes, four drain pairings, one hundred and fifty-six edges
   talky/config.json      a ref to talky, at the version its because names
   talky-chat/config.json the same ref, for the channel chat
   cogny/config.json      a ref to cogny, at the version its because names
@@ -326,7 +328,7 @@ door `. -> <generation>` every growth recipe draws.
 | `in_seed_ask` | the voice channel's ask for the **seed** of a live session (`hop.call_id`, `hop.engine`, `hop.session_id`, `hop.reason`, `hop.renewal_n`); the member's edge promotes `context.audience_set`, this level carries it through to the one surface of its channel (guarded on `context.channel_node` like `in_delegation`), whose edge into its curator sets the handle `context.live` (D58 live). Answered with exactly one `seed`. Since #1279 |
 | `in_seed_line` | one **line of the start window** (`{live|session_id, position: head|tail, order?, lasts: session|always, text}`, no kind since D58 judge #1480), to the one surface of its channel (guarded on `context.channel_node` like `in_delegation`), put in its place into the next seed. Since #1279 |
 | `in_call_end` | the **end of a voice call** (the voice cell's final `usage`, `hop.call_id`, `hop.engine`, `hop.session_id`), drawn by the set; the member's edge promotes `context.audience_set`, and the ask goes to the one surface of its channel (guarded on `context.channel_node` like `in_seed_ask`), whose curator hears it as `in_live_end` and answers with one `live_facts` (D58 live). Since [#1369](https://github.com/mmeyerlein/meclaw/issues/1369) |
-| `in_export` | a demand for the one store this generation holds that the member cannot recompute: the session ledger inside `./talky`. Pure transit, no modifier — the lane is named the same on both sides. **Paired**: see `dump`. Since 2.1.0 (#475) |
+| `in_export` | a demand for the stores this generation holds that the member cannot recompute: the session ledger of every keeper and, since #1659, the wall of every curator (`talky/curator`, `talky-chat/curator`, `cogny/curator`). Pure transit, no modifier — the lane is named the same on both sides. **Paired**: see `dump`. Since 2.1.0 (#475) |
 | `in_import` | one part of such a document, for a generation that is already running. Same crossing, same pairing. WHICH generation a part belongs to is decided one level up, by the edge that addresses this assistant. Since 2.1.0 (#475) |
 | `in_model` | a **model package** of the colony's `llm-registry` for ONE model cell of this generation, a params-only body addressed by `hop.subscriber` (the cell's full path). Only cells of the shell may reach into a member, and only onto a door the target hive declares (R-80-5), so this is the registry's one way in: the builder's push edges end on this path, never on a rim. This level hands each push to the rim that holds the cell it names (`hop.subscriber` matching `/<rim>/<cell>` or `/<rim>/curator/<cell>` at its end, for `./talky`, `./talky-chat` and `./cogny`), and that rim's own `in_model` door hands it on. A push that names no cell of this level takes no edge. A refusal comes back as `model_refused`. Since [#1616](https://github.com/mmeyerlein/meclaw/issues/1616) |
 
@@ -339,7 +341,7 @@ door `. -> <generation>` every growth recipe draws.
 | `closed` | a conversation of a talky surface ended, right behind its `write` (GH #1305): only when the surface's curator writer knob `conversation_events` is `"1"`; hop `session_id`, `channel`, `channel_node`, `audience_set`, `opened_at`, `closed_at`, `reason`, `turns_person`, `turns_assistant`, `last_turn_id`, `degraded`, no text |
 | `inner_silent` | an inner turn a talky surface answered with silence -- nothing went to the channel (GH #1305): hop `inner_source`, `turn_id`, no text; only when that surface's dispatcher knob `conversation_events` is `"1"` |
 | `turn_write` | one finished turn per message, after every stored turn and every stored answer — never a batch (GH #298, ruling Q11) |
-| `sidecar` | **one section** of the block the answer carried, one message per section, since 2.6.0 ([#607](https://github.com/mmeyerlein/meclaw/issues/607)). It is `extraction` grown a dimension: the same fence, opened with ```` ```sidecar ```` rather than ```` ```memory ````, holding ONE object with one key per section, cut up by the splitter inside `./talky` and stamped with `hop.section`. This level neither reads a section nor knows which ones exist — the sections a turn may carry are the OFFERS its answerers made, and an answerer may sit outside this generation entirely — so the lane leaves undivided and the MEMBER sorts it. It REPLACES `extraction`, which `talky@9.0.2` no longer has; the member still carries an `extraction` edge for a generation grown against an older surface |
+| `sidecar` | **one section** of the block the answer carried, one message per section, since 2.6.0 ([#607](https://github.com/mmeyerlein/meclaw/issues/607)). It is `extraction` grown a dimension: the same fence, opened with ```` ```sidecar ```` rather than ```` ```memory ````, holding ONE object with one key per section, cut up by the splitter inside `./talky` and stamped with `hop.section`. This level neither reads a section nor knows which ones exist — the sections a turn may carry are the OFFERS its answerers made, and an answerer may sit outside this generation entirely — so the lane leaves undivided and the MEMBER sorts it. It REPLACES `extraction`, which `talky@9.0.3` no longer has; the member still carries an `extraction` edge for a generation grown against an older surface |
 | `answer_check` | the **sent answer** for the checker the member binds, since [#1255](https://github.com/mmeyerlein/meclaw/issues/1255): one message per section the splitter inside `./talky` or `./talky-chat` names in its knob `answer_check`, after the answer -- hop `{route, section, turn_id, section_written}`, body `{"messages": [], "section", "verify_answer"}`. Carried out of both surfaces unchanged, on the same terms as `sidecar` and never sorted with it: it holds the answer text, and a section on `sidecar` reaches every app of the member. Without the knob nothing travels; `./cogny` raises none |
 | `stamp` | the **route stamp** of every turn for a reader the member binds, since [#1304](https://github.com/mmeyerlein/meclaw/issues/1304): one message per turn when the route cell inside `./talky` or `./talky-chat` has its knob `stamp_out` `"1"` -- body `stamp` = `{turn_id, session_id, channel, audience_set, path, intent, choices, duration}`, no text and no turn notes. Carried out of both surfaces unchanged. Without the knob nothing travels; `./cogny` has no route cell |
 | `seed` | the answer to one `in_seed_ask` (`{messages: [{role, text}], est_tokens, judge}`, `hop.live`, `hop.session_id`, `hop.renewal_n` back, `context.call_id` set by the surface from the handle), for the voice channel's `in_seed`. Since [#1279](https://github.com/mmeyerlein/meclaw/issues/1279) |
@@ -356,7 +358,7 @@ door `. -> <generation>` every growth recipe draws.
 | `tool_result` | the answer of this generation's own tool hive, declared since 2.5.1 with `at: ["./tools"]` and **not** carried at this rim: both ends of a tool round are inside this level. The declaration exists so an app of the member may observe the answer as a fan-out v-lane out of `./tools` — what the app makes of a refusal or a build receipt is the app's business, because the lane carries everything the hive answers |
 | `build` | a structural wish leaving this generation, or a manifest being submitted by whoever drafted it. The one lane on which a tool of this assistant reaches OUT of the assistant — declared rather than hidden, for the same reason `sandbox_union` exists one level down (GH #425) |
 | `pack_ack` | the receipt one `in_pack` answers with — **three times** per pack since #877, once per occupant rim, and that is the fan-out's arithmetic rather than a defect (`./cogny` answers once for both of its brains). A caller here counts occupants, not packs; the sender reads its own delivery off `hop.pack_owner` and `hop.error_code`, which every receipt carries. Joining the two would need a cell at this level to hold them, and this level holds no state of any kind. Since 2.4.0 it rides the road it came in on: the same `"at"` connect points, one v-lane per rim, back out to whoever drew the corridor — a v-lane is judged at BOTH ends, so the level that vouches for the push vouches for the receipt too (#561). Since 2.1.0 (#458) |
-| `export_done` | the keeper inside `./talky` wrote its whole session ledger itself and says where: `hop.seed_dir` (relative to the fence its store declares), `hop.export_hive`, `hop.export_of`, `hop.rows_written`. Carried out of this level unchanged. Since 2.5.0 ([#555](https://github.com/mmeyerlein/meclaw/issues/555)) |
+| `export_done` | the keeper inside `./talky` wrote its whole session ledger itself and says where: `hop.seed_dir` (relative to the fence its store declares), `hop.export_hive`, `hop.export_of`, `hop.rows_written`. Carried out of this level unchanged. Since 2.5.0 ([#555](https://github.com/mmeyerlein/meclaw/issues/555)); since #1659 also every curator of the generation, for its wall (`hop.export_hive` its path, `cogny/curator` out of `./cogny`) |
 | `dump` | the receipt of one applied import part (`hop.rows_written`, `hop.export_final == "1"` on the last). Since #555 that is all this lane carries. **Drain it with a PLAIN `hop.route == 'dump'` test** — an edge that also tested a second hop key reads as no drain under the `required_drains` probe. The member does exactly that and carries it out of the level. A refusal never travels here: the surface normalises a porter refusal into `error` before it reaches this level. Since 2.1.0 (#475) |
 | `run_answer` | the end of a run, `at: ["./cogny"]`: the brain's `answer`, `error` or `model_refused` of a turn with a non-empty `context.run_id`, onto the cell of the app that handed the run. Docks at the brain and never reaches this rim (§ *A run*) |
 | `run_tool_result` | a tool result of a run, `at: ["./tools"]`: a tap beside `./tools -> ./cogny`, onto the same cell. Docks at the tool hive (§ *A run*) |
@@ -446,10 +448,10 @@ same question:
 
 | leg | when | knob |
 |---|---|---|
-| the **ambient** leg | before the brain is called, every turn | `memory_tier` — `"1"` for the surface since [#535](https://github.com/mmeyerlein/meclaw/issues/535) |
+| the **ambient** leg | before the brain is called, every turn | `memory_tier` at the surface's curator (`curator/push`, on the collector until [#1658](https://github.com/mmeyerlein/meclaw/issues/1658)) — `"1"` for the surface since [#535](https://github.com/mmeyerlein/meclaw/issues/535) |
 | the **tool** `memory_recall` | when the model asks for it by name | no knob at all since [#552](https://github.com/mmeyerlein/meclaw/issues/552): the member's own memory declares the tool and answers the call, and this level draws the four edges that reach it |
 
-`collector@` ships `memory_tier` empty and `talky` leaves it that way, which is
+`curator@` ships `memory_tier` empty and `talky` leaves it that way (its curator then answers each round with an empty leg at once), which is
 right for a `talky` standing on its own: no hive stands beside it, so a per-turn
 `recall` would leave for an address nobody wired. This level is the other case
 and the **only** place that can know it — it is instantiated into a member that
@@ -459,7 +461,7 @@ model decided to ask, and the half whose job is to answer fast paid a second
 round trip for what a cheap leg puts in front of the first call.
 
 So the value stands on the ref marker in `talky/config.json`, as
-`override_params["collector/assemble"].memory_tier`, beside the two overrides
+`override_params["curator/push"].memory_tier` (since [#1658](https://github.com/mmeyerlein/meclaw/issues/1658): the curator asks when the round opens; the collector only gathers the leg), beside the two overrides
 that are there for the same reason and no other — the surface's model
 ([#516](https://github.com/mmeyerlein/meclaw/issues/516)) and its declared tool
 list ([#529](https://github.com/mmeyerlein/meclaw/issues/529)). All three say one
@@ -672,7 +674,10 @@ the very path the dispatch left from, and a door that asks only about
 **Both consult edges drop `context.turn_id`** (since `2.8.1`,
 [#728](https://github.com/mmeyerlein/meclaw/issues/728)). The core's rounds are the core's: it
 mints their ids, so two `consult_cogny` calls in one bundle are two rounds of the core instead of
-one key meeting its own fan-in guard. The return is correlated by `consult_id` alone: the
+one key meeting its own fan-in guard. Before it is dropped, the asker's turn id rides on as
+`context.consult_turn` (all six edges into `./cogny`, GH #1658): the core keys its round
+`<consult_turn>:<tool_call_id>`, because a provider that leaves its call ids empty gets them
+filled by index, and every consult of a session would then ask as `call-0`. The return is correlated by `consult_id` alone: the
 surface's collector finds the member turn that asked on the `depart` row it wrote when the
 consult left, and the answer carries that turn as `hop.turn_id`. How long an answer counts as
 part of that turn is `late_after_ms`, set at its default of 30000 on BOTH ref markers
@@ -846,12 +851,12 @@ keepers could not be told apart on them; see *One talky per channel* above.
 `every_edge_around_the_one_talky_has_a_twin_around_the_other` derives both halves from the
 file rather than from this sentence.
 
-Thirty more edges do not touch either keeper at all — since #1479 `./cogny -> ./followup` twice (the `memory` branch and the receipt), `./followup -> ./cogny` twice (`in_note_held`, and an `in_note` that names no hearing surface) and the two between `./followup` and its store; `./cogny -> ./tools` twice and
+Thirty-four more edges do not touch either keeper at all — since #1479 `./cogny -> ./followup` twice (the `memory` branch and the receipt), `./followup -> ./cogny` twice (`in_note_held`, and an `in_note` that names no hearing surface) and the two between `./followup` and its store; `./cogny -> ./tools` twice and
 `./tools -> ./cogny` twice (the same two lane pairs, drawn for the core), `./cogny -> .`
-ten times (`error`, since #552 the memory road's `tool` and `schemas`, since #908 the `file_` tools, since #916 the core's own `sidecar`, since #926 its curator's `stats`, since #949 `thing_seen`, since #950 the `lib_` tools, since #951 the `object_` tools, and since #1616 a refused model package, `model_refused`),
-`. -> ./cogny` eight times (the two answers coming back, on one edge guarded by
-`context.tool_caller`, the mutation receipt since #553, another hive's pin since #916, since #926 a stats question whose `hop.stats_role` names the core, and since #949 a push candidate and an app's ledger read whose `hop.organ` names the core, since #1303 another hive's notes, and since #1616 a model package whose `hop.subscriber` names a cell of the core), `./tools -> .` on
-`build`, and `. -> ./tools` on `in_build_result` — which makes **one hundred and fifty-two**
+twelve times (`error`, since #552 the memory road's `tool` and `schemas`, since #908 the `file_` tools, since #916 the core's own `sidecar`, since #926 its curator's `stats`, since #949 `thing_seen`, since #950 the `lib_` tools, since #951 the `object_` tools, since #1616 a refused model package, `model_refused`, and since #1659 the curator's transfer receipts `export_done` and `dump`),
+`. -> ./cogny` ten times (the two answers coming back, on one edge guarded by
+`context.tool_caller`, the mutation receipt since #553, another hive's pin since #916, since #926 a stats question whose `hop.stats_role` names the core, and since #949 a push candidate and an app's ledger read whose `hop.organ` names the core, since #1303 another hive's notes, and since #1616 a model package whose `hop.subscriber` names a cell of the core, and since #1659 `in_export` and `in_import` for the core's curator), `./tools -> .` on
+`build`, and `. -> ./tools` on `in_build_result` — which makes **one hundred and fifty-six**
 for the level. The one that moved last is `./talky -> .`: it carried `extraction`
 until 2.6.0 and carries `sidecar` now, since #908 it carries the `file_` tools
 as well, since #926 the curator's `stats`, since #949 `thing_seen`, since #950 the `lib_`
@@ -915,7 +920,7 @@ comes afterwards.**
  "ctx": {"model": "<the reasoning core's model>",
          "model_surface": "<the conversation surface's model>"},
  "diff": {
-  "add_nodes": [{"name": "assistants/scribe", "template": "assistant@4.1.2",
+  "add_nodes": [{"name": "assistants/scribe", "template": "assistant@4.1.3",
                  "override_params": {"cogny/brain": {"temperature": 0.2}}}],
   "add_edges": [
     {"from": "./assistants", "to": "./assistants/scribe",

@@ -105,6 +105,12 @@ harness = "assemble_judge"
 match = "^gh_d58_judge_"
 harness = "curator_judge"
 
+# GH #1657 (wave w3, strand entscheider): the topic for deciders on `./history`
+# beside the pins of the target's section.
+[[rule]]
+match = "^gh1657_a_topic_"
+harness = "curator_judge"
+
 # The pins of the registered sidecar sections (GH #1473): one binary of their
 # own, so no curator part moves; one of them drives the objects hive too.
 [[rule]]
@@ -143,6 +149,42 @@ harness = "curator_notes"
 [[rule]]
 match = "^gh_d54s_wohlfilter_"
 harness = "curator_notes"
+
+# w3 anstoss (GH #1658): the pins of the recall the curator asks when a round
+# opens, one binary of their own, so no curator part moves.
+# GH #1673: the pins of the inner rows of a `code` call on the
+# wall, one binary of their own, so no curator part moves.
+[[rule]]
+match = "^gh1673_"
+harness = "curator_code"
+
+# GH #1674: the pins of the leaf `variables` of a code target,
+# beside the wall's inner rows, so no curator part moves.
+[[rule]]
+match = "^gh1674_"
+harness = "curator_code"
+
+[[rule]]
+match = "^gh1658_"
+harness = "curator_anstoss"
+
+# GH #1702: the gap's own recall carries `recall_held_since` like the
+# round's ask of GH #1658, beside its pins.
+[[rule]]
+match = "^gh1702_"
+harness = "curator_anstoss"
+
+# GH #1671: the pins of the menu's form built by the curator, beside
+# the menu pins of the lead's binary, so no curator part moves.
+[[rule]]
+match = "^gh1671_"
+harness = "curator_lead"
+
+# GH #1672: the pins of the `code` call as a feed of the policy's
+# REPL, beside the pins of the code form, so no curator part moves.
+[[rule]]
+match = "^gh1672_"
+harness = "curator_lead"
 
 # D58 lead (GH #1474): the pins of the switch as a hive of its own, one
 # binary of their own, so no curator part moves.
@@ -183,6 +225,13 @@ harness = "simple_agent"
 
 [[rule]]
 match = "^gh_d58_proof_"
+harness = "curator_proof"
+
+# w3 wandtraeger (GH #1659): the transfer of the curator's wall boots the shipped
+# curator in a real colony, like the proofs beside it; in `misc` the file would
+# shift every later file one part further.
+[[rule]]
+match = "^gh1659_"
 harness = "curator_proof"
 
 # d54g (GH #1502): the pins of the wave in binaries of their own or beside their
@@ -324,6 +373,12 @@ harness = "assemble_judge"
 match = "^gh1556_the_route_"
 harness = "assemble_judge"
 
+# GH #1657 (wave w3, strand entscheider): the route's fold of the deciders' section
+# beside the route's judge pins (`assemble` stands at max_files).
+[[rule]]
+match = "^gh1657_the_route_"
+harness = "assemble_judge"
+
 # GH #1585 (wave d54s, strand richter): the second judge's three points beside
 # the route's judge pins.
 [[rule]]
@@ -340,6 +395,12 @@ harness = "assemble_judge"
 
 [[rule]]
 match = "^gh1558_"
+harness = "llm"
+
+# GH #1665 (wave w3, strand merkmal): the pins of the tool form beside the
+# other package pins of the llm cell.
+[[rule]]
+match = "^gh1665_"
 harness = "llm"
 
 # GH #1532 (strand raten, point 4): the push's pin of the row's image cost on

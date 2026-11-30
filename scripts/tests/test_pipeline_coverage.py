@@ -11,6 +11,7 @@ import io
 import json
 import os
 import pathlib
+import select
 import shutil
 import subprocess
 import sys
@@ -1329,6 +1330,56 @@ class CoverageLaneLeaseTest(unittest.TestCase):
             coverage._cmd_coverage(self.build_args("lane-a"))
         self.assertEqual("welle-dev-tempo/dt-w6", seen[0]["holder"])
         self.assertIsNone(store.lease_who(db, "lane:lane-a"), "released after the build")
+
+    def lane_run(self, hosts, db):
+        """One build on lane-a whose token check passes and whose lane run
+        fails: (the lane command, the lease row during it)."""
+        got = {}
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == "timeout":
+                got["cmd"], got["row"] = cmd, store.lease_who(db, "lane:lane-a")
+                return subprocess.CompletedProcess(cmd, 1)
+            return subprocess.CompletedProcess(cmd, 0)
+        with mock.patch.dict(os.environ, {"MECLAW_LANES_FILE": str(hosts)}), \
+                mock.patch.object(coverage, "lane_up", return_value=True), \
+                mock.patch.object(coverage.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            coverage._cmd_coverage(self.build_args("lane-a"))
+        return got["cmd"], got["row"]
+
+    def test_the_lane_lease_outlives_the_kill_of_the_build(self):
+        # covlane review m1: the lease ran out at the outer timeout counted from
+        # the take, the build lives up to `--kill-after` past that timeout
+        # counted after the token check -- in that window the pool let a pass
+        # on the lane beside the dying build.
+        hosts = self.dir / "lanes"
+        hosts.write_text("lane-a user@lane-a.invalid\n")
+        db = store.open(str(self.dir / "p.db"))
+        self.addCleanup(db.close)
+        cmd, row = self.lane_run(hosts, db)
+        outer, kill = int(cmd[2]), int(cmd[1].split("=", 1)[1])
+        self.assertEqual("--kill-after=%d" % coverage.KILL_AFTER_S, cmd[1])
+        self.assertGreaterEqual(row["ttl_s"], outer + kill + coverage.LEASE_MARGIN_S)
+        self.assertGreater(coverage.LEASE_MARGIN_S, 0)
+
+    def test_the_end_of_the_lane_lease_wakes_the_pool(self):
+        # covlane review m2: the release of the lease rang nobody -- a waiter
+        # parked by "you are woken" got its offer only from the next foreign
+        # pool write or its 30 s watchdog. The pool's wake file now rings.
+        from pipeline import schedule
+        hosts = self.dir / "lanes"
+        hosts.write_text("lane-a user@lane-a.invalid\n")
+        db = store.open(str(self.dir / "p.db"))
+        self.addCleanup(db.close)
+        fd = schedule._wake_open(str(self.dir / "p.db"))
+        self.assertIsNotNone(fd)
+        self.addCleanup(os.close, fd)
+        self.assertEqual([], select.select([fd], [], [], 0)[0], "rung before the build")
+        _cmd, row = self.lane_run(hosts, db)
+        self.assertEqual("welle-dev-tempo/dt-w6", row["holder"])
+        self.assertIsNone(store.lease_who(db, "lane:lane-a"), "released after the build")
+        self.assertEqual([fd], select.select([fd], [], [], 0)[0], "the release rang no wake")
 
 
 if __name__ == "__main__":

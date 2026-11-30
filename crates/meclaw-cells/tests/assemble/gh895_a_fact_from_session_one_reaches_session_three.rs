@@ -94,6 +94,9 @@ const OTHER_REPLY: &str = "Try The Cruel Sea by Nicholas Monsarrat.";
 const QUESTION: &str = "Sorry, my memory is a sieve these days and I keep mixing up the \
                         family news I told you about, so where does my sister Hannah live now?";
 const GAP: &str = "Hannah ferry Porto";
+/// The first turn of the gap lock's second session: the person comes back to
+/// Hannah without the fact (GH #1702).
+const TOPIC_SAID: &str = "Hannah sent me photos of her new flat by the sea.";
 
 /// The member of the worked example and its generation, one segment shorter
 /// than `examples/organism`, exactly as `gh841` reads them.
@@ -319,13 +322,15 @@ fn turn_context(surface: &str) -> Value {
     c
 }
 
-/// The collector's ask, key for key (`collector` `head` + `recall_ask`).
+/// The ask `./push` builds when a round opens, key for key (`own_ask`, GH
+/// #1658: the collector's eight and `recall_held_since`).
 fn ask_hop(extra: &[(&str, &str)]) -> Map<String, Value> {
     let mut h = as_map(
         &json!({"route": "recall", "phase": "recall", "turn_id": "S-895#4",
                                "session_id": "S-895", "iter": "0",
                                "recall_query": QUESTION, "memory_tier": "1",
-                               "recall_window_from": "", "recall_window_to": ""}),
+                               "recall_window_from": "", "recall_window_to": "",
+                               "recall_held_since": ""}),
     );
     for (k, v) in extra {
         h.insert((*k).to_string(), json!(v));
@@ -333,6 +338,10 @@ fn ask_hop(extra: &[(&str, &str)]) -> Map<String, Value> {
     h
 }
 
+/// GH #1658 (R-39-5): the round of every surface opens at its curator -- the
+/// keeper's `turn` reaches it on `in_round_open`, beside the collector's
+/// `in_turn`, and goes on to `./policy`, which hands it to `./push`; the
+/// collector asks no recall any more.
 #[test]
 fn the_ask_of_every_surface_reaches_its_curator() {
     if !shipped() {
@@ -340,17 +349,34 @@ fn the_ask_of_every_surface_reaches_its_curator() {
     }
     let t = shipped_table();
     for surface in SURFACES {
-        let from = format!("{GEN}/{surface}/collector/assemble");
-        let start = Headers::from_parts(as_map(&turn_context(surface)), ask_hop(&[]));
-        let (trace, arrived) = walk(&t, &from, start);
+        let keeper = format!("{GEN}/{surface}/session-keeper");
+        let curator = format!("{GEN}/{surface}/curator");
+        let hop = as_map(&json!({"route": "turn", "phase": "", "channel": "chat:895",
+                                  "session_id": "S-895", "turn_id": "S-895#4"}));
+        let start = Headers::from_parts(as_map(&turn_context(surface)), hop);
+        let out = apply_edges(&t, &Path::new(&keeper), &start);
+        let targets: Vec<String> = out.iter().map(|d| d.target.as_str().to_string()).collect();
+        assert!(
+            targets.contains(&format!("{GEN}/{surface}/collector")),
+            "{surface}: the keeper's turn still reaches the collector: {targets:?}"
+        );
+        let at = out
+            .into_iter()
+            .find(|d| d.target.as_str() == curator)
+            .unwrap_or_else(|| {
+                panic!("{surface}: the keeper's turn reaches the curator: {targets:?}")
+            });
+        assert_eq!(hop_of(&at.headers_out, "route"), "in_round_open");
+        let (trace, arrived) = walk(&t, &curator, at.headers_out);
         assert_eq!(
             trace.last().map(String::as_str),
             Some(format!("{GEN}/{surface}/curator/policy").as_str()),
-            "{surface}: the collector's ask goes to the curator, which builds its question \
-             (OR-KY-G4): {trace:?}"
+            "{surface}: the round that opens goes to the curator's policy, which hands it \
+             to the push (OR-KY-G4, GH #1658): {trace:?}"
         );
-        assert_eq!(hop_of(&arrived, "route"), "in_recall_ask");
-        assert_eq!(hop_of(&arrived, "recall_query"), QUESTION);
+        assert_eq!(hop_of(&arrived, "route"), "in_round_open");
+        assert_eq!(hop_of(&arrived, "turn_id"), "S-895#4");
+        assert_eq!(hop_of(&arrived, "session_id"), "S-895");
     }
 }
 
@@ -999,6 +1025,16 @@ fn remembering_reply() -> String {
     format!("Porto -- how lovely for her.\n\n```sidecar\n{block}\n```")
 }
 
+/// The answer to session two's first turn in the gap's lock: the topic of
+/// session one again and no fact of its own, so the gap's find can only come
+/// from session one (GH #1702).
+fn topic_reply() -> String {
+    let block = json!({"memory": {
+        "nothing_new": true, "facts": [],
+        "topic": {"movement": "start", "name": "Hannah's move"}}});
+    format!("How kind of her to share them.\n\n```sidecar\n{block}\n```")
+}
+
 /// The answer to session three's first turn: the same words, and the section
 /// `things` naming the books the person just said (GH #1523: `mentioned:`
 /// holds only names the model named in this session's `things` section and
@@ -1117,6 +1153,7 @@ async fn a_fact_crosses_two_sessions(surface: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fact_from_session_one_reaches_session_three_on_talky() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !shipped() {
         eprintln!("a template of this road did not travel into this tree -- skipped (GH #49)");
         return;
@@ -1126,6 +1163,7 @@ async fn a_fact_from_session_one_reaches_session_three_on_talky() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fact_from_session_one_reaches_session_three_on_talky_chat() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !shipped() {
         eprintln!("a template of this road did not travel into this tree -- skipped (GH #49)");
         return;
@@ -1134,9 +1172,14 @@ async fn a_fact_from_session_one_reaches_session_three_on_talky_chat() {
 }
 
 /// R-27-11 C: an answer that names a gap is looked up once, after it has left,
-/// and the next round of the session begins with the find.
+/// and the next round of the session begins with the find. The find comes from
+/// an earlier session: what the window still holds raw of the running session
+/// is not recalled a second time, by a gap's ask no more than by a round's
+/// (GH #1662, #1702) -- so the fact is said in session one, and session two
+/// names the topic again before the question whose answer names the gap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_gap_is_looked_up_once_and_its_find_opens_the_next_round() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !shipped() {
         eprintln!("a template of this road did not travel into this tree -- skipped (GH #49)");
         return;
@@ -1148,6 +1191,7 @@ async fn a_gap_is_looked_up_once_and_its_find_opens_the_next_round() {
     );
     let brain = MockOpenAI::start(vec![
         canned_chat_completion(&remembering_reply(), "stop"),
+        canned_chat_completion(&topic_reply(), "stop"),
         canned_chat_completion(&unsure, "stop"),
         canned_chat_completion("It left at nine.", "stop"),
     ])
@@ -1174,6 +1218,8 @@ async fn a_gap_is_looked_up_once_and_its_find_opens_the_next_round() {
         "the fact reaches the memory",
     )
     .await;
+    end_session(&td, &h, surface, 1).await;
+    say(&h, &mut ports, &brain, surface, TOPIC_SAID).await;
     say(
         &h,
         &mut ports,

@@ -29,7 +29,7 @@ const AGED: &str = "2000-01-01T00:00:00.000000Z";
 
 fn knobs(bound: i64) -> Vec<(&'static str, Value)> {
     vec![
-        ("memory_tier", json!("1")),
+        ("memory_leg", json!("1")),
         ("route_wait_ms", json!(150)),
         ("recall_wait_ms", json!(bound)),
     ]

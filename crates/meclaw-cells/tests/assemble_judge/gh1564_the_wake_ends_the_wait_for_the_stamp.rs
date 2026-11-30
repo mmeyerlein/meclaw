@@ -480,7 +480,7 @@ fn gh1648_a_turn_bounded_only_by_its_recall_keeps_its_context() {
     // and ships on; with `route_wait_ms` 0 (shipped) its strike used to come
     // back with an empty context and the answer dead-lettered.
     let knobs = [
-        ("memory_tier", json!("1")),
+        ("memory_leg", json!("1")),
         ("route_wait_ms", json!(0)),
         ("recall_wait_ms", json!(10000)),
     ];
@@ -498,7 +498,7 @@ fn gh1648_a_turn_bounded_only_by_its_recall_keeps_its_context() {
     assert_eq!(headers["ctx_turn_round"], json!(ROUND), "{headers}");
 
     // Without a memory leg, or without its bound, nothing can strike.
-    for off in [("memory_tier", json!("")), ("recall_wait_ms", json!(0))] {
+    for off in [("memory_leg", json!("")), ("recall_wait_ms", json!(0))] {
         let mut knobs = knobs.to_vec();
         knobs.push(off);
         let flat = opened_window_with(&knobs);
@@ -606,7 +606,7 @@ fn gh1564_an_aged_fire_takes_the_claim_first() {
 // ---- Review R1 I1: of a stamp and a strike exactly one fires ----
 
 fn race_knob() -> Vec<(&'static str, Value)> {
-    vec![("route_wait_ms", json!(150)), ("memory_tier", json!("1"))]
+    vec![("route_wait_ms", json!(150)), ("memory_leg", json!("1"))]
 }
 
 fn strike_in() -> Value {

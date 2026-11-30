@@ -1,0 +1,917 @@
+{
+ "cases": [
+  {
+   "input": {
+    "header": {
+     "context": {
+      "audience_now": [
+       "agent:a",
+       "member:e"
+      ],
+      "channel": "direct:e",
+      "mem_phase": "legs",
+      "memory_tier": "0",
+      "recall_as_of": "2026-03-02T00:00:00Z",
+      "recall_id": "r1",
+      "recall_query": "What about Mara?",
+      "recall_window_from": "",
+      "recall_window_to": "",
+      "session_id": "s-2",
+      "turn_id": "s-2#7"
+     },
+     "hop": {
+      "bundle_errors": 0,
+      "operation": "bundle",
+      "rows_affected": 2
+     }
+    },
+    "messages": [
+     {
+      "id": "r-leg-episodes",
+      "origin": "tool",
+      "text": "[{\"id\": \"ep-newest\", \"session_id\": \"s-2\", \"sender\": \"user\", \"speaker\": \"member:e\", \"content\": \"Mara found a flat near the harbour.\", \"happened_at\": \"2026-03-01T10:05:00.000000Z\", \"recorded_at\": \"2026-03-01T10:05:00.000000Z\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\"}, {\"id\": \"ep-held\", \"session_id\": \"s-2\", \"sender\": \"user\", \"speaker\": \"member:e\", \"content\": \"My sister Mara moves to Hamburg in May.\", \"happened_at\": \"2026-03-01T10:00:00.000000Z\", \"recorded_at\": \"2026-03-01T10:00:00.000000Z\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\"}, {\"id\": \"ep-old\", \"session_id\": \"s-2\", \"sender\": \"user\", \"speaker\": \"member:e\", \"content\": \"The plum tree in the garden needs pruning.\", \"happened_at\": \"2026-03-01T09:00:00.000000Z\", \"recorded_at\": \"2026-03-01T09:00:00.000000Z\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\"}]",
+      "type": "tool_result"
+     },
+     {
+      "id": "r-leg-beliefs",
+      "origin": "tool",
+      "text": "[]",
+      "type": "tool_result"
+     },
+     {
+      "id": "r-leg-foresight",
+      "origin": "tool",
+      "text": "[{\"id\": \"f-soon\", \"episode_id\": \"ep-held\", \"session_id\": \"s-2\", \"subject\": \"user\", \"canonical_subject\": \"user\", \"predicate\": \"sister_moves_to\", \"canonical_predicate\": \"sister_moves_to\", \"claim\": \"Mara moves in May\", \"valid_from\": \"2026-03-01T09:00:00.000000Z\", \"valid_until\": \"2026-06-01T00:00:00Z\", \"expired_at\": null, \"recorded_at\": \"2026-03-01T09:00:00.000000Z\", \"fact_kind\": \"foresight\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\", \"source\": \"\"}]",
+      "type": "tool_result"
+     },
+     {
+      "id": "r-leg-mutes",
+      "origin": "tool",
+      "text": "[]",
+      "type": "tool_result"
+     }
+    ],
+    "results": [
+     {
+      "operation": "select",
+      "tool_call_id": "r-leg-episodes"
+     },
+     {
+      "operation": "select",
+      "tool_call_id": "r-leg-beliefs"
+     },
+     {
+      "operation": "select",
+      "tool_call_id": "r-leg-foresight"
+     },
+     {
+      "operation": "select",
+      "tool_call_id": "r-leg-mutes"
+     }
+    ]
+   },
+   "name": "tier0",
+   "output": [
+    {
+     "header": {
+      "recall_id": "r1",
+      "route": "bundle"
+     },
+     "messages": [
+      {
+       "id": "recall",
+       "origin": "tool",
+       "text": "MEMORY (tier 0, deterministic bundle)\n- open: Mara moves in May\n- user: Mara found a flat near the harbour.\n- user: My sister Mara moves to Hamburg in May.\n- user: The plum tree in the garden needs pruning.",
+       "type": "tool_result"
+      }
+     ],
+     "system": {
+      "memory": {
+       "bundle": {
+        "text": {
+         "json": {
+          "beliefs": [],
+          "episodes": [
+           {
+            "content": "Mara found a flat near the harbour.",
+            "happened_at": "2026-03-01T10:05:00.000000Z",
+            "id": "ep-newest",
+            "sender": "user"
+           },
+           {
+            "content": "My sister Mara moves to Hamburg in May.",
+            "happened_at": "2026-03-01T10:00:00.000000Z",
+            "id": "ep-held",
+            "sender": "user"
+           },
+           {
+            "content": "The plum tree in the garden needs pruning.",
+            "happened_at": "2026-03-01T09:00:00.000000Z",
+            "id": "ep-old",
+            "sender": "user"
+           }
+          ],
+          "foresight": [
+           {
+            "claim": "Mara moves in May",
+            "id": "f-soon",
+            "predicate": "sister_moves_to",
+            "subject": "user",
+            "valid_from": "2026-03-01T09:00:00.000000Z"
+           }
+          ],
+          "query": "What about Mara?",
+          "tier": 0,
+          "token_estimate": 138
+         }
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "input": {
+    "header": {
+     "context": {
+      "audience_now": [
+       "agent:a",
+       "member:e"
+      ],
+      "channel": "direct:e",
+      "mem_phase": "t1-fan",
+      "memory_tier": "1",
+      "recall_as_of": "2026-03-02T00:00:00Z",
+      "recall_id": "r1",
+      "recall_query": "What about Mara?",
+      "recall_window_from": "",
+      "recall_window_to": "",
+      "session_id": "s-2",
+      "turn_id": "s-2#7"
+     },
+     "hop": {
+      "bundle_errors": 0,
+      "operation": "bundle",
+      "rows_affected": 2
+     }
+    },
+    "messages": [
+     {
+      "id": "r-fan-kw-ep",
+      "origin": "tool",
+      "text": "[{\"id\": \"ep-newest\", \"session_id\": \"s-2\", \"sender\": \"user\", \"speaker\": \"member:e\", \"content\": \"Mara found a flat near the harbour.\", \"happened_at\": \"2026-03-01T10:05:00.000000Z\", \"recorded_at\": \"2026-03-01T10:05:00.000000Z\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\"}, {\"id\": \"ep-held\", \"session_id\": \"s-2\", \"sender\": \"user\", \"speaker\": \"member:e\", \"content\": \"My sister Mara moves to Hamburg in May.\", \"happened_at\": \"2026-03-01T10:00:00.000000Z\", \"recorded_at\": \"2026-03-01T10:00:00.000000Z\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\"}, {\"id\": \"ep-old\", \"session_id\": \"s-2\", \"sender\": \"user\", \"speaker\": \"member:e\", \"content\": \"The plum tree in the garden needs pruning.\", \"happened_at\": \"2026-03-01T09:00:00.000000Z\", \"recorded_at\": \"2026-03-01T09:00:00.000000Z\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\"}, {\"id\": \"ep-elsewhere\", \"session_id\": \"s-1\", \"sender\": \"user\", \"speaker\": \"member:e\", \"content\": \"Mara called me last week about the move.\", \"happened_at\": \"2026-03-01T10:05:00.000000Z\", \"recorded_at\": \"2026-03-01T10:05:00.000000Z\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\"}]",
+      "type": "tool_result"
+     },
+     {
+      "id": "r-fan-kw-fact",
+      "origin": "tool",
+      "text": "[{\"id\": \"f-held\", \"episode_id\": \"ep-held\", \"session_id\": \"s-2\", \"subject\": \"user\", \"canonical_subject\": \"user\", \"predicate\": \"sister_moves_to\", \"canonical_predicate\": \"sister_moves_to\", \"claim\": \"sister Mara moves to Hamburg\", \"valid_from\": \"2026-03-01T09:00:00.000000Z\", \"valid_until\": null, \"expired_at\": null, \"recorded_at\": \"2026-03-01T09:00:00.000000Z\", \"fact_kind\": \"world\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\", \"source\": \"\"}, {\"id\": \"f-old\", \"episode_id\": \"ep-old\", \"session_id\": \"s-2\", \"subject\": \"user\", \"canonical_subject\": \"user\", \"predicate\": \"sister_moves_to\", \"canonical_predicate\": \"sister_moves_to\", \"claim\": \"the plum tree needs pruning\", \"valid_from\": \"2026-03-01T09:00:00.000000Z\", \"valid_until\": null, \"expired_at\": null, \"recorded_at\": \"2026-03-01T09:00:00.000000Z\", \"fact_kind\": \"world\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\", \"source\": \"\"}]",
+      "type": "tool_result"
+     },
+     {
+      "id": "r-fan-temporal",
+      "origin": "tool",
+      "text": "[{\"id\": \"f-old\", \"episode_id\": \"ep-old\", \"session_id\": \"s-2\", \"subject\": \"user\", \"canonical_subject\": \"user\", \"predicate\": \"sister_moves_to\", \"canonical_predicate\": \"sister_moves_to\", \"claim\": \"the plum tree needs pruning\", \"valid_from\": \"2026-03-01T09:00:00.000000Z\", \"valid_until\": null, \"expired_at\": null, \"recorded_at\": \"2026-03-01T09:00:00.000000Z\", \"fact_kind\": \"world\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\", \"source\": \"\"}]",
+      "type": "tool_result"
+     },
+     {
+      "id": "r-fan-mutes",
+      "origin": "tool",
+      "text": "[]",
+      "type": "tool_result"
+     },
+     {
+      "id": "r-fan-session",
+      "origin": "tool",
+      "text": "[{\"id\": \"ep-newest\", \"session_id\": \"s-2\", \"sender\": \"user\", \"speaker\": \"member:e\", \"content\": \"Mara found a flat near the harbour.\", \"happened_at\": \"2026-03-01T10:05:00.000000Z\", \"recorded_at\": \"2026-03-01T10:05:00.000000Z\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\"}, {\"id\": \"ep-held\", \"session_id\": \"s-2\", \"sender\": \"user\", \"speaker\": \"member:e\", \"content\": \"My sister Mara moves to Hamburg in May.\", \"happened_at\": \"2026-03-01T10:00:00.000000Z\", \"recorded_at\": \"2026-03-01T10:00:00.000000Z\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\"}, {\"id\": \"ep-old\", \"session_id\": \"s-2\", \"sender\": \"user\", \"speaker\": \"member:e\", \"content\": \"The plum tree in the garden needs pruning.\", \"happened_at\": \"2026-03-01T09:00:00.000000Z\", \"recorded_at\": \"2026-03-01T09:00:00.000000Z\", \"channel\": \"direct:e\", \"audience_set\": \"[\\\"agent:a\\\",\\\"member:e\\\"]\"}]",
+      "type": "tool_result"
+     },
+     {
+      "id": "r-fan-model",
+      "origin": "tool",
+      "text": "[]",
+      "type": "tool_result"
+     }
+    ],
+    "results": [
+     {
+      "operation": "select",
+      "tool_call_id": "r-fan-kw-ep"
+     },
+     {
+      "operation": "select",
+      "tool_call_id": "r-fan-kw-fact"
+     },
+     {
+      "operation": "select",
+      "tool_call_id": "r-fan-temporal"
+     },
+     {
+      "operation": "select",
+      "tool_call_id": "r-fan-mutes"
+     },
+     {
+      "operation": "select",
+      "tool_call_id": "r-fan-session"
+     },
+     {
+      "operation": "select",
+      "tool_call_id": "r-fan-model"
+     }
+    ]
+   },
+   "name": "fan",
+   "output": [
+    {
+     "header": {
+      "phase": "t1-park",
+      "recall_id": "r1",
+      "route": "rstore"
+     },
+     "messages": [
+      {
+       "id": "r-t1-park-legs",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "operation": "insert",
+         "row": {
+          "created_at": "<now>",
+          "fired": 0,
+          "leg": "legs",
+          "payload": {
+           "json": {
+            "axis": {
+             "f-held": [
+              "user",
+              "sister_moves_to"
+             ],
+             "f-old": [
+              "user",
+              "sister_moves_to"
+             ]
+            },
+            "beliefs": [],
+            "kw-ep": [
+             {
+              "id": "ep-newest",
+              "kind": "episode"
+             },
+             {
+              "id": "ep-held",
+              "kind": "episode"
+             },
+             {
+              "id": "ep-old",
+              "kind": "episode"
+             },
+             {
+              "id": "ep-elsewhere",
+              "kind": "episode"
+             }
+            ],
+            "kw-ep-raw": {
+             "n": 4
+            },
+            "kw-fact": [
+             {
+              "id": "f-held",
+              "kind": "fact"
+             },
+             {
+              "id": "f-old",
+              "kind": "fact"
+             }
+            ],
+            "kw-fact-raw": {
+             "n": 2
+            },
+            "lifted": [],
+            "model": {
+             "dim": null,
+             "model_id": null
+            },
+            "self": [],
+            "src": {
+             "f-held": "ep-held",
+             "f-old": "ep-old"
+            },
+            "temporal": [
+             {
+              "id": "f-old",
+              "kind": "fact"
+             }
+            ]
+           }
+          },
+          "request_id": "r1"
+         },
+         "table": "recall_scratch"
+        }
+       },
+       "type": "tool_call"
+      },
+      {
+       "id": "r-t1-park-read",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "columns": [
+          "request_id",
+          "leg",
+          "payload",
+          "fired"
+         ],
+         "operation": "select",
+         "table": "recall_scratch",
+         "where": {
+          "leg": {
+           "in": [
+            "legs",
+            "qvec"
+           ]
+          },
+          "request_id": "r1"
+         }
+        }
+       },
+       "type": "tool_call"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "input": {
+    "header": {
+     "context": {
+      "audience_now": [
+       "agent:a",
+       "member:e"
+      ],
+      "channel": "direct:e",
+      "memory_tier": "0",
+      "recall_as_of": "2026-03-02T00:00:00Z",
+      "recall_id": "r1",
+      "recall_query": "What about Mara?",
+      "recall_window_from": "",
+      "recall_window_to": "",
+      "session_id": "s-2",
+      "turn_id": "s-2#7"
+     },
+     "hop": {
+      "route": "in_query"
+     }
+    },
+    "messages": [
+     {
+      "origin": "user",
+      "text": "What about Mara?",
+      "type": "text"
+     }
+    ]
+   },
+   "name": "ask0",
+   "output": [
+    {
+     "header": {
+      "phase": "legs",
+      "recall_id": "<uuid>",
+      "route": "rstore"
+     },
+     "messages": [
+      {
+       "id": "r-leg-episodes",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "columns": [
+          "id",
+          "session_id",
+          "sender",
+          "speaker",
+          "content",
+          "happened_at",
+          "recorded_at",
+          "channel",
+          "audience_set",
+          "affect",
+          "closure_source",
+          "muted_at",
+          "unmuted_at",
+          "mute_words",
+          "mute_source",
+          "speaker_name"
+         ],
+         "limit": 512,
+         "operation": "select",
+         "order_by": [
+          {
+           "col": "recorded_at",
+           "dir": "desc"
+          },
+          {
+           "col": "id",
+           "dir": "asc"
+          }
+         ],
+         "table": "episodes",
+         "where": {
+          "session_id": "s-2"
+         }
+        }
+       },
+       "type": "tool_call"
+      },
+      {
+       "id": "r-leg-beliefs",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "columns": [
+          "id",
+          "holder",
+          "statement",
+          "confidence",
+          "active",
+          "updated_at",
+          "audience_set",
+          "observer",
+          "closure_source",
+          "muted_at",
+          "unmuted_at",
+          "mute_words",
+          "mute_source"
+         ],
+         "limit": 20,
+         "operation": "select",
+         "order_by": [
+          {
+           "col": "updated_at",
+           "dir": "desc"
+          },
+          {
+           "col": "id",
+           "dir": "asc"
+          }
+         ],
+         "table": "beliefs",
+         "where": {
+          "active": 1,
+          "closure_source": {
+           "or_null": {
+            "eq": ""
+           }
+          },
+          "holder": "self"
+         }
+        }
+       },
+       "type": "tool_call"
+      },
+      {
+       "id": "r-leg-foresight",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "columns": [
+          "id",
+          "subject",
+          "canonical_subject",
+          "predicate",
+          "canonical_predicate",
+          "claim",
+          "fact_kind",
+          "valid_from",
+          "valid_until",
+          "expired_at",
+          "confidence",
+          "channel",
+          "audience_set",
+          "source",
+          "stance",
+          "via",
+          "answers",
+          "closure_source",
+          "muted_at",
+          "unmuted_at",
+          "mute_words",
+          "mute_source"
+         ],
+         "limit": 10,
+         "operation": "select",
+         "order_by": [
+          {
+           "col": "valid_from",
+           "dir": "asc"
+          },
+          {
+           "col": "id",
+           "dir": "asc"
+          }
+         ],
+         "table": "facts",
+         "where": {
+          "expired_at": {
+           "is_null": true
+          },
+          "fact_kind": "foresight",
+          "valid_until": {
+           "or_null": {
+            "gt": "2026-03-02T00:00:00Z"
+           }
+          }
+         }
+        }
+       },
+       "type": "tool_call"
+      },
+      {
+       "id": "r-leg-mutes",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "columns": [
+          "mute_source",
+          "mute_words",
+          "muted_at",
+          "unmuted_at"
+         ],
+         "distinct": true,
+         "limit": 512,
+         "operation": "select",
+         "order_by": [
+          {
+           "col": "muted_at",
+           "dir": "desc"
+          },
+          {
+           "col": "mute_source",
+           "dir": "asc"
+          }
+         ],
+         "table": "episodes",
+         "where": {
+          "mute_source": {
+           "neq": ""
+          },
+          "unmuted_at": {
+           "or_null": {
+            "eq": ""
+           }
+          }
+         }
+        }
+       },
+       "type": "tool_call"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "input": {
+    "header": {
+     "context": {
+      "audience_now": [
+       "agent:a",
+       "member:e"
+      ],
+      "channel": "direct:e",
+      "memory_tier": "1",
+      "recall_as_of": "2026-03-02T00:00:00Z",
+      "recall_id": "r1",
+      "recall_query": "What about Mara?",
+      "recall_window_from": "",
+      "recall_window_to": "",
+      "session_id": "s-2",
+      "turn_id": "s-2#7"
+     },
+     "hop": {
+      "route": "in_query"
+     }
+    },
+    "messages": [
+     {
+      "origin": "user",
+      "text": "What about Mara?",
+      "type": "text"
+     }
+    ]
+   },
+   "name": "ask1",
+   "output": [
+    {
+     "header": {
+      "phase": "t1-fan",
+      "recall_id": "<uuid>",
+      "route": "rstore"
+     },
+     "messages": [
+      {
+       "id": "r-fan-kw-ep",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "columns": [
+          "id",
+          "session_id",
+          "content",
+          "recorded_at",
+          "channel",
+          "audience_set",
+          "closure_source",
+          "muted_at",
+          "unmuted_at",
+          "mute_words",
+          "mute_source",
+          "speaker_name"
+         ],
+         "limit": 20,
+         "match": "\"about\"* OR \"Mara\"*",
+         "operation": "search",
+         "table": "episodes"
+        }
+       },
+       "type": "tool_call"
+      },
+      {
+       "id": "r-fan-kw-fact",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "columns": [
+          "id",
+          "episode_id",
+          "subject",
+          "canonical_subject",
+          "predicate",
+          "canonical_predicate",
+          "claim",
+          "valid_from",
+          "expired_at",
+          "channel",
+          "audience_set",
+          "source",
+          "stance",
+          "via",
+          "answers",
+          "closure_source",
+          "muted_at",
+          "unmuted_at",
+          "mute_words",
+          "mute_source"
+         ],
+         "limit": 20,
+         "match": "\"about\"* OR \"Mara\"*",
+         "operation": "search",
+         "table": "facts"
+        }
+       },
+       "type": "tool_call"
+      },
+      {
+       "id": "r-fan-temporal",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "columns": [
+          "id",
+          "episode_id",
+          "subject",
+          "canonical_subject",
+          "predicate",
+          "canonical_predicate",
+          "claim",
+          "fact_kind",
+          "valid_from",
+          "valid_until",
+          "recorded_at",
+          "channel",
+          "audience_set",
+          "source",
+          "stance",
+          "via",
+          "answers",
+          "closure_source",
+          "muted_at",
+          "unmuted_at",
+          "mute_words",
+          "mute_source"
+         ],
+         "limit": 20,
+         "operation": "select",
+         "order_by": [
+          {
+           "col": "recorded_at",
+           "dir": "desc"
+          },
+          {
+           "col": "id",
+           "dir": "asc"
+          }
+         ],
+         "table": "facts",
+         "where": {
+          "valid_from": {
+           "lte": "2026-03-02T00:00:00Z"
+          },
+          "valid_until": {
+           "or_null": {
+            "gt": "2026-03-02T00:00:00Z"
+           }
+          }
+         }
+        }
+       },
+       "type": "tool_call"
+      },
+      {
+       "id": "r-fan-self",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "columns": [
+          "id",
+          "episode_id",
+          "subject",
+          "canonical_subject",
+          "predicate",
+          "canonical_predicate",
+          "claim",
+          "fact_kind",
+          "valid_from",
+          "valid_until",
+          "recorded_at",
+          "channel",
+          "audience_set",
+          "source",
+          "stance",
+          "via",
+          "answers",
+          "closure_source",
+          "muted_at",
+          "unmuted_at",
+          "mute_words",
+          "mute_source"
+         ],
+         "limit": 20,
+         "operation": "select",
+         "order_by": [
+          {
+           "col": "recorded_at",
+           "dir": "desc"
+          },
+          {
+           "col": "id",
+           "dir": "asc"
+          }
+         ],
+         "table": "facts",
+         "where": {
+          "canonical_subject": {
+           "in": [
+            "e",
+            "user"
+           ]
+          },
+          "valid_from": {
+           "lte": "2026-03-02T00:00:00Z"
+          },
+          "valid_until": {
+           "or_null": {
+            "gt": "2026-03-02T00:00:00Z"
+           }
+          }
+         }
+        }
+       },
+       "type": "tool_call"
+      },
+      {
+       "id": "r-fan-mutes",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "columns": [
+          "mute_source",
+          "mute_words",
+          "muted_at",
+          "unmuted_at"
+         ],
+         "distinct": true,
+         "limit": 512,
+         "operation": "select",
+         "order_by": [
+          {
+           "col": "muted_at",
+           "dir": "desc"
+          },
+          {
+           "col": "mute_source",
+           "dir": "asc"
+          }
+         ],
+         "table": "episodes",
+         "where": {
+          "mute_source": {
+           "neq": ""
+          },
+          "unmuted_at": {
+           "or_null": {
+            "eq": ""
+           }
+          }
+         }
+        }
+       },
+       "type": "tool_call"
+      },
+      {
+       "id": "r-fan-session",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "columns": [
+          "id",
+          "sender",
+          "speaker",
+          "content",
+          "happened_at",
+          "recorded_at",
+          "audience_set",
+          "channel",
+          "muted_at",
+          "unmuted_at",
+          "mute_words",
+          "mute_source"
+         ],
+         "limit": 512,
+         "operation": "select",
+         "order_by": [
+          {
+           "col": "recorded_at",
+           "dir": "desc"
+          },
+          {
+           "col": "id",
+           "dir": "asc"
+          }
+         ],
+         "table": "episodes",
+         "where": {
+          "session_id": "s-2"
+         }
+        }
+       },
+       "type": "tool_call"
+      },
+      {
+       "id": "r-fan-model",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "columns": [
+          "model_id",
+          "dim",
+          "active"
+         ],
+         "operation": "select",
+         "table": "emb_models",
+         "where": {
+          "active": 1
+         }
+        }
+       },
+       "type": "tool_call"
+      }
+     ]
+    },
+    {
+     "header": {
+      "phase": "embed-query",
+      "recall_id": "<uuid>",
+      "route": "embed"
+     },
+     "messages": [
+      {
+       "id": "r-embq",
+       "origin": "assistant",
+       "text": {
+        "json": {
+         "query": {
+          "recall_id": "<uuid>",
+          "text": "What about Mara?"
+         }
+        }
+       },
+       "type": "tool_call"
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "made_from": "dad36ac3ddcf5c7ed057edffdc29bf9d5000e02a:templates/memory-hive/recall/config.json"
+}

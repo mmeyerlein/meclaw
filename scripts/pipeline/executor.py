@@ -13,8 +13,9 @@ guard (`when`) holds; ready stations start in CPM order (longest remaining
 path over the measured `calib_s`, else a declared `prior_s`, else
 `timeout_min`), ties by least slack,
 as soon as their `needs` fit the free capacity. `cpu` may be overbooked by
-`+cpu_overbook`; every other dimension never; a station bigger than the lane
-starts alone. A station with `alone: true` (`plan.ALONE`, GH #1191) books
+`+cpu_overbook` (the core plan only, `schedule.cpu_overbook`: a satellite pass
+stays within the lane's threads, GH #1703); every other dimension never; a
+station bigger than the lane starts alone. A station with `alone: true` (`plan.ALONE`, GH #1191) books
 `ALONE_CPU`, more than any lane holds: it starts on an empty lane, and nothing
 with a booking starts beside it.
 

@@ -2930,15 +2930,19 @@ class TestFloorPlanNeedsNoLease(ScheduleCase):
             self.assertEqual(0, schedule.lease_take(self.db, "welle-x/h%d" % i, lane=name,
                                                     now=T0).code)
 
-    def test_a_floor_plan_is_admitted_beside_four_held_leases(self):
+    def test_a_floor_plan_is_admitted_beside_three_held_leases(self):
+        # w3 gastlane (#1697, OR-w3.gastlane.2): was `..._beside_four_held_leases`
+        # -- a guest cargo pass no longer lands on a foreign holder's lane (its
+        # `strand.sh test` holds the build path lock without a workpackage); with
+        # every lane held it waits (`test_pipeline_gastlane`). It still takes no
+        # lease and no queue place on the free lane.
         names = ("n1", "n2", "n3", "n4")
         self.arm(*names)
-        self.hold_all(names)
-        self.assertIsInstance(self.admit(cargo_plan(), strand="welle-x/full"), schedule.Queued)
+        self.hold_all(names[:3])
         adm = self.admit(self.floor_plan(), strand="welle-x/floor", queue=False, merge=True)
-        self.assertIn(getattr(adm, "lane", None), names, adm)
+        self.assertEqual("n4", getattr(adm, "lane", None), adm)
         self.assertFalse(adm.lease_taken)
-        self.assertEqual(sorted("welle-x/h%d" % i for i in range(4)),
+        self.assertEqual(sorted("welle-x/h%d" % i for i in range(3)),
                          sorted(r["holder"] for r in self.db.execute("SELECT holder FROM leases")))
 
     def test_a_plan_without_a_build_station_is_admitted_beside_held_leases(self):
@@ -2955,7 +2959,10 @@ class TestFloorPlanNeedsNoLease(ScheduleCase):
         self.assertEqual("n1", first.lane)
         got = self.admit(self.floor_plan(), strand="welle-x/floor", queue=False, merge=True)
         self.assertIsInstance(got, schedule.Queued)
-        self.assertIn("tree is in use", got.reason)
+        # w3 gastlane (#1697, OR-w3.gastlane.2): was "tree is in use" -- the
+        # holder's lane is out for a guest cargo pass before `_fit` looks at the tree
+        self.assertIn("lane n1 is leased to welle-x/h0", got.reason)
+        self.assertFalse(got.final, got)
 
     def test_more_than_the_floor_needs_a_lease(self):
         plan = self.floor_plan()

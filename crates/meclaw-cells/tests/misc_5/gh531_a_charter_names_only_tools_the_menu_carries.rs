@@ -117,6 +117,24 @@ fn what_the_curator_answers() -> BTreeSet<String> {
     what_a_schemas_cell_answers(CURATOR_SCHEMAS_CELL, "/main/talky/curator/schemas")
 }
 
+/// The tool the curator's `./policy` answers itself (GH #1670, #1671): the
+/// `code` call of a target whose form is code -- no `schemas` cell declares it,
+/// the policy's form puts it on that target's menu. Read off the script's
+/// `CODE_TOOL` line, so a renamed tool moves this gate with it.
+fn what_the_curators_policy_answers() -> BTreeSet<String> {
+    let Some(cfg) = read("curator/policy/config.json") else {
+        return BTreeSet::new();
+    };
+    cfg["params"]["script_inline"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.strip_prefix("CODE_TOOL = \""))
+        .filter_map(|rest| rest.split('"').next())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Every tool name a memory hive answers the menu question with (GH #552),
 /// read off its `schemas` cell the same way.
 fn what_the_memory_hive_answers() -> BTreeSet<String> {
@@ -452,16 +470,23 @@ fn menu(c: &Composite, hive: &BTreeSet<String>) -> BTreeSet<String> {
         all.extend(routed(c).intersection(&own).cloned());
         if asks_its_curator(c) {
             all.extend(what_the_curator_answers());
+            all.extend(what_the_curators_policy_answers());
         }
         if asks_its_memory(c) {
             all.extend(what_the_memory_hive_answers());
         }
         return all;
     }
-    declared(c)
+    let mut out: BTreeSet<String> = declared(c)
         .into_iter()
         .filter(|n| answered.contains(n))
-        .collect()
+        .collect();
+    if asks_its_curator(c) {
+        // The policy's own tool rides on the form of a code target, declared
+        // or not (GH #1671: the form is built out of the whole menu).
+        out.extend(what_the_curators_policy_answers());
+    }
+    out
 }
 
 // ───────────────────────────────────────── the charter texts a model is given

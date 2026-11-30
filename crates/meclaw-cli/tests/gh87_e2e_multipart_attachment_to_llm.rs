@@ -140,6 +140,9 @@ async fn multipart_upload_reaches_the_llm_cell_as_an_image_content_part() {
     let td = tempfile::TempDir::new().unwrap();
     let root_dir = td.path().join("root");
     write_tree(&root_dir, &format!("http://{mock_addr}/v1"));
+    // GH #1678: the start reads the llm package schema from the template tree
+    // (`<root>/templates` here); a colony with an llm cell needs the file.
+    meclaw_testing::package_schema::copy_repo_package_schema(&td.path().join("templates"));
     let blob_td = tempfile::TempDir::new().unwrap();
 
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();

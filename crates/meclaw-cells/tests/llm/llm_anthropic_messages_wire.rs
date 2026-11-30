@@ -330,6 +330,7 @@ async fn a_round_change_in_one_conversation_keeps_the_open_round_of_another() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_registry_push_resetting_wire_dialect_changes_the_model() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let mock = MockOpenAI::start(vec![answer(
         json!([{"type": "text", "text": "ok"}]),
         "end_turn",

@@ -24,7 +24,7 @@ const FRESH: &str = "2999-01-01T00:00:00.000000Z";
 const OLD: &str = "2000-01-01T00:00:00.000000Z";
 
 fn knob(wait: i64) -> Vec<(&'static str, Value)> {
-    vec![("memory_tier", json!("1")), ("route_wait_ms", json!(wait))]
+    vec![("memory_leg", json!("1")), ("route_wait_ms", json!(wait))]
 }
 
 fn leg(role: &str, payload: Value, recorded_at: &str) -> Value {

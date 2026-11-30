@@ -40,7 +40,7 @@ touching a line of cell code.
 
 ```bash
 # from the repo root, on a fresh release build
-./target/release/meclaw --root ./examples/swarm --daemon --api 127.0.0.1:7777
+./target/release/meclaw --root ./examples/swarm --templates ./templates --daemon --api 127.0.0.1:7777
 # open http://127.0.0.1:7777/ui/
 ```
 
@@ -61,7 +61,8 @@ printf '%s' "$OPENROUTER_KEY" | ./target/release/meclaw --root ./examples/swarm 
     --vault /main/access/vault --vault-key-source plainfile --vault-key-file "$KEYFILE" \
     --vault-add cred:openrouter
 
-./target/release/meclaw --root ./examples/swarm --daemon --api 127.0.0.1:7777 --env ./examples/swarm/.env
+./target/release/meclaw --root ./examples/swarm --templates ./templates --daemon --api 127.0.0.1:7777 \
+    --env ./examples/swarm/.env
 ```
 
 No deposit? The colony still boots and the UI still loads. The `llm` cell answers with

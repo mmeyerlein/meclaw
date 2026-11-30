@@ -1,0 +1,26 @@
+{
+  "cell": {
+    "type": "code"
+  },
+  "params": {
+    "runner": "python3",
+    "runner_mode": "resident",
+    "max_concurrency": 1,
+    "external_timeout_ms": 10000,
+    "sandbox": {
+      "trust": "restricted",
+      "network": "deny",
+      "filesystem": {
+        "runtime": true,
+        "write": [
+          "${MECLAW_REPL_DIR:-/var/tmp/meclaw-repl}"
+        ]
+      }
+    }
+  },
+  "contract": {
+    "version": "0.1.0",
+    "settings": {},
+    "consumes": {}
+  }
+}

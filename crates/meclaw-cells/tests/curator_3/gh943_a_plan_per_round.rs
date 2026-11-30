@@ -661,11 +661,16 @@ fn plan_shape(h: &Hive) -> Value {
            "round": plan["round"]})
 }
 
-/// A `turn_write` without the episode's wall-clock stamp (`happened_at`):
-/// the turn id (`<session>#<tag>-<n>`), the turn index and the words.
+/// A `turn_write` without the episode's wall-clock stamps (`happened_at`,
+/// and since GH #1660 the `seq` of its `wall_ref`, the wall's clock reading
+/// at ingest): the turn id (`<session>#<tag>-<n>`), the turn index, the
+/// reference's curator, hash and nth, and the words.
 fn episode(m: &Msg) -> (Value, Vec<Value>) {
     let mut hop = m.hop.clone();
     hop.remove("happened_at");
+    if let Some(r) = hop.get_mut("wall_ref").and_then(Value::as_object_mut) {
+        r.remove("seq");
+    }
     (Value::Object(hop), m.messages())
 }
 

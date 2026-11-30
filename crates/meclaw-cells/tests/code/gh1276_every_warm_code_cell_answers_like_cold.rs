@@ -255,6 +255,7 @@ warm_cells! {
     // living line, which its fixture was taken from: the same fixture under
     // its own directory.
     collector_7_assemble: "collector@7.0.1/assemble",
+    curator_porter: "curator/porter",
     curator_reader: "curator/reader",
     curator_writer: "curator/writer",
     // The frozen `curator@1.25.0` (GH #1473), byte-equal to 1.25.0 of the

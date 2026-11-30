@@ -78,6 +78,9 @@ const SCRIPTED: &[Scripted] = &[
             // GH #1229 (R-AG-1): the night window the watchdog is armed into.
             ("night_from_utc", "_hhmm"),
             ("night_until_utc", "_hhmm"),
+            // GH #1555 (w3 close-out): how long a call seal with an owed
+            // answer waits for it before the close leaves without it.
+            ("call_grace_ms", "_int"),
         ],
     },
     Scripted {
@@ -376,11 +379,11 @@ fn every_knob_is_a_param_a_setting_and_a_script_literal_with_one_value() {
         );
     }
     assert_eq!(
-        total, 13,
+        total, 14,
         "the scripted half of this migration is ten knobs, GH #954 added `heal_limit` and \
          GH #1085 took `phaseout_chars` and `tool_chars` away and added `input_soft_fallback`, \
          GH #1229 added the night window `night_from_utc`/`night_until_utc`, GH #1305 the \
-         dispatcher's `conversation_events`"
+         dispatcher's `conversation_events`, GH #1555 the keeper's call grace `call_grace_ms`"
     );
 }
 

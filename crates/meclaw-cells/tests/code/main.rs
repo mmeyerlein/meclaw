@@ -8,6 +8,9 @@ pub mod gh1276_an_idle_code_runner_child_stops_and_the_next_message_boots_a_new_
 pub mod gh1276_every_code_cell_has_its_runner_mode;
 pub mod gh1276_every_warm_code_cell_answers_like_cold;
 pub mod gh144_embed_sandbox_egress;
+pub mod gh1667_the_code_repl_probe;
+pub mod gh1668_the_code_repl_core;
+pub mod gh1670_a_code_call_rides_the_curators_lanes;
 pub mod gh309_coder_pipeline_verdict_parse;
 pub mod gh343_the_small_cells_read_the_error_code_too;
 pub mod gh446_model_authored_code_needs_a_capability;

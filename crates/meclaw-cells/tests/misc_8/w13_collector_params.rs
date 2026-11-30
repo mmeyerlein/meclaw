@@ -39,7 +39,9 @@ const ASSEMBLE_CONFIG: &str = "../../templates/collector/assemble/config.json";
 /// `tool_desc_chars`), `thread_recall*`, `turn_write` and `prune_after_ms`:
 /// the curator owns the window now (R-27-1), so this inventory shrinks with it.
 const KNOBS: &[(&str, &str)] = &[
-    ("memory_tier", "_str"),
+    // GH #1658: `memory_tier` left -- the tier is the curator's knob now, and
+    // this switch only says that the composite has the memory leg.
+    ("memory_leg", "_knob"),
     ("memory_form", "_str"),
     // `memory_call_tier` stood here until GH #552. It was the tier of the memory
     // TOOL, and the tool is not this cell's any more: the member's memory hive
@@ -82,12 +84,10 @@ const KNOBS: &[(&str, &str)] = &[
     // D58 judge (GH #1480) -- the target the hints are a contribution to
     // (`parts` on the curate); "" shipped, no built-in name.
     ("part_target", "_str"),
-    // GH #1244 -- the folded menu: the switch (`"0"` shipped, the way back) and
-    // the family names longer than a first name segment.
-    ("fold_tools", "_str"),
+    // GH #1244 -- the family names longer than a first name segment (the rule
+    // `help` answers by). The switch `fold_tools` and `hint_own_op` (GH #1272)
+    // moved to the policy with the fold (GH #1671, R-78-4).
     ("fold_families", "_list"),
-    // GH #1272 -- the op tools at hint level (`"0"` shipped; talky sets "1").
-    ("hint_own_op", "_str"),
     // GH #1292 -- the answerers whose menu row holds for one turn (`[]` shipped;
     // the simple agent sets `["client"]`).
     ("turn_answerers", "_list"),

@@ -56,6 +56,9 @@ fn write_tree(root: &Path) {
         br#"{"cell":{"type":"hive"},"params":{"graph":{"edges":[]}}}"#,
     )
     .unwrap();
+    // GH #1678: a start with an llm cell reads the model package schema of
+    // its template tree; this tree carries the repository's file.
+    meclaw_testing::package_schema::copy_repo_package_schema(&root.join("templates"));
     let tpl = root.join("templates/brain");
     std::fs::create_dir_all(&tpl).unwrap();
     std::fs::write(

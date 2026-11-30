@@ -952,6 +952,7 @@ const ROAD_LANES: [&str; 4] = ["candidate", "in_candidate", "candidate_ack", "th
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_app_candidate_reaches_the_push_of_a_covered_turn_and_things_leave_once() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !shipped() {
         eprintln!("a template of this road did not travel into this tree -- skipped (GH #49)");
         return;
@@ -1077,12 +1078,13 @@ async fn an_app_candidate_reaches_the_push_of_a_covered_turn_and_things_leave_on
 
     // The road of a candidate is the enriched ask (`./push`, phase `ask`), which
     // runs only with `recall_push` "1": read off the hop the voice's policy
-    // stamped on every ask it handed its push, so a red request below is never
+    // stamped on every opened round it handed its push (`push_open`, GH #1658),
+    // so a red request below is never
     // a knob that was off.
     let push = format!("/assistants/{GENERATION}/talky/curator/push");
     let knobs: Vec<&str> = log
         .iter()
-        .filter(|d| d.to == push && d.hop("route") == "push_ask")
+        .filter(|d| d.to == push && d.hop("route") == "push_open")
         .map(|d| d.hop("recall_push"))
         .collect();
     assert!(

@@ -37,6 +37,12 @@
 //!
 //! Nothing here touches `talky` or `cogny`: both stand standalone elsewhere and
 //! keep the knob empty.
+//!
+//! Since GH #1658 the knob is the CURATOR's (`curator/push.memory_tier`): the
+//! curator decides whether a turn is asked and the collector only gathers the
+//! leg (`memory_leg`). The assertions read the curator's push for that reason;
+//! the contract they pin -- the level says it, talky and cogny stay empty -- is
+//! the one of #535.
 
 use meclaw_colony::mutation::subtree::{StagedSubtree, SubtreeOverrides, stage_subtree};
 use meclaw_colony::templates::{TemplateEntry, TemplatesRegistry, scan_templates_dir};
@@ -134,7 +140,7 @@ fn staged_params(staged: &StagedSubtree, absolute_path: &str) -> Value {
 fn the_surface_renders_with_its_ambient_memory_leg() {
     let (_root, staged) = staged_assistant();
     assert_eq!(
-        staged_params(&staged, "/main/gen/talky/collector/assemble")["memory_tier"],
+        staged_params(&staged, "/main/gen/talky/curator/push")["memory_tier"],
         "1",
         "the conversation surface reads the member's memory BEFORE it calls its \
          brain — `talky` ships the knob empty because standalone it has no hive \
@@ -148,7 +154,7 @@ fn the_surface_renders_with_its_ambient_memory_leg() {
 #[test]
 fn the_reasoning_core_keeps_no_ambient_leg() {
     let (_root, staged) = staged_assistant();
-    let tier = staged_params(&staged, "/main/gen/cogny/collector/assemble")["memory_tier"]
+    let tier = staged_params(&staged, "/main/gen/cogny/curator/push")["memory_tier"]
         .as_str()
         .unwrap_or_default()
         .to_string();
@@ -195,17 +201,17 @@ fn the_knob_stands_on_the_ref_marker_and_talky_keeps_it_empty() {
     )
     .expect("parse the surface ref marker");
     assert_eq!(
-        surface["override_params"]["collector/assemble"]["memory_tier"], "1",
+        surface["override_params"]["curator/push"]["memory_tier"], "1",
         "the level says it, on the same marker that names the surface's model \
          (#516) and its declared tool list (#529)"
     );
 
     let talky: Value = meclaw_core::serde_json::from_str(
-        &std::fs::read_to_string(repo("templates/talky/collector/config.json"))
-            .expect("read talky's collector marker"),
+        &std::fs::read_to_string(repo("templates/talky/curator/config.json"))
+            .expect("read talky's curator marker"),
     )
-    .expect("parse talky's collector marker");
-    let own = &talky["override_params"]["assemble"]["memory_tier"];
+    .expect("parse talky's curator marker");
+    let own = &talky["override_params"]["push"]["memory_tier"];
     assert!(
         own.is_null() || own.as_str().is_some_and(|s| s.trim().is_empty()),
         "standalone `talky` has no hive beside it and keeps the knob empty — \

@@ -199,7 +199,7 @@
         {
           "from": "./night",
           "to": "./close",
-          "condition": "has(hop.schedule_name) && hop.schedule_name == 'night-close'"
+          "condition": "has(hop.schedule_name) && (hop.schedule_name == 'night-close' || hop.schedule_name == 'call-grace')"
         },
         {
           "from": "./close",

@@ -14,6 +14,8 @@ pub mod gh1410_a_partial_llm_cell_declares_the_partial_lane;
 pub mod gh1449_an_llm_cell_tells_the_curator_its_package;
 pub mod gh1558_a_decision_is_calibrated_per_model;
 pub mod gh1558_the_registry_carries_the_calibration;
+pub mod gh1665_a_model_says_it_writes_tool_code;
+pub mod gh1665_the_package_line_names_its_provider;
 pub mod gh271_an_empty_llm_key_is_not_a_bearer;
 pub mod gh47_an_async_llm_cell_survives_the_eof;
 pub mod gh845_the_llm_narrows_tools_per_request;

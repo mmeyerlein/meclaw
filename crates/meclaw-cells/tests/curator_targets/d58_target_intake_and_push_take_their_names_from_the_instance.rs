@@ -240,13 +240,11 @@ fn d58_target_an_advice_is_filed_under_the_agent_the_instance_names() {
 /// The recall ask of a turn, as the collector sends it.
 fn recall_ask(h: &mut Hive, turn: &str, text: &str) -> Vec<Msg> {
     h.out.clear();
-    h.lane(
-        "in_recall_ask",
+    h.open_round(
         json!({"session_id": "s1", "channel": "test", "audience_set": ROUND_E}),
-        json!({"phase": "recall", "turn_id": turn, "session_id": "s1", "iter": "0",
-               "recall_query": text, "memory_tier": "1",
-               "recall_window_from": "", "recall_window_to": ""}),
-        json!({"messages": [user(text)]}),
+        "s1",
+        turn,
+        text,
     );
     h.routed("recall")
 }

@@ -131,7 +131,7 @@ fn observed_in(profile: Value, system: Value) -> Value {
         "interim": c.hop.get("interim").cloned().unwrap_or(Value::Null),
         // The memory lines of the earlier lookup in the window of the call
         // (the field acts in the cut of the call, not on the route
-        // `recall`, which only the push's question on `in_recall_ask` takes).
+        // `recall`, which only the push's question on `in_round_open` takes).
         "recall_in_window": recalled,
         "turn_row_left": turn_rows,
         "answered": answered,

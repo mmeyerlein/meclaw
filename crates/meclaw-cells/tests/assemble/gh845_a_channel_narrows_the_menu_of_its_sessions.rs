@@ -404,8 +404,9 @@ fn a_session_without_a_scope_carries_no_tool_scope() {
     let b = curate(&c);
     assert!(b.get("tool_scope").is_none(), "{b}");
     assert_eq!(hop_str(b, "scope_changed"), "0");
-    // GH #1260: no fold, no family -- present and empty.
-    assert_eq!(hop_str(b, "tools_folded"), "", "{b}");
+    // GH #1671: the families are the policy's stamp on the model call; the
+    // seam names none (was: present and empty, GH #1260).
+    assert!(b["header"]["hop"].get("tools_folded").is_none(), "{b}");
 }
 
 // ══════════════════════════════════════════ 6. the shipped wiring
@@ -660,32 +661,28 @@ fn a_session_past_its_prune_keeps_its_scope_and_reports_no_change() {
 
 // ═══════════════════════ 11. the scope in families (GH #1246, T5-05)
 
-/// T5-05: with the fold on, the model sees ONE tool per family, so a scope
-/// stated in op names would filter every family away. The collector reads the
-/// menu store beside the session row and translates: a family stays when one of
-/// its ops is allowed, falls only when every op is denied, and a hint names the
-/// families the `llm` cell sends at hint level (T5-13).
+/// T5-05 at its new place (GH #1671, R-78-4): the fold is the policy's, so the
+/// collector hands the scope on in the op names the channel stated, reads no
+/// menu store for it, and names no family on the seam. The translation into
+/// families (a family stays when one of its ops is allowed, falls only when
+/// every op is denied, a hint names a family) and the families on the call
+/// moved to `curator_lead/gh1671_the_policy_folds_what_the_collector_folded.rs`
+/// (`a_scope_in_op_names_reaches_the_brain_in_families_with_its_hint`).
 #[test]
 fn a_scope_in_op_names_reaches_the_brain_in_families_with_its_hint() {
-    let fold = [("fold_tools", json!("1"))];
     let opened = run_cell(
         ASSEMBLE,
-        &fold,
+        &[],
         turn(TURN, json!({"tools_allow": "x"}), "hello"),
     )
     .0;
-    let menu_leg = call(in_phase(&opened, "turn-open"), "c-open-menu");
-    assert_eq!(menu_leg["table"], "menu", "{menu_leg}");
-
-    let tool = |n: &str| {
-        json!({"type": "function",
-               "function": {"name": n, "description": format!("{n}."),
-                            "parameters": {"type": "object", "properties": {}}}})
-    };
-    let menu = json!([{"answerer": "tools", "tools": [
-        tool("file_read"), tool("file_write"), tool("web_search"), tool("web_fetch"),
-        tool("bash"), tool("orga_find"), tool("orga_note")]}]);
-    let mut reply = turn_open(
+    assert!(
+        calls_of(in_phase(&opened, "turn-open"))
+            .iter()
+            .all(|(id, _)| id != "c-open-menu"),
+        "no menu read for the scope: {opened:?}"
+    );
+    let reply = turn_open(
         TURN,
         json!([session_row(
             json!(["file_read", "bash", "orga_find"]),
@@ -694,29 +691,16 @@ fn a_scope_in_op_names_reaches_the_brain_in_families_with_its_hint() {
         None,
         "hello",
     );
-    reply["messages"].as_array_mut().unwrap().push(
-        json!({"origin": "tool", "type": "tool_result", "id": "c-open-menu",
-                     "text": menu.to_string()}),
-    );
-    reply["results"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"tool_call_id": "c-open-menu", "operation": "select"}));
-    reply["header"]["context"]["tools_hint"] = json!("orga_note");
-    let (b, _) = run_cell(ASSEMBLE, &fold, reply);
+    let (b, _) = run_cell(ASSEMBLE, &[], reply);
     let c = collect(TURN, window_row(&b));
     assert_eq!(
         curate(&c)["tool_scope"],
-        json!({"allow": ["file", "bash", "orga"], "deny": ["web"], "hint": ["orga"]}),
-        "one allowed op keeps its family, a partly denied family stays, a wholly denied \
-         one falls, the hint is a family: {c:?}"
+        json!({"allow": ["file_read", "bash", "orga_find"],
+               "deny": ["web_search", "web_fetch", "file_write"]}),
+        "the scope in the channel's op names: {c:?}"
     );
-    // GH #1260: the families the fold writes ride on the seam,
-    // so the dispatcher behind the brain unfolds those and no other name. The
-    // scope does not narrow them: a call of a denied family still unfolds.
-    assert_eq!(
-        hop_str(curate(&c), "tools_folded"),
-        "file,orga,web",
+    assert!(
+        curate(&c)["header"]["hop"].get("tools_folded").is_none(),
         "{c:?}"
     );
 }

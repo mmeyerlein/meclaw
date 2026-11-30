@@ -273,7 +273,7 @@ fn pair(msg: &serde_json::Value) -> (serde_json::Value, serde_json::Value) {
 /// one shared id — the shape a provider already has a meaning for.
 #[test]
 fn the_ambient_bundle_leaves_as_a_tool_result_pair() {
-    let msg = assemble(&[("memory_tier", "0")], bundle_body(AS_OF, QUERY, READABLE));
+    let msg = assemble(&[("memory_leg", "1")], bundle_body(AS_OF, QUERY, READABLE));
     let (call, result) = pair(&msg);
 
     assert_eq!(call["origin"], "assistant", "{msg}");
@@ -323,7 +323,7 @@ fn the_ambient_bundle_leaves_as_a_tool_result_pair() {
 /// assistant text turn.
 #[test]
 fn the_pair_sits_behind_the_window_and_not_inside_it() {
-    let msg = assemble(&[("memory_tier", "0")], bundle_body(AS_OF, QUERY, READABLE));
+    let msg = assemble(&[("memory_leg", "1")], bundle_body(AS_OF, QUERY, READABLE));
     let msgs = msg["messages"].as_array().expect("messages");
     assert_eq!(msgs.len(), 3, "one window turn plus the pair: {msg}");
     assert_eq!(msgs[0]["text"], QUERY);
@@ -337,7 +337,7 @@ fn the_pair_sits_behind_the_window_and_not_inside_it() {
 /// delivery) is not a second question the model has to explain to itself.
 #[test]
 fn the_call_id_is_the_same_for_the_same_bundle_and_different_for_another() {
-    let over = [("memory_tier", "0")];
+    let over = [("memory_leg", "1")];
     let once = assemble(&over, bundle_body(AS_OF, QUERY, READABLE));
     let twice = assemble(&over, bundle_body(AS_OF, QUERY, READABLE));
     assert_eq!(
@@ -368,7 +368,7 @@ fn the_call_id_is_the_same_for_the_same_bundle_and_different_for_another() {
 /// what an id has to be.
 #[test]
 fn a_tier_zero_bundle_still_names_the_question_it_answered() {
-    let over = [("memory_tier", "0")];
+    let over = [("memory_leg", "1")];
     let once = assemble(&over, tier_zero_body(QUERY));
     let (call, result) = pair(&once);
 
@@ -422,7 +422,7 @@ fn a_tier_zero_bundle_still_names_the_question_it_answered() {
 fn the_old_system_slot_is_revoked_every_turn() {
     for form in ["readable", "json", "both"] {
         let msg = assemble(
-            &[("memory_tier", "0"), ("memory_form", form)],
+            &[("memory_leg", "1"), ("memory_form", form)],
             bundle_body(AS_OF, QUERY, READABLE),
         );
         assert_eq!(
@@ -448,7 +448,7 @@ fn the_revocation_stays_on_the_node_the_collector_owns() {
                                            "consult_id": "c1"}])),
         leg_memory_row(bundle_body(AS_OF, QUERY, READABLE))
     ]);
-    let out = emit_with(&[("memory_tier", "0")], reply_doc("collect", 2, rows));
+    let out = emit_with(&[("memory_leg", "1")], reply_doc("collect", 2, rows));
     let sys = &out[0]["system"];
     assert!(sys.get("$replace").is_none(), "{}", out[0]);
     assert_eq!(
@@ -504,7 +504,7 @@ fn the_recall_diagnostic_never_reaches_the_assembled_prompt() {
     });
 
     // Through the real lane, so the leg row is the one the lane writes.
-    let out = emit_with(&[("memory_tier", "0")], lane_doc("in_bundle", &[], body));
+    let out = emit_with(&[("memory_leg", "1")], lane_doc("in_bundle", &[], body));
     let leg: serde_json::Value =
         serde_json::from_str(out[0]["messages"][0]["text"].as_str().expect("op text"))
             .expect("op json");
@@ -515,7 +515,7 @@ fn the_recall_diagnostic_never_reaches_the_assembled_prompt() {
         {"turn_id": "t1", "iter": 0, "role": "leg-memory", "fired": 0,
          "turn": leg["row"]["turn"]}
     ]);
-    let msg = emit_with(&[("memory_tier", "0")], reply_doc("collect", 2, rows))
+    let msg = emit_with(&[("memory_leg", "1")], reply_doc("collect", 2, rows))
         .into_iter()
         .next()
         .expect("the seam message");

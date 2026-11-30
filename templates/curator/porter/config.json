@@ -1,0 +1,133 @@
+{
+  "cell": {
+    "type": "code"
+  },
+  "params": {
+    "runner": "python3",
+    "runner_mode": "warm",
+    "script_inline": "\nimport sys, json\n\ndoc = json.load(sys.stdin)\nd = doc[\"body\"]\nenvelope = doc[\"envelope\"]\nh = envelope.get(\"header\", {})\nctx = h.get(\"context\", {})\nhop = h.get(\"hop\", {})\n# Which leg of the transfer this hop is. The key is the porter's own, so the\n# phase words of the ledger lanes (`cur_phase`) can never collide with it.\nphase = str(ctx.get(\"port_phase\", \"\"))\nop = hop.get(\"operation\")\nerr = str(hop.get(\"error_code\", \"\") or \"\")\n# The mark of the transfer path: every answer of this cell carries the key, and\n# a composite tells a refused transfer from a turn's refusal by its presence\n# (`has(hop.port_run)`). No edge fills it, so its value is empty; the run is\n# named by the directory.\nrun = str(ctx.get(\"port_run\", \"\"))\n\n# ------------------------------------------------------------ WHOSE WALL\n# The curator this porter speaks for, as the path it stands at: `target` is\n# this cell's own path (.../<parent>/<curator>/porter), and the document is\n# filed under the curator's path relative to the level that holds it -- the\n# composite and the curator node (`talky/curator`, `cogny/curator`). A\n# member holds one curator per model it runs, and two curators filed under one\n# name would claim one directory: the second walk would write over the first.\n# A reborn colony stands the same nodes at the same paths, so the name a wall\n# left under is the name it comes back under.\nSELF = str(envelope.get(\"target\", \"\") or \"\")\n_segs = [s for s in SELF.split(\"/\") if s]\nNODE = \"/\".join(_segs[-3:-1]) if len(_segs) >= 3 else (_segs[0] if _segs else \"curator\")\n\n# ------------------------------------------------------------------ THE WALK\n# Every table of `./ledger` -- the wall, the blocks it points at, the calls\n# and what each carried, the condensations, the marks, the pins, the notes, the\n# candidates, the window images and the hive's pointers. Nothing in the ledger\n# is a notepad of a lane, so nothing stays behind. The order puts `blocks`\n# first because every other table points at a block by its hash; the walk runs\n# in ONE transaction either way, so the order is the reading order and nothing\n# more.\nWALK = [\"blocks\", \"wall\", \"calls\", \"call_blocks\", \"summaries\", \"slots\", \"state\",\n        \"marks\", \"pins\", \"candidates\", \"notes\", \"snapshots\"]\n\n# What makes a row THE SAME row across two ledgers. The substrate merges on it:\n# a row whose key the target already carries is skipped, so the same document\n# applied twice leaves the same state. A store declares its tables in\n# `params.schema`, which cannot say a PRIMARY KEY, so it is said here. `seq`\n# is minted by the writing cell and travels as it is (the wall keeps its order\n# and every reference into it), so it is part of the key of every table that\n# carries one.\nKEYS = {\"blocks\": [\"hash\"],\n        \"wall\": [\"seq\", \"kind\", \"hash\"],\n        \"calls\": [\"call_id\"],\n        \"call_blocks\": [\"call_id\", \"pos\"],\n        \"summaries\": [\"id\"],\n        \"slots\": [\"path\"],\n        \"state\": [\"key\"],\n        \"marks\": [\"seq\", \"kind\", \"session_id\", \"turn_id\"],\n        \"pins\": [\"hash\", \"source\", \"audience_set\"],\n        \"candidates\": [\"source\", \"cand_id\"],\n        \"notes\": [\"source\", \"note_id\", \"audience_set\"],\n        \"snapshots\": [\"seq\", \"call_id\"]}\n\n\ndef emit(msgs):\n    sys.stdout.write(json.dumps(msgs))\n    sys.exit(0)\n\n\ndef first_text(dd):\n    for m in dd.get(\"messages\", []):\n        if m.get(\"text\"):\n            return m.get(\"text\")\n    return \"\"\n\n\ndef store_slot(args, ph):\n    \"\"\"One `transfer` slot addressed at this hive's own ledger.\n\n    The slot is a TOP-LEVEL body key rather than a tool call: the substrate\n    answers it BEFORE `handle()`, on the ledger's own connection, so the\n    full-text index of `blocks` is kept by its triggers while the rows land.\n    \"\"\"\n    return {\"header\": {\"route\": \"pstore\", \"phase\": ph, \"port_run\": run},\n            \"messages\": [],\n            \"transfer\": args}\n\n\ndef refuse(reason, operation, code, text):\n    \"\"\"The transfer path's fail-closed exit: the reason is a word of this\n    lane, the store's own `error_code` rides beside it on `hop.store_error`.\"\"\"\n    emit([{\"header\": {\"route\": \"reject\", \"reject_reason\": reason, \"export_hive\": NODE,\n                      \"store_operation\": operation, \"store_error\": code,\n                      \"port_run\": run},\n           \"messages\": [{\"origin\": \"tool\", \"type\": \"tool_result\", \"id\": \"p-reject\",\n                         \"text\": text}]}])\n\n\ndef dir_of(named):\n    \"\"\"A run directory the caller named, with this curator's own name under it.\"\"\"\n    base = str(named or \"\").strip(\"/\")\n    return (base + \"/\" + NODE) if base else NODE\n\n\n# ============================================================ EXPORT (out)\n# The ledger writes its own seed set (`<dir>/seed/<table>.jsonl` and the marker\n# `export_final.json` last); this cell only says where and in which order.\n# The slot's answer is a DIRECT reply to this cell, keyed on the operation.\nif op == \"export\":\n    if err:\n        refuse(\"export_write_failed\", \"export\", err,\n               \"export aborted: the ledger would not write its seed set (%s: %s). No marker \"\n               \"was written, so the directory is not a document\" % (err, first_text(d)))\n    try:\n        written_doc = json.loads(first_text(d) or \"{}\")\n    except Exception:\n        written_doc = {}\n    if not isinstance(written_doc, dict):\n        written_doc = {}\n    rows_total = 0\n    for n in (written_doc.get(\"rows\") or {}).values():\n        try:\n            rows_total += int(n)\n        except Exception:\n            pass\n    emit([{\"header\": {\"route\": \"export_done\", \"export_hive\": NODE,\n                      \"seed_dir\": str(written_doc.get(\"seed_dir\") or \"\"),\n                      \"export_of\": len(written_doc.get(\"tables\") or []),\n                      \"rows_written\": rows_total, \"port_run\": run},\n           \"messages\": [{\"origin\": \"tool\", \"type\": \"tool_result\", \"id\": \"p-export\",\n                         \"text\": first_text(d)}]}])\n\nif op == \"import\":\n    if err:\n        refuse(\"import_failed\", \"import\", err,\n               \"import refused: the ledger would not take this document (%s: %s). Nothing \"\n               \"was written -- every part is parsed before the first row is applied and the \"\n               \"whole walk runs in one transaction\" % (err, first_text(d)))\n    try:\n        receipt = json.loads(first_text(d) or \"{}\")\n    except Exception:\n        receipt = {}\n    if not isinstance(receipt, dict):\n        receipt = {}\n    emit([{\"header\": {\"route\": \"dump\", \"export_hive\": NODE, \"port_run\": run,\n                      \"export_of\": len(receipt.get(\"tables\") or []),\n                      \"export_final\": \"1\",\n                      \"rows_written\": int(receipt.get(\"rows_written\") or 0)},\n           \"messages\": [{\"origin\": \"tool\", \"type\": \"tool_result\", \"id\": \"p-import\",\n                         \"text\": first_text(d)}]}])\n\nif phase == \"export\":\n    emit([store_slot({\"operation\": \"export\", \"to\": dir_of(hop.get(\"export_to\")),\n                      \"tables\": WALK}, \"export-file\")])\n\n# ============================================================ IMPORT (in)\n# One message: the slot parses every part before it writes the first row and\n# applies the whole walk in ONE transaction.\n# Only into an EMPTY wall. A wall with rows is a curator that has already\n# served turns, and its seq, hashes and marks would interleave with the\n# document's: the import is refused with a reason and nothing is written. The\n# same document sent again meets the wall it filled and is refused the same\n# way, so repeating it changes nothing. The test is one read of the wall, an\n# ordinary store op answered through the hive's own `cur_origin` edge.\nif phase == \"import\":\n    emit([{\"header\": {\"route\": \"pprobe\", \"phase\": \"import-probe\", \"port_run\": run,\n                      \"import_from\": str(hop.get(\"import_from\") or \"\")},\n           \"messages\": [{\"origin\": \"assistant\", \"type\": \"tool_call\", \"id\": \"p-probe\",\n                         \"text\": json.dumps({\"operation\": \"select\", \"table\": \"wall\",\n                                             \"columns\": [\"seq\"], \"limit\": 1})}]}])\n\nif op == \"select\" and phase == \"import-probe\":\n    if err:\n        refuse(\"import_failed\", \"select\", err,\n               \"import refused: the ledger would not say whether its wall is empty (%s: %s). \"\n               \"Nothing was written\" % (err, first_text(d)))\n    try:\n        seen = json.loads(first_text(d) or \"[]\")\n    except Exception:\n        seen = None\n    if not isinstance(seen, list):\n        refuse(\"import_failed\", \"select\", \"invalid_answer\",\n               \"import refused: the ledger's answer about its wall was no list of rows. \"\n               \"Nothing was written\")\n    if seen:\n        refuse(\"wall_not_empty\", \"import\", \"\",\n               \"import refused: this curator's wall already holds rows. A wall comes in \"\n               \"once, into a curator that has served no turn; nothing was written, so \"\n               \"sending the same document again changes nothing\")\n    emit([store_slot({\"operation\": \"import\", \"from\": dir_of(ctx.get(\"port_from\")),\n                      \"tables\": WALK, \"keys\": KEYS}, \"import-file\")])\n\n# Anything else -- an echo of a phase this cell has no branch for.\nemit([])\n",
+    "external_timeout_ms": 20000,
+    "max_concurrency": 1
+  },
+  "contract": {
+    "version": "1.0.0",
+    "settings": {},
+    "multi_send_capable": true,
+    "emits": {
+      "body": {
+        "messages": {
+          "type": "array",
+          "required": true
+        },
+        "transfer": {
+          "type": "object",
+          "required": false
+        }
+      },
+      "hop": {
+        "route": {
+          "type": "string",
+          "values": [
+            "pstore",
+            "dump",
+            "reject",
+            "export_done",
+            "pprobe"
+          ],
+          "required": true
+        },
+        "port_run": {
+          "type": "string",
+          "required": true
+        },
+        "phase": {
+          "type": "string",
+          "required": false
+        },
+        "export_of": {
+          "type": "number",
+          "required": false
+        },
+        "rows_written": {
+          "type": "number",
+          "required": false
+        },
+        "reject_reason": {
+          "type": "string",
+          "values": [
+            "export_write_failed",
+            "import_failed",
+            "wall_not_empty"
+          ],
+          "required": false
+        },
+        "export_hive": {
+          "type": "string",
+          "required": false
+        },
+        "seed_dir": {
+          "type": "string",
+          "required": false
+        },
+        "export_final": {
+          "type": "string",
+          "required": false
+        },
+        "store_operation": {
+          "type": "string",
+          "required": false
+        },
+        "store_error": {
+          "type": "string",
+          "required": false
+        },
+        "import_from": {
+          "type": "string",
+          "required": false
+        }
+      }
+    },
+    "consumes": {
+      "body": {
+        "messages": {
+          "type": "array",
+          "required": true
+        }
+      },
+      "context": {
+        "port_phase": {
+          "type": "string",
+          "required": false
+        },
+        "port_run": {
+          "type": "string",
+          "required": false
+        },
+        "port_from": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "hop": {
+        "export_to": {
+          "type": "string",
+          "required": false
+        },
+        "import_from": {
+          "type": "string",
+          "required": false
+        }
+      }
+    },
+    "capabilities": [
+      "shell:exec"
+    ]
+  },
+  "description": {
+    "purpose": "The transfer path of the curator (GH #1659): it names the tables of `./ledger` in one walk, says what makes a row THE SAME row in each of them, and hands both to the substrate's `transfer` slot -- one message out, one message in. The document, its format, its schema headers, the merge, the idempotence and the provenance gate are the slot's; this cell only carries the curator's knowledge of its own ledger. A wall travels with its `seq`, its hashes and its times as they are, and the full-text index of `blocks` is kept by the ledger's own triggers as the rows land.",
+    "use_when": "Inside the curator only: the hive routes `in_export` and `in_import` here and nothing else does.",
+    "not_in_scope": "No turn: no model, no window, no row on the wall about the transfer itself. No import into a wall that already holds rows (`wall_not_empty`, nothing written). No rewrite of identities: `audience_set` travels as data, the way the memory's provenance does, because the names in it are the member's own and survive a rebirth -- a round reads its imported past by the same subset rule as its own.",
+    "emits_meaning": "`pstore` -- the one `transfer` slot to `./ledger`; `pprobe` -- the one read of the wall before an import; `export_done` -- the ledger wrote its seed set (`hop.seed_dir`, `hop.export_hive`, `hop.export_of`, `hop.rows_written`); `dump` -- the receipt of one applied import (`hop.rows_written` the NEW rows); `reject` -- the ledger refused the transfer (`export_write_failed`/`import_failed`, or `wall_not_empty` when the wall already holds rows, the store's code on `hop.store_error`), naming the curator on `hop.export_hive`; every answer carries `hop.port_run`, the mark a composite tells the transfer's refusal by.",
+    "consumes_meaning": "`in_export` (`hop.export_to` the run directory) and `in_import` (`hop.import_from`) from the hive, `context.port_phase` set by the hive's edge; the slot's direct answers keyed on `hop.operation`."
+  }
+}

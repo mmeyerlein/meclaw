@@ -1131,40 +1131,6 @@
           }
         },
         {
-          "from": "./collector",
-          "to": "./curator",
-          "condition": "has(hop.route) && hop.route == 'recall'",
-          "modifier": {
-            "set_hop": {
-              "route": "'in_recall_ask'"
-            }
-          }
-        },
-        {
-          "from": "./curator",
-          "to": "./memory-hive",
-          "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'recall' && !has(hop.gap_ask)",
-          "modifier": {
-            "set_hop": {
-              "route": "'in_query'"
-            },
-            "set_context": {
-              "recall_query": "has(hop.recall_query) ? hop.recall_query : ''",
-              "memory_tier": "has(hop.memory_tier) ? hop.memory_tier : ''",
-              "recall_as_of": "''",
-              "recall_window_from": "has(hop.recall_window_from) ? hop.recall_window_from : ''",
-              "recall_window_to": "has(hop.recall_window_to) ? hop.recall_window_to : ''",
-              "recall_input_soft": "has(hop.recall_input_soft) ? hop.recall_input_soft : ''",
-              "chars_per_token": "has(hop.chars_per_token) ? hop.chars_per_token : ''",
-              "tokens_per_image": "has(hop.tokens_per_image) ? hop.tokens_per_image : ''",
-              "audience_now": "has(context.audience_set) ? context.audience_set : ''",
-              "channel": "has(context.channel) ? context.channel : ''",
-              "turn_id": "has(hop.turn_id) ? hop.turn_id : ''",
-              "recall_caller": "'round'"
-            }
-          }
-        },
-        {
           "from": "./curator",
           "to": "./memory-hive",
           "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'recall' && has(hop.gap_ask)",
@@ -1194,31 +1160,11 @@
         },
         {
           "from": "./memory-hive",
-          "to": "./collector",
-          "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'bundle' && has(hop.recall_caller) && hop.recall_caller == 'round' && !(has(context.gap_ask) && context.gap_ask != '')",
-          "modifier": {
-            "set_hop": {
-              "route": "'in_bundle'"
-            }
-          }
-        },
-        {
-          "from": "./memory-hive",
           "to": "./curator",
           "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'bundle' && has(hop.recall_caller) && hop.recall_caller == 'round' && has(context.gap_ask) && context.gap_ask != ''",
           "modifier": {
             "set_hop": {
               "route": "'in_gap_bundle'"
-            }
-          }
-        },
-        {
-          "from": "./memory-hive",
-          "to": "./collector",
-          "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'reject' && has(hop.recall_caller) && hop.recall_caller == 'round' && !(has(context.gap_ask) && context.gap_ask != '')",
-          "modifier": {
-            "set_hop": {
-              "route": "'in_bundle'"
             }
           }
         },

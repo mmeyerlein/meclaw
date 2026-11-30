@@ -21,7 +21,6 @@ use crate::assemble_cell; // harness_fold: mod assemble_cell;
 use assemble_cell::*;
 use serde_json::{Value, json};
 
-const TURN: &str = "chan#0001";
 const DISPATCHER: &str = "templates/dispatcher/config.json";
 
 fn tool(name: &str, description: &str, props: Value) -> Value {
@@ -41,75 +40,10 @@ fn menu() -> Value {
         tool("web_fetch", "Fetch one page.", json!({"url": {"type": "string"}}))]}])
 }
 
-/// The seam of a turn on a collector with `over`: the turn opens, the
-/// store's reply (window, no session scope, the menu) parks the window leg,
-/// the collect step leaves on `curate`.
-fn seam(over: &[(&str, Value)]) -> Value {
-    let opened = run_cell(
-        ASSEMBLE,
-        over,
-        lane(
-            "in_turn",
-            json!({"turn_id": TURN}),
-            json!({"turn_id": TURN, "channel": "room-1"}),
-            json!([{"origin": "user", "type": "text", "text": "hello"}]),
-        ),
-    )
-    .0;
-    assert_eq!(
-        call(in_phase(&opened, "turn-open"), "c-open-menu")["table"],
-        "menu"
-    );
-    let mut reply = bundle_reply(
-        "turn-open",
-        TURN,
-        &[
-            ("c-open-turn", Value::Null),
-            ("c-open-round", json!([])),
-            (
-                "c-open-win",
-                json!([{"id": "0001", "session_id": SESSION, "turn_id": TURN,
-                        "role": "user", "content": "hello", "deferred": 0,
-                        "consult_id": ""}]),
-            ),
-            ("c-open-scope", json!([])),
-            ("c-open-roster", json!([])),
-            ("c-open-menu", menu()),
-        ],
-    );
-    reply["header"]["context"]["channel"] = json!("room-1");
-    let (parked, stderr) = run_cell(ASSEMBLE, over, reply);
-    let mut w = calls_of(in_phase(&parked, "collect"))
-        .into_iter()
-        .filter(|(_, a)| a["operation"] == "insert")
-        .map(|(_, a)| a["row"].clone())
-        .find(|r| r["role"] == "leg-window")
-        .unwrap_or_else(|| panic!("no leg-window parked: {parked:?} {stderr}"));
-    w["fired"] = json!(0);
-    let out = assemble(
-        &[],
-        bundle_reply("collect", TURN, &[("c-collect-read", json!([w]))]),
-    );
-    on_route(&out, "curate").clone()
-}
-
-#[test]
-fn talky_menu_offers_unfolded_ops_as_hints() {
-    let on = [("fold_tools", json!("1")), ("hint_own_op", json!("1"))];
-    let c = seam(&on);
-    assert_eq!(
-        c["tool_scope"],
-        json!({"hint": ["file"]}),
-        "the op tool goes at hint level, the family stays whole: {c}"
-    );
-    assert_eq!(hop_str(&c, "tools_hinted"), "file", "{c}");
-    assert_eq!(hop_str(&c, "tools_folded"), "web", "{c}");
-
-    // Shipped off: no hint, an empty list on the seam.
-    let c = seam(&[("fold_tools", json!("1"))]);
-    assert!(c.get("tool_scope").is_none(), "{c}");
-    assert_eq!(hop_str(&c, "tools_hinted"), "", "{c}");
-}
+// GH #1671 (R-78-4): `talky_menu_offers_unfolded_ops_as_hints` (the hint level
+// and the names on the call) moved with the fold to the policy:
+// `curator_lead/gh1671_the_policy_folds_what_the_collector_folded.rs`. The
+// collector's half stays here: it answers the help out of its menu store.
 
 #[test]
 fn help_of_a_hinted_op_tool_is_answered_from_the_menu_store() {
@@ -147,7 +81,7 @@ fn help_of_a_hinted_op_tool_is_answered_from_the_menu_store() {
     // store; the answer is the tool's full schema under the call's id.
     let arrive = run_cell(
         ASSEMBLE,
-        &[("fold_tools", json!("1")), ("hint_own_op", json!("1"))],
+        &[],
         json!({"header": {"hop": {"route": "in_tool", "help_for": "file",
                                   "tool_call_id": "c1"},
                           "context": {"session_id": SESSION, "turn_id": "t1", "iter": "0"}},
@@ -171,11 +105,7 @@ fn help_of_a_hinted_op_tool_is_answered_from_the_menu_store() {
             ("c-help-menu", menu()),
         ],
     );
-    let (done, stderr) = run_cell(
-        ASSEMBLE,
-        &[("fold_tools", json!("1")), ("hint_own_op", json!("1"))],
-        reply,
-    );
+    let (done, stderr) = run_cell(ASSEMBLE, &[], reply);
     let park = in_phase(&done, "round-check");
     let parked = calls_of(park)
         .into_iter()
@@ -195,17 +125,22 @@ fn help_of_a_hinted_op_tool_is_answered_from_the_menu_store() {
 
 #[test]
 fn talky_turns_the_hint_on_and_lifts_the_list() {
-    let marker = config_of("templates/talky/collector/config.json");
+    // GH #1671: the knob is the policy's, set at talky's curator.
+    let marker = config_of("templates/talky/curator/config.json");
     assert_eq!(
-        marker["override_params"]["assemble"]["hint_own_op"], "1",
+        marker["override_params"]["policy"]["hint_own_op"], "1",
         "{marker}"
     );
-    let cfg = config_of(ASSEMBLE);
+    let cfg = config_of("templates/curator/policy/config.json");
     assert_eq!(cfg["params"]["hint_own_op"], "0", "shipped off");
+    assert!(
+        config_of(ASSEMBLE)["params"].get("hint_own_op").is_none(),
+        "the collector has none"
+    );
     let talky = config_of("templates/talky/config.json");
     let edges = talky.to_string();
     assert!(
         edges.contains("\"tools_hinted\":\"has(hop.tools_hinted) ? hop.tools_hinted : ''\""),
-        "the curate edge lifts the list into the context"
+        "the model edges lift the list into the context"
     );
 }

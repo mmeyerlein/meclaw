@@ -382,7 +382,9 @@ class PlanForm(Satellite):
     def test_register_plan_form_matches_plan_py(self):
         plan = register.build_plan(self.root, "release", None, pipeline_dir="/kit/scripts/pipeline",
                                    python="/usr/bin/python3", slots=["7930", "7931"])
-        self.assertEqual(W3_PLAN_FIELDS, set(plan))
+        # w3 slotclaim (#1677): a plan with slot stations names their pool (`lab_slots`)
+        self.assertEqual(W3_PLAN_FIELDS | {"lab_slots"}, set(plan))
+        self.assertEqual(["7930", "7931"], plan["lab_slots"])
         self.assertEqual("release", plan["mode"])
         self.assertEqual(git(self.root, "rev-parse", "HEAD"), plan["rev"])
         self.assertEqual("coding", plan["repo"])

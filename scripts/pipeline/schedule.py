@@ -83,6 +83,14 @@ DEFAULT_BUDGET = {"free_min_g": 30, "reserve_g": 60, "max_trees": 4, "export_g":
 # start needs, `tests` (nproc) and `clippy` (nproc/2) sum to 1.5 nproc, and at
 # 1.25 clippy always queued behind tests. OR candidate until the A6 measurement.
 CPU_OVERBOOK = 1.5
+# w3 gatecpu (GH #1703): a satellite pass (soul2me, orga) is never overbooked. Its
+# register stations declare the threads they run, and colonies are among them: a
+# soul2me gate on build01 (12 vCPU) ran unit 8 + unit-gate 1 + 1 + lab 4 + lab-ops 2
+# = 16 under 12 x 1.5 = 18 and a lab colony's colony_loop watchdog tripped
+# (cpu_denied 226 of 505 ms, run-ca81f9c9817c; 9 hits since d58-2, nearly all on
+# 12-vCPU lanes). The core plan keeps the factor: its `CPU_LANE` stations book the
+# lane's width, and clippy, the export stations and the kit run beside `tests` on it.
+SATELLITE_OVERBOOK = 1.0
 EGON_MODES = ("test", "measure")
 DEFAULT_ROOT = "/srv/target"
 DONE_VERDICTS = ("GREEN", "CACHED", "NOTE", "SKIP")
@@ -656,6 +664,13 @@ def _core_repo():
     return plan_mod.REPO
 
 
+def cpu_overbook(repo):
+    """The factor the executor may overbook `cpu` by in a pass of `repo`: the core
+    plan's `CPU_OVERBOOK`, a satellite's `SATELLITE_OVERBOOK` -- the declared cpu of
+    its running stations stays within the lane's threads (w3 gatecpu, GH #1703)."""
+    return CPU_OVERBOOK if not repo or repo == _core_repo() else SATELLITE_OVERBOOK
+
+
 def _demand_on(stations, lane_cpu, lane_colony=None):
     """`_demand` on a lane with `lane_cpu` threads: every `needs.cpu` (the symbols
     `CPU_LANE`, `CPU_SHARDS`, `CPU_HEADROOM` and plain counts) resolves to the threads it takes there,
@@ -756,17 +771,76 @@ def _live_runs(db, now):
             continue
         live.append({"item": row["id"], "key": row["key"], "run": doc["run"], "lane": doc["lane"],
                      "tree": doc.get("tree"), "demand": doc.get("demand") or {},
-                     "expected_g": doc.get("expected_g") or 0})
+                     "expected_g": doc.get("expected_g") or 0, "repo": doc.get("repo"),
+                     "lab_slots": list(doc.get("lab_slots") or [])})
     return live
 
 
-def _fit(cap, live_here, demand, tree):
+# the holder of the night's coverage build on its lane (`coverage._lease_holder`)
+COVERAGE_HOLDER = "night/coverage"
+
+
+def _is_candidate(holder):
+    """Is `holder` a candidate build's pool holder (`<wave>/candidate:<rev12>-<n>`)?"""
+    return holder.split("/", 1)[-1].startswith(CANDIDATE_STRAND + ":")
+
+
+def _lane_builds(db, st, now):
+    """{lane: what} of the candidate builds that hold a pool lane but no
+    workpackage (w3 labcpu fix 1, review I1; `strand.sh candidate`, pool holder
+    `<wave>/candidate:<rev12>-<n>`). A lab pass is a guest on a pool lane and
+    passes leases by; `_live_runs` does not see the build, so a lab pass was
+    admitted beside a lane-wide cargo build. The night's coverage build is
+    `_coverage_lanes`: no pass at all runs beside it (w3 covlane)."""
+    out = {}
+    for h in (st or {}).get("holders") or []:
+        if h.get("lane") and _is_candidate(h["strand"]):
+            out.setdefault(h["lane"], "candidate build %s" % h["strand"])
+    return out
+
+
+def _coverage_lanes(db, now):
+    """{lane: holder} of the lanes under a live coverage lease (w3 covlane, GH
+    #1696): the night's coverage build holds `lane:<lane>` outside the pool
+    (`coverage._take_lane`, holder `COVERAGE_HOLDER`, TTL = the build's outer
+    deadline). The pool looked at its own holders only, so a foreign strand got
+    the lane and its gate ran beside the build (labcpu review probe: "other
+    strand take code 0"). An expired lease -- a killed build -- frees the lane."""
+    at = _iso(now)
+    return {row["resource"][len("lane:"):]: row["holder"] for row in db.execute(
+        "SELECT * FROM leases WHERE resource LIKE 'lane:%' AND holder = ?",
+        (COVERAGE_HOLDER,)).fetchall() if not store._expired(row, at)}
+
+
+def _fit(cap, live_here, demand, tree, repo=None, lab_slots=()):
     """Why a pass does not fit beside the live runs of a lane, or ""."""
     same = [r for r in live_here if r["tree"] == tree]
     if same:
         why = ("one cargo run in the build path tree/ at a time" if tree == "tree"
                else "a push would move the tree under a live run")
         return "%s is in use by %s (%s)" % (tree, same[0]["run"], why)
+    # w3 slotclaim (#1677): a satellite's register hands its lab stations fixed
+    # slots of its pool at plan time (soul2me's lab-ops always 4,5); the colony
+    # count let two passes of one satellite onto one lane, and the second found
+    # "slot 4 is locked" (build04, 2026-11-26, twice). A live run of the same
+    # repository holding one of the pool's slots keeps the pass waiting.
+    mine = set(lab_slots or ())
+    for r in live_here if mine else ():
+        shared = mine & set(r.get("lab_slots") or ())
+        if r.get("repo") == repo and shared:
+            return "lab slots %s of %s are held by run %s (two passes would share their ports)" % (
+                ",".join(sorted(shared, key=lambda s: (len(s), s))), repo, r["run"])
+    # w3 labcpu (#1679): a lab pass (it books lab slots) and a core gate (a cargo
+    # pass) never share a lane. soul2me's lab stations were green quiet (8/8,
+    # 35/35) and under a 50 % CPU quota, but red beside a full core gate: the
+    # compiler and test threads took the lane, the colonies missed their boot
+    # timeout (20 % quota). The cpu sum fits on paper, so the rule excludes
+    # instead of counting; the later pass waits until the other one closes.
+    for r in live_here:
+        if mine and int(r["demand"].get("cargo") or 0) >= 1:
+            return "core gate %s runs on the lane (a lab pass never runs beside a cargo pass)" % r["run"]
+        if int(demand.get("cargo") or 0) >= 1 and r.get("lab_slots"):
+            return "lab pass %s runs on the lane (a cargo pass never runs beside a lab pass)" % r["run"]
     held = {k: sum(int(r["demand"].get(k) or 0) for r in live_here) for k in CAPACITY_KEYS}
     over = ["%s %d+%d > %d" % (k, held[k], demand[k], cap.get(k, 0)) for k in CAPACITY_KEYS
             if demand[k] and held[k] + demand[k] > cap.get(k, 0)]
@@ -1295,6 +1369,7 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
     ctx = _Ctx(db, now, branch=holder_key)
     ctx.lane_procs = lane_procs or {}
     held_lane, left, release, guest = None, None, False, False
+    foreign = {}
     if pool_lanes:
         # re-check Kette FR2 m1: one class places the caller and queues it
         release = _release_class(holder_key, release_tree or wait_tree or "", mode)
@@ -1318,8 +1393,30 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
             # w1 fruehrot (#1607): a floor plan is a guest on any pool lane -- no
             # lease, no queue place; `_fit` still keeps it out of a busy build tree.
             guest = True
+            if cargo:
+                # w3 gastlane (#1697): `_fit` sees workpackages only. A holder's
+                # `strand.sh test` on its lane makes none but holds the build
+                # path lock -- the merge gate took the warm held lane and
+                # `lane.hold` refused (exit 5, "gate exit 5 without a summary")
+                # while another lane was free (covlane report, "Diagnose
+                # Merge-Gate exit 5"). A guest cargo pass takes no lane a foreign
+                # holder holds; with none free it waits for a release.
+                foreign = {h["lane"]: "leased to " + h["strand"] for h in st["holders"]
+                           if h.get("lane") and h["strand"] != holder_key}
+                # review m4: the offer wins -- a lane offered to a waiter goes to
+                # its lease next, and that holder's runs would meet the guest's
+                # build path lock just the same.
+                for i, w in enumerate(st["waiting"]):
+                    got = _offer_of(st, i)
+                    if got and w["strand"] != holder_key:
+                        foreign.setdefault(got, "offered to " + w["strand"])
         else:
             left = _lanes_left(st, _ahead_of(st, holder_key, merge, release))
+
+    # w3 labcpu fix 1: a build without a workpackage counts as a cargo run for a lab pass
+    builds = _lane_builds(db, st, now) if plan.get("lab_slots") else {}
+    # w3 covlane (#1696): no pass runs on a lane under the night's coverage lease
+    covered = _coverage_lanes(db, now)
 
     if lane_pref:
         order = [lane_pref]
@@ -1363,9 +1460,22 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
             # offers beside the live colony; the admission books it a lane.
             reasons.append("egon lane %s never takes a satellite pass (%s)" % (name, repo))
             continue
+        if name in covered:
+            reasons.append("lane %s: coverage build %s holds the lane (no pass runs beside "
+                           "the night's coverage build)" % (name, covered[name]))
+            open_ = True
+            # a pool lane waits in the queue like a leased one; the lease's end frees it
+            lease_blocked = lease_blocked or (left is not None and name in pool_lanes)
+            continue
         if left is not None and name in pool_lanes and name not in left:
             reasons.append("lane %s is leased to another strand or a waiter ahead" % name)
             lease_blocked = True
+            continue
+        if name in foreign:
+            reasons.append("lane %s is %s (a guest cargo pass never shares the "
+                           "build path with a holder's runs outside a workpackage)"
+                           % (name, foreign[name]))
+            open_ = True
             continue
         if r["state"] in ("drained", "unreachable"):
             reasons.append("lane %s is %s" % (name, r["state"]))
@@ -1392,7 +1502,13 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
                 stale_browsers.append(name)   # only the register's browsers refuse (K14)
             reasons.append("lane %s can never take the pass: needs %s" % (name, ", ".join(never)))
             continue
-        why = _fit(cap, [x for x in live if x["lane"] == name], need, tree)
+        if name in builds:
+            reasons.append("lane %s: %s runs on the lane (a lab pass never runs beside a cargo build)"
+                           % (name, builds[name]))
+            open_ = True
+            continue
+        why = _fit(cap, [x for x in live if x["lane"] == name], need, tree, repo=repo,
+                   lab_slots=plan.get("lab_slots"))
         if why:
             reasons.append("lane %s: %s" % (name, why))
             open_ = True
@@ -1518,6 +1634,8 @@ def _dispatch(db, plan, runner, run, stations, names, demand, cargo, tree, now, 
               "owner_decisions": list(plan.get("owner_decisions") or []),
               "plan_reason": plan.get("plan_reason") or {},
               "run": run, "demand": need, "expected_g": expected_g, "deadline_at": deadline_at,
+              # the lab slots the pass holds on its lane until its close (w3 slotclaim #1677)
+              "lab_slots": list(plan.get("lab_slots") or []),
               "ws": ws,
               # the local driver of the pass (`lanes release-run` asks whether it lives)
               "driver_pid": os.getpid(), "driver_host": socket.gethostname()}
@@ -1599,7 +1717,7 @@ def _dispatch(db, plan, runner, run, stations, names, demand, cargo, tree, now, 
                 "live_runs": [x["run"] for x in here], "expected_g": expected_g,
                 "fingerprint_expected": fp, "budget": budget, "quarantine": [],
                 "deadline_at": deadline_at, "+env": env, "+nice": egon,
-                "+cpu_overbook": CPU_OVERBOOK, "+export_root": "%s/export" % root,
+                "+cpu_overbook": cpu_overbook(repo), "+export_root": "%s/export" % root,
                 # the lane's core tools for a tree without its own (GH #1263)
                 "+lane_root": root,
                 "+fail_fast": False, "+no_precheck_stop": False, "+only": None,
@@ -2283,8 +2401,14 @@ def _save(db, st, ctx):
                    (POOL, w["strand"], w.get("lane"), _iso(w["since"]), w.get("tree") or "",
                     (o.get("lane") or "") if o else None, _iso(o["at"]) if o else None))
     held = {h["resource"]: h for h in st["holders"]}
-    for row in db.execute("SELECT resource FROM leases WHERE resource LIKE 'lane:%' "
+    at = _iso(ctx.now)
+    for row in db.execute("SELECT * FROM leases WHERE resource LIKE 'lane:%' "
                           "OR resource LIKE 'token:%'").fetchall():
+        # w3 labcpu fix 2 (review I1a): the night's coverage build holds its lane
+        # outside the pool (`coverage._take_lane`); dropping its live row let the
+        # next lab round (<= 30 s) start beside the build. Its TTL ends it.
+        if row["holder"] == COVERAGE_HOLDER and not store._expired(row, at):
+            continue
         if row["resource"] not in held:
             db.execute("DELETE FROM leases WHERE resource = ?", (row["resource"],))
     for res, h in held.items():
@@ -2503,7 +2627,7 @@ def _lanes_left(st, ahead):
     """The free lanes in the order of `init --lanes`, minus what the waiters
     `ahead` get first: a named lane is reserved, a waiter without a wish takes
     the first free lane (FIFO)."""
-    held = {h.get("lane") for h in st["holders"]}
+    held = {h.get("lane") for h in st["holders"]} | set(st.get("covered") or ())
     left = [n for n in st.get("lanes") or [] if n not in held]
     for w in ahead:
         if w.get("lane"):
@@ -2570,7 +2694,11 @@ def _offer_name(w):
 
 def _mark_offers(st, ctx):
     """Stamp each waiter with the token offered to it; an offer keeps its first
-    time while the waiter would get SOME token and goes when it would get none."""
+    time while the waiter would get SOME token and goes when it would get none.
+    w3 covlane (#1696): every pool write first reads the lanes under a live
+    coverage lease into the state (`covered`, never saved) -- `_lanes_left`
+    offers and grants none of them."""
+    st["covered"] = _coverage_lanes(ctx.db, ctx.now)
     for i, w in enumerate(st["waiting"]):
         got = _offer_of(st, i)
         if got is None:
@@ -2685,6 +2813,9 @@ def _probe_stale_lanes(db, key, want, now, batch=False):
     if batch:
         key = _batch_speaker(st, key, want)
     ctx = _Ctx(db, now, branch=key)
+    # covlane review I1: the same view of covered lanes as `_prune` -- without
+    # it the idle lease was never probed and stayed as unprobed (busy)
+    st["covered"] = _coverage_lanes(db, now)
     out = {}
     for h in st["holders"]:
         if h.get("lane") and h["lane"] not in out \
@@ -2810,6 +2941,11 @@ def _prune(st, ctx, key, want=None):
     waiters past the TTL that left their offer untaken (the caller is exempt).
     `want`: the caller's lane wish ("" for any), so an idle lease goes back on
     the caller's first call, not only once it is queued (R-TV-W21 b)."""
+    # covlane review I1: the idle reclaim below asks `_lanes_left` too -- with
+    # `covered` set only by `_mark_offers` after it, a lane under a coverage
+    # lease counted as free and a waiter sat beside an idle lane until the
+    # build ended (probe_idle.py: "B code 3" twice).
+    st["covered"] = _coverage_lanes(ctx.db, ctx.now)
     for h in list(st["holders"]):
         why = _stale(h, st, ctx, want=want, idle=h["strand"] != key, key=key)
         if why and h.get("lane") and _lane_tree_busy(h, ctx, why):
@@ -2914,6 +3050,13 @@ def _enqueue(st, ctx, key, want, tree, wait=False, merge=False, release=False):
         by = next((h["strand"] for h in st["holders"] if h.get("lane") == want), "")
         head = ("lane %s is held by %s" % (want, by)) if by else \
             ("lane %s goes to a strand ahead in the queue" % want)
+    # w3 covlane (#1696): a lane under a live coverage lease is named as such --
+    # no token holder has it, the count above alone would call it free
+    covered = [(n, st["covered"][n]) for n in st.get("lanes") or []
+               if n in (st.get("covered") or {}) and (not want or n == want)]
+    if covered:
+        cov = "; ".join("lane %s: coverage build %s holds the lane" % c for c in covered)
+        head = cov if want else "%s; %s" % (head, cov)
     if wait:
         return ("%s -- %s is #%d in the queue; %s blocks here until it is taken."
                 % (head, key, pos + 1, wait if isinstance(wait, str) else "take --wait"))
@@ -3095,10 +3238,15 @@ def _who(db, ctx):
     st = _load(db)
     if st is None:
         return _unarmed(ctx, "who")
+    # covlane review m3: the same view of covered lanes as `_prune` -- without
+    # it an idle holder beside a covered lane showed no STALE (probe_who.py).
+    st["covered"] = _coverage_lanes(db, ctx.now)
     ctx.print("cargo tokens: %d/%d held, ttl %d min, armed %s"
               % (len(st["holders"]), st["max"], st["ttl_min"], st.get("armed") or "?"))
     if st.get("lanes"):
         ctx.print("lanes: %s" % " ".join(st["lanes"]))
+    for lane, holder in sorted(st["covered"].items()):
+        ctx.print("coverage: lane %s held by %s (outside the pool)" % (lane, holder))
     for h in st["holders"]:
         why = _stale(h, st, ctx)
         pids = ", ".join("%d (%s)" % (p, "alive" if _alive(p) else "gone") for p in h["pids"])
@@ -3522,6 +3670,13 @@ def lease_take(db, holder, *, lane=None, ttl=None, tree="", now=None, branch=Non
             got = None
             if st.get("lanes"):
                 left = _lanes_left(st, ahead)
+                if _is_candidate(key):
+                    # w3 labcpu fix 2 (review I1b): a lab pass is a guest on a pool
+                    # lane and holds no lease; a candidate build beside it took the
+                    # lane's CPU (the red lab stations of #1679). It waits until the
+                    # lab pass closes; an orphaned one is no live run (`_live_runs`).
+                    labs = {r["lane"] for r in _live_runs(db, ctx.now) if r.get("lab_slots")}
+                    left = [ln for ln in left if ln not in labs]
                 if not want:
                     left = _admission_order(db, left)
                 got = want if want in left else (None if want else (left[0] if left else None))

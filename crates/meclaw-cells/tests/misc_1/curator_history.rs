@@ -695,8 +695,10 @@ fn sown(h: &mut Hive) -> Sown {
 
 // ============================================================ 1. the search
 
+/// R-67-2 (GH #1656): the hits come densest first -- the query once in the
+/// shortest block leads, the tool call's long arguments come last.
 #[test]
-fn phrase_finds_across_sessions_newest_first() {
+fn phrase_finds_across_sessions_densest_first() {
     if !shipped() {
         return;
     }
@@ -710,15 +712,15 @@ fn phrase_finds_across_sessions_newest_first() {
     assert_eq!(p["mode"], "phrase");
     assert_eq!(
         ids(&p, "hits"),
-        vec![short(&w.call), short(&w.again), short(&w.ada)],
-        "every match of both sessions, newest first: {p}"
+        vec![short(&w.ada), short(&w.again), short(&w.call)],
+        "every match of both sessions, densest first: {p}"
     );
     let first = &p["hits"][0];
-    assert_eq!(first["seq"], 2_001);
-    assert_eq!(first["session_id"], "s2");
-    assert_eq!(first["turn_id"], "t2");
-    assert_eq!(first["kind"], "tool_call");
-    assert_eq!(first["at"], at(25, 9));
+    assert_eq!(first["seq"], 1_000);
+    assert_eq!(first["session_id"], "s1");
+    assert_eq!(first["turn_id"], "t1");
+    assert_eq!(first["kind"], "user");
+    assert_eq!(first["at"], at(20, 10));
     assert!(
         p["hits"][1]["excerpt"]
             .as_str()
@@ -758,9 +760,10 @@ fn exact_is_case_sensitive() {
         "history_search",
         json!({"query": "lighthouse", "mode": "exact"}),
     );
+    // Densest first (R-67-2, GH #1656): once in 38, once in 42, once in 69.
     assert_eq!(
         ids(&lower, "hits"),
-        vec![short(&w.call), short(&w.noted), short(&w.ada)],
+        vec![short(&w.noted), short(&w.ada), short(&w.call)],
         "{lower}"
     );
 }
@@ -794,9 +797,10 @@ fn regex_with_a_bad_pattern_is_bad_pattern() {
         json!({"query": r"Ada\s+Q\w+", "mode": "regex"}),
     );
     assert_eq!(error_of(&m), "", "{p}");
+    // Densest first (R-67-2, GH #1656): once in 38, 42 and 43 characters.
     assert_eq!(
         ids(&p, "hits"),
-        vec![short(&w.answer), short(&w.noted), short(&w.ada)],
+        vec![short(&w.noted), short(&w.ada), short(&w.answer)],
         "{p}"
     );
     let (m, _) = h.history("history_search", json!({"query": "x", "mode": "fuzzy"}));
@@ -814,9 +818,10 @@ fn since_until_and_kinds_filter() {
         "history_search",
         json!({"query": "Ada", "since": "2026-09-21"}),
     );
+    // Densest first (R-67-2, GH #1656): once in 38, 43 and 69 characters.
     assert_eq!(
         ids(&p, "hits"),
-        vec![short(&w.answer), short(&w.result), short(&w.call)],
+        vec![short(&w.result), short(&w.answer), short(&w.call)],
         "only session s2 lies after the 21st: {p}"
     );
     // A bare date as the upper bound is the whole day.
@@ -841,7 +846,7 @@ fn since_until_and_kinds_filter() {
     );
     assert_eq!(
         ids(&p, "hits"),
-        vec![short(&w.answer), short(&w.noted)],
+        vec![short(&w.noted), short(&w.answer)],
         "{p}"
     );
     let (_, p) = h.history(
@@ -882,10 +887,12 @@ fn limit_and_context_bound_the_answer() {
     }
     let mut h = Hive::new();
     let w = sown(&mut h);
+    // Densest first (GH #1656): `result` and `noted` hold "Ada" once in 38
+    // characters, the newer first.
     let (_, p) = h.history("history_search", json!({"query": "Ada", "limit": 2}));
     assert_eq!(
         ids(&p, "hits"),
-        vec![short(&w.answer), short(&w.result)],
+        vec![short(&w.result), short(&w.noted)],
         "{p}"
     );
     assert_eq!(
@@ -906,14 +913,14 @@ fn limit_and_context_bound_the_answer() {
         "history_search",
         json!({"query": "Ada", "limit": 2, "context": 1}),
     );
-    let newest = &p["hits"][0];
-    assert_eq!(ids(newest, "before"), vec![short(&w.result)], "{p}");
-    assert_eq!(ids(newest, "after"), Vec::<String>::new(), "{p}");
+    let first = &p["hits"][0];
+    assert_eq!(ids(first, "before"), vec![short(&w.call)], "{p}");
+    assert_eq!(ids(first, "after"), vec![short(&w.answer)], "{p}");
+    assert_eq!(first["after"][0]["kind"], "assistant");
+    assert_eq!(first["after"][0]["turn_id"], "t3");
     let second = &p["hits"][1];
-    assert_eq!(ids(second, "before"), vec![short(&w.call)], "{p}");
-    assert_eq!(ids(second, "after"), vec![short(&w.answer)], "{p}");
-    assert_eq!(second["after"][0]["kind"], "assistant");
-    assert_eq!(second["after"][0]["turn_id"], "t3");
+    assert_eq!(ids(second, "before"), vec![short(&w.ada)], "{p}");
+    assert_eq!(ids(second, "after"), Vec::<String>::new(), "{p}");
     // At most two: a wider context is two.
     let (_, p) = h.history(
         "history_search",
@@ -921,7 +928,7 @@ fn limit_and_context_bound_the_answer() {
     );
     assert_eq!(
         ids(&p["hits"][0], "before"),
-        vec![short(&w.call), short(&w.result)],
+        vec![short(&w.again), short(&w.call)],
         "{p}"
     );
     // The first row of session s2 has no neighbour in s1 before it.
@@ -992,10 +999,12 @@ fn a_search_past_scan_budget_finds_every_hit() {
 /// Bounded reads (GH #893): a pattern that backtracks without end is answered in
 /// time, under its call id -- never a runner timeout (`script_timeout` carries
 /// no route, the call would stay unanswered until the collector gives up on
-/// the round). Since GH #1531 the answer is the refusal `too_slow`, showing
-/// nothing it read: the time budget is a hang mark, never a cut of the hits.
-/// A pattern with no literal to look up (`(a+)+$`) is refused with
-/// `needs_literal` before anything is read.
+/// the round). Since GH #1656 the answer shows what was checked before the
+/// time ran out: the newer row `aaaa` is a hit, the older row does not finish
+/// (`complete` false, one of two candidates scanned) and `next` goes on at
+/// it. A pattern with no literal to look up (`(a+)+$`) is no longer refused
+/// with `needs_literal`: it reads the wall in pages (newest first) and runs
+/// out of its time the same way.
 #[test]
 fn a_catastrophic_pattern_is_answered_in_time() {
     if !shipped() {
@@ -1012,33 +1021,465 @@ fn a_catastrophic_pattern_is_answered_in_time() {
         &at(20, 1),
     );
     h.sow(2, "s1", "t2", "user", &user("aaaa"), &at(20, 2));
-    let (m, p) = h.history(
-        "history_search",
-        json!({"query": "(a+)+$", "mode": "regex"}),
-    );
-    assert_eq!(error_of(&m), "needs_literal", "no literal to look up: {p}");
-    // `aaa` is the literal: both rows are candidates, the older one does not
-    // finish.
-    let t = std::time::Instant::now();
-    let (m, p) = h.history(
-        "history_search",
-        json!({"query": "aaa(a+)+$", "mode": "regex"}),
-    );
-    let took = t.elapsed();
-    assert_eq!(
-        error_of(&m),
-        "too_slow",
-        "a refusal in time, not a cut: {p}"
-    );
-    assert_eq!(p["error"], "too_slow", "{p}");
-    assert_eq!(p["hits"], Value::Null, "nothing it read is shown: {p}");
-    assert!(p["detail"].is_string(), "the refusal says why: {p}");
+    for (query, order) in [("(a+)+$", "newest_first"), ("aaa(a+)+$", "densest_first")] {
+        // A runner kill (`script_timeout`) carries no route: the call would
+        // stay unanswered. An answer under the call id with `complete` false
+        // is the positive sign that the script stopped itself in time -- no
+        // wall clock judges it (DR § 11, TV-Z1).
+        let (m, p) = h.history("history_search", json!({"query": query, "mode": "regex"}));
+        assert_eq!(error_of(&m), "", "{query}: an answer in time: {p}");
+        assert_eq!(p["order"], order, "{query}: {p}");
+        assert_eq!(p["complete"], false, "{query}: the time ran out: {p}");
+        assert_eq!(p["scanned"], 1, "{query}: {p}");
+        assert_eq!(p["candidates"], 2, "{query}: {p}");
+        assert_eq!(hit_seqs(&p), [2], "{query}: what it checked is shown: {p}");
+        assert_eq!(
+            p["next"], "<2",
+            "{query}: it goes on below the last row checked: {p}"
+        );
+    }
+    // The script's own time budget lies under the runner's kill, so the
+    // check stops before the runner would (formerly a wall-clock assert).
     let runner = cell_config("history")["params"]["external_timeout_ms"]
         .as_u64()
         .expect("the runner's timeout");
+    let budget = h.cells["history"]["params"]["time_budget_ms"]
+        .as_u64()
+        .expect("the cell's time budget");
     assert!(
-        took.as_millis() < u128::from(runner),
-        "answered in {took:?}; the runner kills at {runner} ms"
+        budget < runner,
+        "time_budget_ms {budget} under the runner's {runner} ms"
+    );
+}
+
+/// GH #1656: the check of a search that runs out of its time answers with
+/// what it checked and goes on with `next`. The clock is virtual here: the
+/// shipped script with its matcher wrapped so that the time runs out in the
+/// row `needle SLOWROW` on the call without a cursor -- no wall clock decides
+/// where the check stops. Three rows are checked before that row; the first
+/// answer shows the hits of the two newest of them (densest first), `complete`
+/// false, `scanned` 3 of 7 `candidates`, `next` `<6` (the third hit's row is
+/// checked again below it); the same call with it checks the older rest --
+/// with `limit` 2 in three more answers, each cursor where the next hit
+/// would stand. Every hit shows exactly once, the answers together hold the
+/// hits of the uninterrupted search, and each call takes the round trips of
+/// the first.
+#[test]
+fn a_search_out_of_time_shows_what_it_checked_and_goes_on() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::new();
+    for i in 1..=7_i64 {
+        let text = if i == 4 {
+            "needle SLOWROW".to_string()
+        } else {
+            format!("needle {}", "-".repeat(((i * 3) % 7) as usize))
+        };
+        h.sow(
+            i,
+            "s1",
+            &format!("t{i}"),
+            "user",
+            &user(&text),
+            &at(20, i as u32),
+        );
+    }
+    let (code, all, trips) = asked(
+        &mut h,
+        "history_search",
+        json!({"query": "needle", "limit": 20}),
+    );
+    assert_eq!(code, "", "{all}");
+    assert_eq!(
+        all["complete"], true,
+        "the real clock does not run out: {all}"
+    );
+    let mut whole = hit_seqs(&all);
+    whole.sort_unstable();
+    assert_eq!(whole, [1, 2, 3, 4, 5, 6, 7], "{all}");
+
+    let anchor = "def counter(args):";
+    let script = h.cells["history"]["params"]["script_inline"]
+        .as_str()
+        .expect("the script")
+        .to_string();
+    assert_eq!(script.matches(anchor).count(), 1, "the clock's anchor");
+    let clock = concat!(
+        "_shipped_matcher = matcher\n\n\n",
+        "def matcher(args):\n",
+        "    found = _shipped_matcher(args)\n\n",
+        "    def find(text):\n",
+        "        if \"SLOWROW\" in text and args.get(\"below\") is None:\n",
+        "            raise Slow()\n",
+        "        return found(text)\n",
+        "    return find\n\n\n",
+    );
+    h.cells.get_mut("history").expect("history")["params"]["script_inline"] =
+        json!(script.replace(anchor, &format!("{clock}{anchor}")));
+
+    let (code, p1, t1) = asked(
+        &mut h,
+        "history_search",
+        json!({"query": "needle", "limit": 2}),
+    );
+    assert_eq!(code, "", "out of time is an answer: {p1}");
+    assert_eq!(p1["complete"], false, "{p1}");
+    assert_eq!(
+        p1["scanned"], 3,
+        "the rows checked before the clock ran out: {p1}"
+    );
+    assert_eq!(p1["candidates"], 7, "{p1}");
+    assert_eq!(p1["total_hits"], 3, "{p1}");
+    assert_eq!(
+        p1["stopped_at_limit"], true,
+        "a third hit was checked: {p1}"
+    );
+    // 7, 6 and 5 are checked and hit: the hits of the newest checked rows
+    // that hold at most `limit` of them (7 and 6, densest first), and the
+    // cursor before the third hit's row -- 5 is checked again below it.
+    assert_eq!(hit_seqs(&p1), [7, 6], "{p1}");
+    assert_eq!(p1["next"], "<6", "{p1}");
+    assert_eq!(t1, trips, "{p1}");
+    let mut seen = hit_seqs(&p1);
+    let mut cursor = p1["next"].clone();
+    let mut calls = 1;
+    while !cursor.is_null() {
+        let (code, p, t) = asked(
+            &mut h,
+            "history_search",
+            json!({"query": "needle", "limit": 2, "next": cursor}),
+        );
+        assert_eq!(code, "", "{p}");
+        assert_eq!(
+            p["complete"], true,
+            "below the cursor the clock does not run out: {p}"
+        );
+        assert_eq!(t, trips, "{p}");
+        seen.extend(hit_seqs(&p));
+        cursor = p["next"].clone();
+        calls += 1;
+        assert!(calls < 8, "the calls end: {seen:?}");
+    }
+    let mut sorted = seen.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, whole, "every hit exactly once: {seen:?}");
+    assert_eq!(calls, 4, "{seen:?}");
+}
+
+/// GH #1656 (fix round 1 of the bundle, Abnahme B2/B9 lab9): a `recall` row --
+/// the memory's find said back into a turn -- and the rows of the turn the
+/// search is asked in only repeat or ask what an original said. They stand
+/// behind the originals, never dropped: originals densest first, then those,
+/// densest first. Known by the row's `kind` and the call's `turn_id`, never by
+/// words; `next` walks the same order.
+#[test]
+fn an_original_stands_before_its_recall_and_the_asking_round() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::new();
+    let old = h.sow(
+        10,
+        "s1",
+        "t1",
+        "user",
+        &user("Ada Quill keeps the old lighthouse on the cliff."),
+        &at(20, 1),
+    );
+    let recall = h.sow(
+        20,
+        "s2",
+        "t2",
+        "recall",
+        &json!({"origin": "tool", "type": "tool_result", "id": "recall", "text": "Ada Quill"}),
+        &at(21, 1),
+    );
+    let again = h.sow(25, "s2", "t2", "user", &user("Ada Quill again"), &at(21, 2));
+    let asking = h.sow(
+        30,
+        "s-now",
+        "t-now",
+        "user",
+        &user("who is Ada Quill?"),
+        &at(22, 1),
+    );
+    let args = json!({"query": "Ada Quill", "mode": "exact"});
+    let (m, p) = h.history("history_search", args.clone());
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(
+        ids(&p, "hits"),
+        [short(&again), short(&old), short(&recall), short(&asking)],
+        "the originals first, the recall and the asking turn after them: {p}"
+    );
+    assert_eq!(p["total_hits"], 4, "nothing is dropped: {p}");
+    // `next` walks the same order, one hit a page.
+    let mut seen = Vec::new();
+    let mut paged = args.clone();
+    paged["limit"] = json!(1);
+    loop {
+        let (_, q) = h.history("history_search", paged.clone());
+        seen.extend(hit_seqs(&q));
+        if q["next"].is_null() {
+            break;
+        }
+        paged["next"] = q["next"].clone();
+        assert!(seen.len() < 8, "{seen:?}");
+    }
+    assert_eq!(seen, [25, 10, 20, 30], "the pages hold the order: {seen:?}");
+}
+
+/// GH #1656 (fix round 1 of the bundle, review A I-1): a hit cursor does not
+/// lapse when the check behind it runs out of time. Page 1 is the complete
+/// check, densest first ([1, 2], `next` "2"). The same call with "2" runs out
+/// of its time in the row `needle SLOWROW` (the virtual clock of the test
+/// above): the cursor's row is checked first, so the answer shows only hits
+/// that stand after it in the densest order -- never 1 or 2 again -- and its
+/// cursor keeps the hit (`<6:2`). The calls after it go on below their row,
+/// still behind the hit. Every hit shows exactly once, each answer densest
+/// first, and each call takes the round trips of the first.
+#[test]
+fn a_hit_cursor_out_of_time_shows_no_hit_twice() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::new();
+    // Text lengths 6, 8, 16, 14, 19, 9, 27: densest order 1, 2, 6, 4, 3, 5, 7.
+    for (i, text) in [
+        (1_i64, "needle".to_string()),
+        (2, "needle -".to_string()),
+        (3, format!("needle {}", "-".repeat(9))),
+        (4, "needle SLOWROW".to_string()),
+        (5, format!("needle {}", "-".repeat(12))),
+        (6, "needle --".to_string()),
+        (7, format!("needle {}", "-".repeat(20))),
+    ] {
+        h.sow(
+            i,
+            "s1",
+            &format!("t{i}"),
+            "user",
+            &user(&text),
+            &at(20, i as u32),
+        );
+    }
+    let (code, p1, trips) = asked(
+        &mut h,
+        "history_search",
+        json!({"query": "needle", "limit": 2}),
+    );
+    assert_eq!(code, "", "{p1}");
+    assert_eq!(p1["complete"], true, "{p1}");
+    assert_eq!(hit_seqs(&p1), [1, 2], "page 1, densest first: {p1}");
+    assert_eq!(p1["next"], "2", "{p1}");
+
+    let anchor = "def counter(args):";
+    let script = h.cells["history"]["params"]["script_inline"]
+        .as_str()
+        .expect("the script")
+        .to_string();
+    assert_eq!(script.matches(anchor).count(), 1, "the clock's anchor");
+    let clock = concat!(
+        "_shipped_matcher = matcher\n\n\n",
+        "def matcher(args):\n",
+        "    found = _shipped_matcher(args)\n\n",
+        "    def find(text):\n",
+        "        if \"SLOWROW\" in text and args.get(\"below\") is None:\n",
+        "            raise Slow()\n",
+        "        return found(text)\n",
+        "    return find\n\n\n",
+    );
+    h.cells.get_mut("history").expect("history")["params"]["script_inline"] =
+        json!(script.replace(anchor, &format!("{clock}{anchor}")));
+
+    let (code, p2, t2) = asked(
+        &mut h,
+        "history_search",
+        json!({"query": "needle", "limit": 2, "next": "2"}),
+    );
+    assert_eq!(
+        code, "",
+        "out of time behind a hit cursor is an answer: {p2}"
+    );
+    assert_eq!(p2["complete"], false, "{p2}");
+    // 2 (the cursor's row), 7, 6 and 5 are checked; 7, 6 and 5 stand after
+    // 2 in the densest order. The newest two of them, densest first.
+    assert_eq!(hit_seqs(&p2), [6, 7], "no hit of page 1: {p2}");
+    assert_eq!(p2["next"], "<6:2", "the cursor keeps the hit: {p2}");
+    assert_eq!(t2, trips, "{p2}");
+
+    let mut seen = hit_seqs(&p1);
+    seen.extend(hit_seqs(&p2));
+    let mut pages = vec![hit_seqs(&p2)];
+    let mut cursor = p2["next"].clone();
+    while !cursor.is_null() {
+        let (code, p, t) = asked(
+            &mut h,
+            "history_search",
+            json!({"query": "needle", "limit": 2, "next": cursor}),
+        );
+        assert_eq!(code, "", "{p}");
+        assert_eq!(t, trips, "{p}");
+        seen.extend(hit_seqs(&p));
+        pages.push(hit_seqs(&p));
+        cursor = p["next"].clone();
+        assert!(pages.len() < 8, "the calls end: {seen:?}");
+    }
+    assert_eq!(
+        pages,
+        [vec![6, 7], vec![4, 5], vec![3]],
+        "each answer densest first, behind the hit: {seen:?}"
+    );
+    let mut sorted = seen.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        sorted,
+        [1, 2, 3, 4, 5, 6, 7],
+        "every hit exactly once: {seen:?}"
+    );
+}
+
+/// GH #1656: `too_slow` stays where the check does not finish even its first
+/// row -- a pattern that hangs on the newest candidate (the real clock, the
+/// budget a hang mark: the row never ends). Nothing was checked, nothing is
+/// shown and there is no `next`. Where the hanging row is the first one
+/// BELOW a cursor, the call that goes on there is refused the same way.
+#[test]
+fn a_hanging_pattern_is_still_too_slow() {
+    if !shipped() {
+        return;
+    }
+    let hang = format!("xyz{}b", "a".repeat(40));
+    let mut h = Hive::with(&[("history", "time_budget_ms", json!(1000))]);
+    h.sow(1, "s1", "t1", "user", &user("xyzaaaa"), &at(20, 1));
+    h.sow(2, "s1", "t2", "user", &user(&hang), &at(20, 2));
+    let args = json!({"query": "xyz(a+)+$", "mode": "regex"});
+    let (code, p, _) = asked(&mut h, "history_search", args.clone());
+    assert_eq!(code, "too_slow", "the newest row hangs: {p}");
+    assert_eq!(p["error"], "too_slow", "{p}");
+    assert_eq!(p["hits"], Value::Null, "nothing is shown: {p}");
+    assert_eq!(p["next"], Value::Null, "{p}");
+    assert!(p["detail"].is_string(), "the refusal says why: {p}");
+
+    h.sow(3, "s1", "t3", "user", &user("xyzaa"), &at(20, 3));
+    let (code, p, _) = asked(&mut h, "history_search", args.clone());
+    assert_eq!(code, "", "the newest row is checked: {p}");
+    assert_eq!(hit_seqs(&p), [3], "{p}");
+    assert_eq!(p["complete"], false, "{p}");
+    assert_eq!(p["next"], "<3", "{p}");
+    let mut on = args.clone();
+    on["next"] = p["next"].clone();
+    let (code, p, _) = asked(&mut h, "history_search", on);
+    assert_eq!(
+        code, "too_slow",
+        "the first row below the cursor hangs: {p}"
+    );
+    assert_eq!(p["hits"], Value::Null, "{p}");
+}
+
+/// GH #1656: a query without a part of three characters (`ok`, two letters)
+/// is no longer refused with `needs_literal`: it reads the wall page by page,
+/// one page of the newest `scan_budget` rows the round may see per call (3
+/// here), its hits newest first, and says so (`order` `newest_first`, a
+/// `note`). `next` `<seq` reads on below the page while older rows follow,
+/// null on the page that reaches the first row; the pages together hold
+/// every hit once. A row of another round on the wall is no hit and moves no
+/// page. With `limit` 1 a page holding two hits ends before the second. A
+/// hit cursor has no place in this form (`bad_arguments`). It takes no more
+/// ledger round trips than the longest search, neighbours included: the
+/// chain's reserve does not move.
+#[test]
+fn a_two_letter_needle_reads_the_wall_in_pages() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::with(&[("history", "scan_budget", json!(3))]);
+    let texts = [
+        (10, "ok at last"),
+        (20, "nah"),
+        (30, "plain"),
+        (40, "ok"),
+        (50, "ok fine"),
+        (60, "nothing here"),
+        (70, "ok then"),
+    ];
+    for (seq, text) in texts {
+        h.sow(
+            seq,
+            "s1",
+            &format!("t{seq}"),
+            "user",
+            &user(text),
+            &at(20, (seq / 10) as u32),
+        );
+    }
+    h.audience = Some(round(&["a"]));
+    h.sow(65, "s-other", "t65", "user", &user("ok hidden"), &at(20, 6));
+    h.audience = Some(ROUND_E.to_string());
+
+    let mut cursor = Value::Null;
+    let mut pages = Vec::new();
+    loop {
+        let mut args = json!({"query": "ok"});
+        if !cursor.is_null() {
+            args["next"] = cursor.clone();
+        }
+        let (code, p, _) = asked(&mut h, "history_search", args);
+        assert_eq!(code, "", "a short needle is answered: {p}");
+        assert_eq!(p["order"], "newest_first", "{p}");
+        assert!(
+            p["note"].as_str().unwrap_or("").contains("page by page"),
+            "the answer says it reads by age: {p}"
+        );
+        assert_eq!(p["complete"], true, "{p}");
+        assert!(!p.to_string().contains("hidden"), "{p}");
+        pages.push(hit_seqs(&p));
+        cursor = p["next"].clone();
+        if cursor.is_null() {
+            break;
+        }
+        assert!(pages.len() < 5, "the pages end: {pages:?}");
+    }
+    assert_eq!(
+        pages,
+        vec![vec![70, 50], vec![40], vec![10]],
+        "newest first, page by page"
+    );
+
+    let (code, p, _) = asked(&mut h, "history_search", json!({"query": "ok", "limit": 1}));
+    assert_eq!(code, "", "{p}");
+    assert_eq!(hit_seqs(&p), [70], "{p}");
+    assert_eq!(p["stopped_at_limit"], true, "{p}");
+    assert_eq!(p["next"], "<60", "the page ends before the second hit: {p}");
+    let (_, p, _) = asked(
+        &mut h,
+        "history_search",
+        json!({"query": "ok", "limit": 1, "next": "<60"}),
+    );
+    assert_eq!(hit_seqs(&p), [50], "{p}");
+
+    let (code, p, _) = asked(
+        &mut h,
+        "history_search",
+        json!({"query": "ok", "next": "70"}),
+    );
+    assert_eq!(code, "bad_arguments", "a hit cursor in the wall form: {p}");
+
+    let (code, p, trips) = asked(
+        &mut h,
+        "history_search",
+        json!({"query": "ok", "context": 2}),
+    );
+    assert_eq!(code, "", "{p}");
+    assert_eq!(
+        p["hits"][0]["before"].as_array().map(Vec::len),
+        Some(2),
+        "{p}"
+    );
+    assert!(
+        trips <= longest_search_trips(),
+        "{trips} ledger round trips, the longest search takes {}",
+        longest_search_trips()
     );
 }
 
@@ -1114,6 +1555,283 @@ fn a_search_reads_only_its_candidates_and_counts_past_its_limit() {
     assert_eq!(ids(&p["hits"][1], "before"), vec![short(&n[4])], "{p}");
     assert_eq!(ids(&p["hits"][1], "after"), vec![short(&n[6])], "{p}");
     assert!(h.stderr.is_empty(), "{:?}", h.stderr);
+}
+
+/// R-67-2 (GH #1656): the hits come in the order of their density -- how
+/// often the query stands in a block against the block's length -- so one
+/// old block that is all about the name stands before newer ones that name it
+/// in passing; before, the newest `limit` hits were shown and the old one was
+/// lost behind them.
+#[test]
+fn an_old_dense_hit_stands_before_a_new_passing_mention() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::new();
+    let dense = h.sow(
+        1,
+        "s-old",
+        "t1",
+        "user",
+        &user("Quill. Ada Quill. Quill is her name."),
+        &at(1, 9),
+    );
+    let mut passing = Vec::new();
+    for i in 10..=14 {
+        passing.push(h.sow(
+            i,
+            "s-new",
+            &format!("t{i}"),
+            "user",
+            &user(&format!(
+                "a long talk number {i} about the weather, the river, the dogs \
+                 and the garden, and only in passing about Quill"
+            )),
+            &at(20, i as u32),
+        ));
+    }
+    let (m, p) = h.history("history_search", json!({"query": "Quill", "limit": 3}));
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(
+        p["hits"][0]["id"],
+        short(&dense),
+        "the dense old hit first: {p}"
+    );
+    assert_eq!(p["hits"][0]["seq"], 1, "{p}");
+    assert_eq!(
+        ids(&p, "hits")[1..],
+        [short(&passing[4]), short(&passing[3])],
+        "then the passing mentions, newest first: {p}"
+    );
+    assert_eq!(p["total_hits"], 6, "{p}");
+}
+
+/// R-67-2 (GH #1656): hits of the same density come newest first -- the same
+/// block on two rows of the wall as well as two blocks of the same length
+/// with the query once each.
+#[test]
+fn equal_hits_come_newest_first() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::new();
+    let twice = user("the needle in the hay");
+    let a = h.sow(1, "s1", "t1", "user", &twice, &at(20, 1));
+    let b = h.sow(
+        2,
+        "s1",
+        "t2",
+        "user",
+        &user("the needle in the bay"),
+        &at(20, 2),
+    );
+    let c = h.sow(3, "s2", "t3", "user", &twice, &at(20, 3));
+    assert_eq!(a, c, "one block on two rows");
+    let (m, p) = h.history("history_search", json!({"query": "needle"}));
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(hit_seqs(&p), [3, 2, 1], "equal hits, newest first: {p}");
+    assert_eq!(ids(&p, "hits"), [short(&c), short(&b), short(&a)], "{p}");
+}
+
+/// The seqs of an answer's hits, in its order.
+fn hit_seqs(p: &Value) -> Vec<i64> {
+    p["hits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("hits: {p}"))
+        .iter()
+        .map(|x| x["seq"].as_i64().expect("a seq"))
+        .collect()
+}
+
+/// R-67-2 (GH #1656, GH #925): the order is reckoned over the rows the round
+/// may see alone. Denser rows of another round among them (`needle hidden 7`
+/// is as dense as the densest visible row) move neither the order, nor where
+/// a page ends, nor the cursor `next` -- every page is the same word for word
+/// and in as many ledger round trips as on the wall without them (`alike`).
+/// The visible order is the density order, not the newest first: the
+/// shorter, older rows lead.
+#[test]
+fn the_order_is_the_same_beside_rows_the_round_may_not_see() {
+    if !shipped() {
+        return;
+    }
+    let visible = [5, 50, 500, 5000, 6000];
+    let hidden = [7, 70, 700, 9000];
+    let mut cursor = Value::Null;
+    let mut pages = Vec::new();
+    loop {
+        let mut args = json!({"query": "needle", "limit": 2});
+        if !cursor.is_null() {
+            args["next"] = cursor.clone();
+        }
+        let p = alike(&visible, &hidden, "history_search", args);
+        assert_eq!(p["total_hits"], 5, "{p}");
+        pages.push(hit_seqs(&p));
+        cursor = p["next"].clone();
+        if cursor.is_null() {
+            break;
+        }
+        assert!(pages.len() < 5, "the pages end: {pages:?}");
+    }
+    assert_eq!(pages, vec![vec![5, 50], vec![500, 6000], vec![5000]]);
+}
+
+/// R-67-2 (GH #1656): hits past `limit` are reached with `next`. The answer
+/// names in `next` the seq of its last hit while more hits follow, null on
+/// the last page; the same call with that `next` shows the next `limit` hits
+/// in the same order. The pages together are the whole ranked answer, each
+/// page counts every hit (`total_hits`) and takes as many ledger round trips
+/// as the first. A `next` that names no hit of this search is refused with
+/// `bad_arguments`. The offer names `next`.
+#[test]
+fn hits_past_the_limit_are_reached_with_next() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::new();
+    for i in 1..=7_i64 {
+        let pad = "-".repeat(((i * 3) % 7) as usize);
+        h.sow(
+            i,
+            "s1",
+            &format!("t{i}"),
+            "user",
+            &user(&format!("needle {pad}")),
+            &at(20, i as u32),
+        );
+    }
+    let (code, all, _) = asked(
+        &mut h,
+        "history_search",
+        json!({"query": "needle", "limit": 20}),
+    );
+    assert_eq!(code, "", "{all}");
+    assert_eq!(
+        hit_seqs(&all),
+        [7, 5, 3, 1, 6, 4, 2],
+        "shortest first: {all}"
+    );
+    assert_eq!(all["next"], Value::Null, "one page holds all: {all}");
+    assert_eq!(all["stopped_at_limit"], false, "{all}");
+
+    let (code, p1, trips) = asked(
+        &mut h,
+        "history_search",
+        json!({"query": "needle", "limit": 3}),
+    );
+    assert_eq!(code, "", "{p1}");
+    assert_eq!(hit_seqs(&p1), [7, 5, 3], "{p1}");
+    assert_eq!(p1["next"], "3", "the seq of the page's last hit: {p1}");
+    assert_eq!(p1["stopped_at_limit"], true, "{p1}");
+    let mut seen = hit_seqs(&p1);
+    let mut cursor = p1["next"].clone();
+    let mut pages = 1;
+    while !cursor.is_null() {
+        let (code, p, t) = asked(
+            &mut h,
+            "history_search",
+            json!({"query": "needle", "limit": 3, "next": cursor}),
+        );
+        assert_eq!(code, "", "{p}");
+        assert_eq!(p["total_hits"], 7, "every page counts every hit: {p}");
+        assert_eq!(t, trips, "a page takes the round trips of the first: {p}");
+        assert_eq!(
+            p["stopped_at_limit"],
+            !p["next"].is_null(),
+            "more hits after this page exactly while `next` is set: {p}"
+        );
+        seen.extend(hit_seqs(&p));
+        cursor = p["next"].clone();
+        pages += 1;
+        assert!(pages < 5, "the pages end: {seen:?}");
+    }
+    assert_eq!(pages, 3, "{seen:?}");
+    assert_eq!(seen, hit_seqs(&all), "the pages together are the answer");
+
+    for bad in [json!(999), json!("x"), json!(-1), json!("<x"), json!(true)] {
+        let (m, p) = h.history(
+            "history_search",
+            json!({"query": "needle", "limit": 3, "next": bad}),
+        );
+        assert_eq!(error_of(&m), "bad_arguments", "{bad}: {p}");
+    }
+
+    let offered = literal(&script_of("schemas"), "HISTORY_SCHEMAS");
+    let search = offered
+        .as_array()
+        .expect("a list of schemas")
+        .iter()
+        .find(|s| s["name"] == "history_search")
+        .expect("history_search");
+    assert_eq!(
+        search["parameters"]["properties"]["next"]["type"], "string",
+        "{search}"
+    );
+    let text = search["description"].as_str().expect("a description");
+    assert!(text.contains("`next`"), "{text}");
+}
+
+/// R-67-2 (GH #1656): the density orders the hits and stays inside the cell
+/// -- no hit and no answer carries a rank, a score or a density, with or
+/// without neighbours; the cursor is the seq of a shown hit, never a number
+/// of the order.
+#[test]
+fn no_answer_carries_a_rank() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::new();
+    sown(&mut h);
+    let hit_keys = [
+        "id",
+        "seq",
+        "session_id",
+        "turn_id",
+        "at",
+        "kind",
+        "excerpt",
+        "before",
+        "after",
+    ];
+    let answer_keys = [
+        "tool",
+        "mode",
+        "query",
+        "hits",
+        "total_hits",
+        "scanned",
+        "limit",
+        "truncated_scan",
+        "stopped_at_limit",
+        "next",
+        "candidates",
+        "complete",
+        "order",
+    ];
+    for args in [
+        json!({"query": "Ada", "limit": 2}),
+        json!({"query": "Ada", "limit": 2, "context": 1}),
+        json!({"query": "Ada"}),
+    ] {
+        let (m, p) = h.history("history_search", args.clone());
+        assert_eq!(error_of(&m), "", "{p}");
+        for k in p.as_object().expect("an object").keys() {
+            assert!(answer_keys.contains(&k.as_str()), "{args}: `{k}` in {p}");
+        }
+        for hit in p["hits"].as_array().expect("hits") {
+            for k in hit.as_object().expect("a hit").keys() {
+                assert!(hit_keys.contains(&k.as_str()), "{args}: `{k}` in {hit}");
+            }
+        }
+        let text = p.to_string();
+        for word in ["rank", "score", "density"] {
+            assert!(!text.contains(word), "{args}: {word} in {text}");
+        }
+        if !p["next"].is_null() {
+            let hits = p["hits"].as_array().expect("hits");
+            assert_eq!(p["next"], hits[hits.len() - 1]["seq"].to_string(), "{p}");
+        }
+    }
 }
 
 /// The block kind `view` (GH #892): a window form is a
@@ -1400,9 +2118,10 @@ fn a_foreign_id_is_not_found() {
 
 /// Bounded reads (GH #893): a range read is bounded on the wall -- it reads up to
 /// the last row of its last turn, not to the wall's end -- and a range whose
-/// rows cannot fit is refused before a single body is fetched: more rows than
-/// `scan_budget`, or raw text over ten read budgets. An outline reads the
-/// newest `scan_budget` rows and says when there were more.
+/// raw text cannot fit is refused before a single body is fetched (over ten
+/// read budgets); more rows than `scan_budget` come as a page that names the
+/// row the next begins at (GH #1655). An outline reads the newest
+/// `scan_budget` rows and names where the next page begins (GH #1655).
 #[test]
 fn a_range_and_an_outline_read_a_bounded_wall() {
     if !shipped() {
@@ -1432,13 +2151,24 @@ fn a_range_and_an_outline_read_a_bounded_wall() {
     assert_eq!(h.read_of("blocks:body"), 2, "{:?}", h.reads);
     h.reads.clear();
     let (m, p) = h.history("history_read", json!({"from_turn": "t1", "to_turn": "t40"}));
-    assert_eq!(error_of(&m), "too_large", "{p}");
-    assert_eq!(p["block_count_at_least"], 6, "{p}");
-    assert_eq!(h.read_of("blocks:body"), 0, "refused unread: {:?}", h.reads);
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(
+        ids(&p, "blocks").len(),
+        5,
+        "one page of `scan_budget` rows: {p}"
+    );
+    assert_eq!(
+        p["next_from"], 6,
+        "the page names where the next begins: {p}"
+    );
+    assert_eq!(h.read_of("blocks:body"), 5, "{:?}", h.reads);
     h.reads.clear();
     let (m, p) = h.history("history_outline", json!({}));
     assert_eq!(error_of(&m), "", "{p}");
-    assert_eq!(p["truncated_scan"], true, "{p}");
+    assert_eq!(
+        p["next_before"], 36,
+        "the page names where the next begins: {p}"
+    );
     assert_eq!(p["sessions"][0]["first_turn"], "t36", "{p}");
     assert_eq!(p["sessions"][0]["turns"], 5, "{p}");
     assert!(h.read_of("wall") <= 6, "{:?}", h.reads);
@@ -1498,9 +2228,10 @@ fn the_models_own_history_calls_are_no_hits_and_no_range() {
         &at(25, 10),
     );
     let (_, p) = h.history("history_search", json!({"query": "Ada Quill"}));
+    // Densest first (R-67-2, GH #1656): once in 38, 42 and 43 characters.
     assert_eq!(
         ids(&p, "hits"),
-        vec![short(&w.answer), short(&w.noted), short(&w.ada)],
+        vec![short(&w.noted), short(&w.ada), short(&w.answer)],
         "the sources, not the earlier answers: {p}"
     );
     let (_, p) = h.history(
@@ -1579,7 +2310,7 @@ fn a_search_finds_the_running_turn() {
         return;
     }
     let mut h = Hive::new();
-    sown(&mut h);
+    let w = sown(&mut h);
     let now = h.sow(
         9_000,
         "s-now",
@@ -1588,12 +2319,16 @@ fn a_search_finds_the_running_turn() {
         &user("what did I say about the lighthouse keeper?"),
         &at(28, 11),
     );
-    let (_, p) = h.history(
-        "history_search",
-        json!({"query": "lighthouse keeper", "limit": 1}),
+    // Since R-67-2 (GH #1656) the hits come densest first, not newest first,
+    // and (fix round 1, Abnahme B2/B9) the rows of the asking turn after the
+    // originals: the running turn (once in 43 characters) is found, last.
+    let (_, p) = h.history("history_search", json!({"query": "lighthouse keeper"}));
+    assert_eq!(
+        ids(&p, "hits"),
+        vec![short(&w.ada), short(&w.again), short(&w.call), short(&now)],
+        "{p}"
     );
-    assert_eq!(ids(&p, "hits"), vec![short(&now)], "{p}");
-    assert_eq!(p["hits"][0]["turn_id"], "t-now");
+    assert_eq!(p["hits"][3]["turn_id"], "t-now");
 }
 
 /// Review focus (5): Unicode in a pattern and in a phrase.
@@ -1655,7 +2390,11 @@ fn outline_lists_sessions_with_turn_ranges() {
         ]),
         "oldest first, without marks no topics (OR-KY-H2): {p}"
     );
-    assert_eq!(p["omitted_sessions"], 0);
+    assert_eq!(
+        p["next_before"],
+        Value::Null,
+        "one page holds the wall: {p}"
+    );
     let (_, p) = h.history("history_outline", json!({"since": "2026-09-21"}));
     let names: Vec<&str> = p["sessions"]
         .as_array()
@@ -1666,6 +2405,430 @@ fn outline_lists_sessions_with_turn_ranges() {
     assert_eq!(names, vec!["s2"], "{p}");
     let (m, _) = h.history("history_outline", json!({"since": "soon"}));
     assert_eq!(error_of(&m), "bad_arguments");
+}
+
+/// R-67-2 (GH #1655): an outline is one page of the wall, and `before` reaches
+/// every older one -- paged back from the newest row to the first, every row
+/// the round may see stands on exactly one page, each page one call that reads
+/// one bounded wall (`scan_budget` 5: at most six rows) in as many ledger round
+/// trips as the first.
+#[test]
+fn an_outline_pages_back_to_the_first_row_of_the_wall() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::with(&[("history", "scan_budget", json!(5))]);
+    for i in 1..=23_u32 {
+        h.sow(
+            i64::from(i) * 10,
+            &format!("s{}", i.div_ceil(4)),
+            &format!("t{i}"),
+            "user",
+            &user(&format!("turn number {i}")),
+            &at(20, i),
+        );
+    }
+    let (_, first, trips) = asked(&mut h, "history_outline", json!({}));
+    let mut turns: Vec<u64> = Vec::new();
+    let mut page = first;
+    let mut calls = 1;
+    loop {
+        let on_page: u64 = page["sessions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("sessions: {page}"))
+            .iter()
+            .map(|s| s["turns"].as_u64().unwrap())
+            .sum();
+        assert!(on_page <= 5, "a page is at most `scan_budget` rows: {page}");
+        turns.push(on_page);
+        let Some(next) = page["next_before"].as_i64() else {
+            assert_eq!(page["next_before"], Value::Null, "{page}");
+            break;
+        };
+        h.reads.clear();
+        let (code, p, t) = asked(&mut h, "history_outline", json!({"before": next}));
+        assert_eq!(code, "", "{p}");
+        assert!(h.read_of("wall") <= 6, "one bounded read: {:?}", h.reads);
+        assert_eq!(
+            t, trips,
+            "a page is one call: {t} round trips, {trips} for the first"
+        );
+        page = p;
+        calls += 1;
+        assert!(calls <= 10, "the pages end: {page}");
+    }
+    assert_eq!(turns, vec![5, 5, 5, 5, 3], "every row on exactly one page");
+    assert_eq!(
+        page["sessions"][0]["first_turn"], "t1",
+        "the first row: {page}"
+    );
+}
+
+/// R-67-2 (GH #1655): `next_before` is the `seq` of the oldest row of the
+/// page, so the next page begins at the row just below it; and a page holds
+/// at most 100 sessions -- the 101st is the next page's, not an omitted one.
+#[test]
+fn an_outline_page_names_where_the_next_begins() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::with(&[("history", "scan_budget", json!(5))]);
+    for i in 1..=12_u32 {
+        h.sow(
+            i64::from(i) * 10,
+            "s1",
+            &format!("t{i}"),
+            "user",
+            &user(&format!("turn number {i}")),
+            &at(20, i),
+        );
+    }
+    let (m, p) = h.history("history_outline", json!({}));
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(p["next_before"], 80, "the oldest row of the page: {p}");
+    assert_eq!(p["sessions"][0]["first_turn"], "t8", "{p}");
+    let (m, p) = h.history("history_outline", json!({"before": 80}));
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(p["before"], 80, "{p}");
+    assert_eq!(p["sessions"][0]["last_turn"], "t7", "the row below it: {p}");
+    assert_eq!(p["sessions"][0]["first_turn"], "t3", "{p}");
+    assert_eq!(p["next_before"], 30, "{p}");
+    for bad in [json!("soon"), json!(0), json!(-5), json!(true)] {
+        let (m, p) = h.history("history_outline", json!({"before": bad}));
+        assert_eq!(error_of(&m), "bad_arguments", "{bad}: {p}");
+    }
+    // 105 sessions of one row each: 100 on the first page, five on the next.
+    let mut h = Hive::new();
+    for i in 1..=105_u32 {
+        h.sow(
+            i64::from(i) * 10,
+            &format!("s{i:03}"),
+            &format!("t{i}"),
+            "user",
+            &user(&format!("session number {i}")),
+            &at(20, 1 + i / 10),
+        );
+    }
+    let (_, p) = h.history("history_outline", json!({}));
+    let listed = p["sessions"].as_array().expect("sessions");
+    assert_eq!(listed.len(), 100, "{p}");
+    assert_eq!(listed[0]["session_id"], "s006", "oldest first on the page");
+    assert_eq!(p["next_before"], 60, "{p}");
+    assert!(p.get("omitted_sessions").is_none(), "nothing omitted: {p}");
+    let (_, p) = h.history("history_outline", json!({"before": 60}));
+    let names: Vec<&str> = p["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["s001", "s002", "s003", "s004", "s005"], "{p}");
+    assert_eq!(p["next_before"], Value::Null, "{p}");
+}
+
+/// R-67-2 (GH #1655): a session a page cuts stands with the part the page saw
+/// and `more_on_next_page`; the next page holds the rest. The topics of a page
+/// follow `before`: a mark newer than the page neither opens nor ends one of
+/// its topics.
+#[test]
+fn a_session_cut_by_a_page_goes_on_on_the_next() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::with(&[("history", "scan_budget", json!(5))]);
+    for i in 1..=8_u32 {
+        let sid = if i <= 4 { "s1" } else { "s2" };
+        h.sow(
+            i64::from(i) * 10,
+            sid,
+            &format!("t{i}"),
+            "user",
+            &user(&format!("turn number {i}")),
+            &at(20, i),
+        );
+    }
+    h.mark(11, "s1", "t1", "topic", &topic("start", "the harbour"));
+    h.mark(75, "s2", "t7", "topic", &topic("end", ""));
+    let (m, p) = h.history("history_outline", json!({}));
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(p["sessions"][0]["session_id"], "s1", "{p}");
+    assert_eq!(p["sessions"][0]["first_turn"], "t4", "the part it saw: {p}");
+    assert_eq!(p["sessions"][0]["turns"], 1, "{p}");
+    assert_eq!(p["sessions"][0]["more_on_next_page"], true, "{p}");
+    assert!(p["sessions"][1].get("more_on_next_page").is_none(), "{p}");
+    assert_eq!(
+        p["sessions"][1]["topics"][0]["open"], false,
+        "ended at t7: {p}"
+    );
+    let (m, p) = h.history("history_outline", json!({"before": p["next_before"]}));
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(
+        p["sessions"],
+        json!([{"session_id": "s1", "first_turn": "t1", "last_turn": "t3", "turns": 3,
+                "first_at": at(20, 1), "last_at": at(20, 3),
+                "topics": [{"name": "the harbour", "from_turn": "t1", "to_turn": "t1",
+                            "open": true}]}]),
+        "the rest of s1, its topic open below the end mark: {p}"
+    );
+    assert_eq!(p["next_before"], Value::Null, "{p}");
+}
+
+/// R-67-2 (GH #1655): the page that reaches the wall's first row names no
+/// next page -- a whole small wall, and a `before` at its first row.
+#[test]
+fn the_last_page_names_no_next() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::new();
+    sown(&mut h);
+    let (m, p) = h.history("history_outline", json!({}));
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(p["next_before"], Value::Null, "{p}");
+    let (m, p) = h.history("history_outline", json!({"before": 1_000}));
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(p["sessions"], json!([]), "{p}");
+    assert_eq!(p["next_before"], Value::Null, "{p}");
+    let (_, p) = h.history("history_outline", json!({"before": 2_000}));
+    assert_eq!(p["sessions"][0]["session_id"], "s1", "{p}");
+    assert_eq!(p["next_before"], Value::Null, "{p}");
+}
+
+/// R-67-2 (GH #1655, GH #925/#932): every page of an outline -- where it ends,
+/// what it counts, the `next_before` it names -- is word for word the page of
+/// the same wall without the rows the round may not see, hidden rows newest,
+/// oldest and right at a page's edge.
+#[test]
+fn a_page_is_the_same_beside_rows_the_round_may_not_see() {
+    if !shipped() {
+        return;
+    }
+    let visible: Vec<i64> = (1..=25).map(|i| i * 100).collect();
+    let hidden = [2_550, 1_650, 1_550, 1_450, 650, 550, 50];
+    let mut before: Option<i64> = None;
+    let mut pages = 0;
+    loop {
+        let args = before.map_or(json!({}), |b| json!({"before": b}));
+        let p = alike(&visible, &hidden, "history_outline", args);
+        assert!(p.get("detail").is_none(), "{p}");
+        let cursor = p["next_before"].as_i64();
+        if let Some(c) = cursor {
+            assert!(
+                visible.contains(&c),
+                "a cursor is a row the round may see: {p}"
+            );
+        }
+        pages += 1;
+        match cursor {
+            Some(c) => before = Some(c),
+            None => break,
+        }
+        assert!(pages < 10, "the pages end: {p}");
+    }
+    assert_eq!(pages, 3, "25 visible rows under `scan_budget` 10");
+    // A turn range in pages: where a page ends and the `next_from` it names
+    // are those of the wall without the hidden rows, and the cursor is a row
+    // the round may see (`t100` to `t1900`: 19 visible rows, 5 hidden among
+    // them, `scan_budget` 10).
+    let mut from: Option<i64> = None;
+    let mut read: Vec<i64> = Vec::new();
+    let mut pages = 0;
+    loop {
+        let mut args = json!({"from_turn": "t100", "to_turn": "t1900"});
+        if let Some(f) = from {
+            args["from"] = json!(f);
+        }
+        let p = alike(&visible, &hidden, "history_read", args);
+        assert!(p.get("detail").is_none(), "{p}");
+        read.extend(
+            p["blocks"]
+                .as_array()
+                .unwrap_or_else(|| panic!("blocks: {p}"))
+                .iter()
+                .map(|b| b["seq"].as_i64().unwrap_or(0)),
+        );
+        let cursor = p["next_from"].as_i64();
+        if let Some(c) = cursor {
+            assert!(
+                visible.contains(&c),
+                "a cursor is a row the round may see: {p}"
+            );
+        }
+        pages += 1;
+        match cursor {
+            Some(c) => from = Some(c),
+            None => break,
+        }
+        assert!(pages < 10, "the pages end: {p}");
+    }
+    assert_eq!(pages, 2, "19 visible rows under `scan_budget` 10");
+    assert_eq!(read, (1..=19).map(|i| i * 100).collect::<Vec<i64>>());
+}
+
+/// R-67-2 (GH #1655): the offer names the cursor -- `history_outline` takes
+/// `before`, and its text tells the model to read on with `next_before` until
+/// it is null and that a session can go on on the next page.
+#[test]
+fn the_offer_names_before() {
+    if !shipped() {
+        return;
+    }
+    let offered = literal(&script_of("schemas"), "HISTORY_SCHEMAS");
+    let outline = offered
+        .as_array()
+        .expect("a list of schemas")
+        .iter()
+        .find(|s| s["name"] == "history_outline")
+        .expect("history_outline");
+    let before = &outline["parameters"]["properties"]["before"];
+    assert_eq!(before["type"], "integer", "{outline}");
+    assert!(
+        before["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("next_before"),
+        "{outline}"
+    );
+    let text = outline["description"].as_str().expect("a description");
+    for word in ["`before`", "`next_before`", "null", "`more_on_next_page`"] {
+        assert!(text.contains(word), "{word} in: {text}");
+    }
+    assert!(!text.contains("omitted"), "{text}");
+}
+
+/// R-67-2 (GH #1655): a turn range with more rows than one read may pass is
+/// no `too_large`: it comes in pages, each the first `scan_budget` rows from
+/// `from` on, the page naming in `next_from` the row the next one begins at,
+/// null on the page that reaches the range's last row. The pages together are
+/// the range, in order, and each reads the bodies of its own rows alone. The
+/// offer names `from` and tells the model to read on with `next_from`.
+#[test]
+fn a_range_past_one_page_reads_on_from_next_from() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::with(&[("history", "scan_budget", json!(5))]);
+    let mut all = Vec::new();
+    for i in 1..=12_u32 {
+        all.push(short(&h.sow(
+            i64::from(i) * 10,
+            "s1",
+            &format!("t{i}"),
+            "user",
+            &user(&format!("turn number {i}")),
+            &at(20, 1),
+        )));
+    }
+    let mut got = Vec::new();
+    let mut cursors = Vec::new();
+    let mut from: Option<i64> = None;
+    loop {
+        let mut args = json!({"from_turn": "t1", "to_turn": "t12"});
+        if let Some(f) = from {
+            args["from"] = json!(f);
+        }
+        h.reads.clear();
+        let (m, p) = h.history("history_read", args);
+        assert_eq!(error_of(&m), "", "{p}");
+        let page = ids(&p, "blocks");
+        assert!(page.len() <= 5, "a page is at most `scan_budget` rows: {p}");
+        assert_eq!(
+            h.read_of("blocks:body"),
+            page.len(),
+            "a page reads the bodies of its own rows: {:?}",
+            h.reads
+        );
+        assert_eq!(p["from_turn"], "t1", "{p}");
+        assert_eq!(p["to_turn"], "t12", "{p}");
+        got.extend(page);
+        match p["next_from"].as_i64() {
+            Some(c) => {
+                cursors.push(c);
+                from = Some(c);
+            }
+            None => {
+                assert!(p.get("next_from").is_some(), "the last page says null: {p}");
+                break;
+            }
+        }
+        assert!(cursors.len() < 10, "the pages end: {p}");
+    }
+    assert_eq!(
+        cursors,
+        vec![60, 110],
+        "each page names the row the next begins at"
+    );
+    assert_eq!(got, all, "the pages together are the range, in order");
+    // `from` pages a turn range: with an id, or as no whole number, it is refused.
+    let (m, _) = h.history("history_read", json!({"id": all[0], "from": 60}));
+    assert_eq!(error_of(&m), "bad_arguments");
+    let (m, _) = h.history("history_read", json!({"from_turn": "t1", "from": "x"}));
+    assert_eq!(error_of(&m), "bad_arguments");
+    // A `from` past the range's last row reads nothing of it.
+    let (m, p) = h.history(
+        "history_read",
+        json!({"from_turn": "t1", "to_turn": "t2", "from": 60}),
+    );
+    assert_eq!(error_of(&m), "bad_range", "{p}");
+    let offered = literal(&script_of("schemas"), "HISTORY_SCHEMAS");
+    let read = offered
+        .as_array()
+        .expect("a list of schemas")
+        .iter()
+        .find(|s| s["name"] == "history_read")
+        .expect("history_read");
+    let from = &read["parameters"]["properties"]["from"];
+    assert_eq!(from["type"], "integer", "{read}");
+    assert!(
+        from["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("next_from"),
+        "{read}"
+    );
+    let text = read["description"].as_str().expect("a description");
+    for word in ["`from`", "`next_from`", "null", "`too_large`"] {
+        assert!(text.contains(word), "{word} in: {text}");
+    }
+}
+
+/// R-67-2 (GH #1655): pages lift the row bound, not the window's. A range
+/// whose page is larger than the read budget is still refused with
+/// `too_large` and its size, raw text over ten read budgets still before a
+/// body is read -- that guards the window, it is no row bound -- and a block
+/// over the budget without a text to page through is refused by its id.
+#[test]
+fn a_block_over_the_read_budget_is_still_refused() {
+    if !shipped() {
+        return;
+    }
+    // A tenth of 167 tokens: a budget of 50 characters; every block of the
+    // lighthouse wall is over it, and `scan_budget` 2 pages the range.
+    let mut h = Hive::with(&[("history", "scan_budget", json!(2))]);
+    h.window(167);
+    sown(&mut h);
+    let (m, p) = h.history("history_read", json!({"from_turn": "t1", "to_turn": "t2"}));
+    assert_eq!(error_of(&m), "too_large", "{p}");
+    assert!(p["size"].as_u64().unwrap_or(0) > 50, "{p}");
+    assert_eq!(p["budget"], 50, "{p}");
+    assert!(p.get("blocks").is_none(), "nothing of it is delivered: {p}");
+    assert!(p.get("next_from").is_none(), "a refusal names no page: {p}");
+    // Raw text over ten read budgets (a tenth of 34 tokens: 10 characters).
+    let mut h = Hive::with(&[("history", "scan_budget", json!(2))]);
+    h.window(34);
+    sown(&mut h);
+    let (m, p) = h.history("history_read", json!({"from_turn": "t2"}));
+    assert_eq!(error_of(&m), "too_large", "{p}");
+    assert!(p["raw_size"].as_u64().unwrap_or(0) > 100, "{p}");
+    assert_eq!(h.read_of("blocks:body"), 0, "{:?}", h.reads);
+    // A block with no text to page, over the budget, by its id.
+    let mut h = Hive::new();
+    h.window(167);
+    let tool = json!({"origin": "assistant", "type": "tool_call", "name": "lookup",
+                      "id": "c-big", "arguments": "x".repeat(200)});
+    let hash = h.sow(1, "s1", "t1", "tool_call", &tool, &at(20, 1));
+    let (m, p) = h.history("history_read", json!({"id": short(&hash)}));
+    assert_eq!(error_of(&m), "too_large", "{p}");
 }
 
 /// A `topic` mark as OR-KY-71 has `./intake` write it: canonical JSON of the
@@ -1846,7 +3009,9 @@ fn the_hive_takes_the_call_and_hands_back_the_result() {
         // hive's bookkeeping too. GH #1275: the parent's call keys
         // `curator_call` and `interim`, which the spec tap sets inside the hive.
         // D58 moveout (GH #1476, contract point 3): `call_kind`, the kind of a
-        // call the hive lifts beside `curator_call`.
+        // call the hive lifts beside `curator_call`. GH #1670: `code_mark`, the
+        // mark of an inner call of a `code` script, set inside the hive.
+        // GH #1659: the porter's transfer keys `port_from`, `port_phase` and `port_run`.
         json!([
             "cur_origin",
             "cur_phase",
@@ -1855,7 +3020,11 @@ fn the_hive_takes_the_call_and_hands_back_the_result() {
             "cur_close",
             "curator_call",
             "call_kind",
-            "interim"
+            "interim",
+            "code_mark",
+            "port_from",
+            "port_phase",
+            "port_run"
         ]),
         "the hive's own bookkeeping never leaves it"
     );
@@ -2217,7 +3386,11 @@ fn a_wider_round_finds_nothing_said_before_fewer() {
                             "open": true}]}]),
         "{p}"
     );
-    assert_eq!(p["omitted_sessions"], 0, "{p}");
+    assert_eq!(
+        p["next_before"],
+        Value::Null,
+        "a hidden session is no next page: {p}"
+    );
     let text = text_of(&m);
     for trace in ["s-three", "s-two", "code", "private", "t4"] {
         assert!(!text.contains(trace), "`{trace}` in the outline: {text}");
@@ -2881,7 +4054,16 @@ fn a_budget_counts_only_the_rows_the_round_may_see() {
     assert_eq!(p["cut_by"], Value::Null, "no cut: {p}");
     assert_eq!(p["truncated_scan"], false, "{p}");
     assert_eq!(p["hits"].as_array().map(Vec::len), Some(14), "{p}");
-    assert_eq!(p["hits"][9]["seq"], 500, "the tenth visible row: {p}");
+    // Densest first (R-67-2, GH #1656): "needle number 900" is shorter than
+    // "needle number 1400", so the nine three-digit rows lead (newest first
+    // among equals), the five four-digit rows follow.
+    let order: Vec<i64> = (1..=9)
+        .rev()
+        .chain((10..=14).rev())
+        .map(|i| i * 100)
+        .collect();
+    assert_eq!(hit_seqs(&p), order, "{p}");
+    assert_eq!(p["hits"][9]["seq"], 1_400, "the tenth hit: {p}");
     // `limit` bounds the hits shown and counts every one.
     let p = alike(
         &visible,
@@ -2986,9 +4168,9 @@ fn turn_range(n: i64, hidden: &[i64]) -> (String, Value, usize) {
 }
 
 /// GH #925 (OR-BD-74): an outline covers the newest `scan_budget` rows the
-/// round may see, and a turn range is too large by the rows it may see --
-/// hidden rows neither shorten the one nor refuse the other, and a refusal
-/// names the count the same wall without them names.
+/// round may see, and a turn range pages by the rows it may see -- hidden
+/// rows neither shorten the one nor move where the other's page ends, and the
+/// cursor names the row the same wall without them names.
 #[test]
 fn an_outline_and_a_range_count_only_the_rows_the_round_may_see() {
     if !shipped() {
@@ -3002,7 +4184,10 @@ fn an_outline_and_a_range_count_only_the_rows_the_round_may_see() {
         json!({}),
     );
     assert_eq!(p["sessions"][0]["turns"], 10, "{p}");
-    assert_eq!(p["truncated_scan"], true, "{p}");
+    assert_eq!(
+        p["next_before"], 500,
+        "the next page begins below a row it may see: {p}"
+    );
     let (c1, p1, t1) = turn_range(8, &[]);
     let (c2, p2, t2) = turn_range(8, &[150, 250, 350, 450, 550]);
     assert_eq!(c1, "", "{p1}");
@@ -3015,12 +4200,16 @@ fn an_outline_and_a_range_count_only_the_rows_the_round_may_see() {
     assert_eq!(t2, t1, "{t2} ledger round trips, {t1} without");
     let (c1, p1, _) = turn_range(12, &[]);
     let (c2, p2, _) = turn_range(12, &[150, 250, 350]);
-    assert_eq!(c1, "too_large", "{p1}");
-    assert_eq!(p1["block_count_at_least"], 11, "{p1}");
+    assert_eq!(c1, "", "{p1}");
+    assert_eq!(ids(&p1, "blocks").len(), 10, "{p1}");
+    assert_eq!(
+        p1["next_from"], 1_100,
+        "the next page begins at a row it may see: {p1}"
+    );
     assert_eq!(
         (c2, &p2),
         (c1, &p1),
-        "the refusal names what the round may see"
+        "the page and its cursor are what the round may see"
     );
 }
 
@@ -3822,8 +5011,8 @@ for n in ast.parse(src).body:
 args = lambda: {"mode": "phrase", "query": "needle", "scanned": 0, "total": 0, "hits": [],
                 "limit": 5}
 row = {"seq": 10, "hash": "h1", "session_id": "s1", "turn_id": "t1", "kind": "user"}
-print(json.dumps([scope["check_rows"](args(), [], {}),
-                  scope["check_rows"](args(), [row], {"h1": "{}"})]))
+print(json.dumps([scope["check_rows"](args(), [], {}) is not None,
+                  scope["check_rows"](args(), [row], {"h1": "{}"}) is not None]))
 "#;
 
 /// Wave d58-3, search minor m-1: a NEGATIVE `time_budget_ms` is spent like 0.

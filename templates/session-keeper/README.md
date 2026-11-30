@@ -1,4 +1,4 @@
-# `session-keeper@2.8.2`
+# `session-keeper@2.9.0`
 
 A session lifecycle as a hive of existing cell types -- no new cell type, no Rust. Five cells:
 `stamp` (a `code` cell in the ingress path), `close` (a `code` cell for the night),
@@ -142,6 +142,15 @@ A hang-up is not two hours of silence -- the answer may still land, and the revi
 wall the close points at
 (`a_call_end_with_an_owed_answer_closes_on_the_answer` in
 `crates/meclaw-cells/tests/misc_2/gh1401_a_call_end_closes_the_phone_generation.rs`).
+But a person who says one more line as they hang up gets no answer at all -- the voice is gone.
+So the seal of a tagged mark also arms ONE one-shot `call-grace` on `./night`, `call_grace_ms`
+ahead (two minutes, `after_ms` on the timer's clock; every further such seal pushes it out). Its
+strike asks for sealed rows whose mark is still set and whose channel fell silent before the
+grace, and releases only the tagged ones through the night's own `release` -- no idle threshold,
+no night window -- with `close_reason` `call_ended`. The release is guarded on the mark, so an
+answer that landed in time (its acknowledgement cleared the mark and sent the close) leaves the
+strike with nothing to do, and no generation closes twice; a round change's owed mark still waits
+for the night (`a_call_end_after_an_unanswered_last_line_closes_after_the_grace`, same file).
 
 An answer that never comes does not hold a generation open for ever: the night's firing also
 asks for sealed rows whose mark is still set and whose channel has been silent past the idle
@@ -241,6 +250,7 @@ because only a key a cell carries under `params` may be named
 |---|---|---|---|
 | `./close` | `idle_ms` | `7200000` | how long a channel has to be silent before a firing ends its generation. Two hours. |
 | `./close` | `close_limit` | `50` | how many generations one firing may seal. A store `select` has no implicit limit. |
+| `./close` | `call_grace_ms` | `120000` | how long a generation a call end sealed with an owed answer waits for it before the close leaves without it (`call-grace`, see the call end above). Two minutes. |
 | `./close` | `night_from_utc` | `"22:00"` | where the night begins, `HH:MM` of the **UTC** day (see below). |
 | `./close` | `night_until_utc` | `"04:00"` | where it ends, exclusive; `"24:00"` is the end of the day. Equal to `night_from_utc`: no night at all, nothing is armed (an `in_sweep` still sweeps). |
 

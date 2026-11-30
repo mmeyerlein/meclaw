@@ -98,10 +98,9 @@ const SCRIPTED: &[Scripted] = &[
             // GH #1095: the stop words are language data beside the cell.
             ("stopwords_lang", "_data"),
             // GH #1225 (R-KF-2, B3): close-glue's grammar and question words, one
-            // rule in both cells; GH #1089: the words never part of a name.
+            // rule in both cells. GH #1663: no list of words never part of a name.
             ("forget_lang", "_data"),
             ("question_words", "_data"),
-            ("entity_stop_lang", "_data"),
             ("rrf_k", "_int"),
             ("rrf_w_keyword", "_float"),
             ("rrf_w_semantic", "_float"),
@@ -182,8 +181,6 @@ const SCRIPTED: &[Scripted] = &[
         knobs: &[
             ("min_facts", "_int"),
             ("min_episodes", "_int"),
-            // GH #1089: the words never part of a name, language data.
-            ("entity_stop_lang", "_data"),
             ("hub_degree", "_int"),
             ("count_page", "_int"),
             ("newborn_hits", "_int"),
@@ -494,7 +491,7 @@ fn every_knob_is_a_param_a_setting_and_a_script_literal_with_one_value() {
         );
     }
     assert_eq!(
-        total, 75,
+        total, 73,
         "the scripted half of the migration is forty-four knobs, plus `bundle_share` (GH #1040), \
          `generation_idle_ms` (GH #1042), `require_quote` (GH #1079), `tier1_graph_node_facts` \
          and the four graph page sizes of `recall`, the three thresholds and two page sizes of \
@@ -502,7 +499,7 @@ fn every_knob_is_a_param_a_setting_and_a_script_literal_with_one_value() {
          its switch `forget_fallback` (R-TR-25), less `tier0_episode_chars` and \
          `tier1_item_chars` (GH #1085: an item has no length of its own), plus \
          `input_soft_fallback` (GH #1085), plus the language data `stopwords_lang` of `recall` \
-         (GH #1095), plus the language data `question_words` of `close-glue` and `recall` and `forget_lang` of `recall` (GH #1225), plus the language data `entity_stop_lang` of `recall` and `entity-glue` (GH #1089), plus the lift bounds `lift_turns` and `lift_marks` of `recall` (GH #1225), plus `night_at_utc` of `writer` (GH #1229), plus `correction_fact_rows` of `close-glue` (GH #1323), plus the language data `reporting_cues` of `close-glue` (GH #1423), plus `stance_lang`, `stance_language`, `attribute_asserted` and `memory_caveat` of `recall` and `person_names` of `dream-glue` (GH #1424), plus `flat_ratio` of `recall` (GH #1441)"
+         (GH #1095), plus the language data `question_words` of `close-glue` and `recall` and `forget_lang` of `recall` (GH #1225), less the language data `entity_stop_lang` (GH #1089) of `entity-glue` and `recall` (GH #1663: no cell holds a list of words never part of a name), plus the lift bounds `lift_turns` and `lift_marks` of `recall` (GH #1225), plus `night_at_utc` of `writer` (GH #1229), plus `correction_fact_rows` of `close-glue` (GH #1323), plus the language data `reporting_cues` of `close-glue` (GH #1423), plus `stance_lang`, `stance_language`, `attribute_asserted` and `memory_caveat` of `recall` and `person_names` of `dream-glue` (GH #1424), plus `flat_ratio` of `recall` (GH #1441)"
     );
 }
 

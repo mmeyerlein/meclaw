@@ -10,6 +10,9 @@ pub mod gh1292_a_fenced_verdict_is_read_like_a_bare_one;
 pub mod gh1292_an_episode_written_before_the_credential_gets_its_vector;
 pub mod gh1309_a_conversation_is_read_whole;
 pub mod gh1323_a_correction_closes_one_axis;
+pub mod gh1664_a_recalled_episode_hands_its_reference_on;
+pub mod gh1664_an_episode_names_its_row_on_the_wall;
+pub mod gh1664_the_close_holds_the_episodes_against_the_wall;
 pub mod gh948_a_subject_query_obeys_the_round;
 pub mod gh948_a_taken_alias_is_not_rebound;
 pub mod gh948_an_alias_from_outside_canonicalizes_facts;
@@ -39,3 +42,4 @@ pub mod gh_d583_treue_recall_does_not_return_a_withdrawn_turn;
 pub mod gh_d58_f1_a_fact_carries_the_wellbeing_class;
 #[path = "../support/memory_hive_subject.rs"]
 pub mod support;
+pub mod w3_fenster_a_held_turn_is_not_recalled;

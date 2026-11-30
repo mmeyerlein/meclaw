@@ -1,6 +1,6 @@
 {
   "cell": {
     "type": "ref",
-    "template": "session-keeper@2.8.2"
+    "template": "session-keeper@2.9.0"
   }
 }

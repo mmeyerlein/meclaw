@@ -34,7 +34,7 @@ const FRESH: &str = "2999-01-01T00:00:00.000000Z";
 
 fn knob() -> Vec<(&'static str, Value)> {
     vec![
-        ("memory_tier", json!("1")),
+        ("memory_leg", json!("1")),
         ("route_wait_ms", json!(150)),
         ("delegation_inherits_stamp", json!("1")),
     ]
@@ -58,13 +58,16 @@ fn leg(key: &str, role: &str, payload: Value) -> Value {
            "fired": 0, "recorded_at": FRESH})
 }
 
+/// The window leg of a delegation round as the turn-open parks it: its own
+/// row, and `event` -- the round is the delegation's (GH #1658 review T1 I1:
+/// the leg names whose round it is, the roles in it do not).
 fn delegation_window(key: &str) -> Value {
     leg(
         key,
         "leg-window",
         json!({"turns": [{"role": "delegation", "text": "when is my appointment?",
                           "consult_id": "dlg-1"}],
-               "deferred": 0, "deferred_turns": []}),
+               "deferred": 0, "deferred_turns": [], "event": 1}),
     )
 }
 
@@ -134,8 +137,9 @@ fn delegation_round_inherits_stamp_of_open_turn() {
         "the read sees the stamp: {ids:?}"
     );
 
-    // The fan-in of the round carries the turn's path, needs and families; a
-    // simple turn does not wait for the memory, a complex one does.
+    // The fan-in of the round carries the turn's path, needs and families. A
+    // delegation round waits for no memory leg, simple or complex: only a
+    // round `in_turn` opens has one (OR-w3.anstoss.1, GH #1658).
     let rows = json!([
         delegation_window(&key),
         leg(&key, "leg-route", stamp("simple"))
@@ -156,10 +160,12 @@ fn delegation_round_inherits_stamp_of_open_turn() {
         &knob(),
         bundle_reply("collect", &key, &[("c-collect-read", rows)]),
     );
-    assert!(
-        seam(&out).is_none(),
-        "complex waits for the memory: {out:?}"
-    );
+    let s = seam(&out).unwrap_or_else(|| {
+        panic!(
+            "complex fires on window + stamp too -- no memory leg in a delegation round: {out:?}"
+        )
+    });
+    assert_eq!(hop_str(s, "path"), "complex");
 
     // No stamp found: the window leg parks alone, the round leaves as before.
     let out = assemble(&knob(), opened(&key, json!([])));
@@ -206,7 +212,7 @@ fn duplex_curate(over: &[(&str, Value)]) -> (Value, String) {
 
 #[test]
 fn delegation_answer_mode_param() {
-    let base = [("memory_tier", json!("1"))];
+    let base = [("memory_leg", json!("1"))];
     let (shipped, shipped_bytes) = duplex_curate(&base);
     let shipped = shipped.as_str().unwrap().to_string();
     assert!(
@@ -214,13 +220,13 @@ fn delegation_answer_mode_param() {
         "the shipped mode is today's text: {shipped}"
     );
     let (_, fact_bytes) = duplex_curate(&[
-        ("memory_tier", json!("1")),
+        ("memory_leg", json!("1")),
         ("delegation_answer_mode", json!("fact")),
     ]);
     assert_eq!(fact_bytes, shipped_bytes, "\"fact\" is today's bytes");
 
     let (ctx, _) = duplex_curate(&[
-        ("memory_tier", json!("1")),
+        ("memory_leg", json!("1")),
         ("delegation_answer_mode", json!("context")),
     ]);
     let ctx = ctx.as_str().unwrap().to_string();
@@ -268,7 +274,7 @@ fn delegation_rule_replaces_the_context_rule() {
     let built_in = &src[start..start + src[start..].find("\"\"\"").expect("its end")];
 
     let context = [
-        ("memory_tier", json!("1")),
+        ("memory_leg", json!("1")),
         ("delegation_answer_mode", json!("context")),
     ];
     let (ctx, ctx_bytes) = duplex_curate(&context);
@@ -278,7 +284,7 @@ fn delegation_rule_replaces_the_context_rule() {
     let rule =
         "Answer with facts, status and the next step; a dropped errand says `Status: dropped`.";
     let (set, _) = duplex_curate(&[
-        ("memory_tier", json!("1")),
+        ("memory_leg", json!("1")),
         ("delegation_answer_mode", json!("context")),
         ("delegation_rule", json!(rule)),
     ]);
@@ -295,15 +301,15 @@ fn delegation_rule_replaces_the_context_rule() {
     );
 
     let (_, empty_bytes) = duplex_curate(&[
-        ("memory_tier", json!("1")),
+        ("memory_leg", json!("1")),
         ("delegation_answer_mode", json!("context")),
         ("delegation_rule", json!("")),
     ]);
     assert_eq!(empty_bytes, ctx_bytes, "\"\" is the built-in rule's bytes");
 
-    let (_, fact_bytes) = duplex_curate(&[("memory_tier", json!("1"))]);
+    let (_, fact_bytes) = duplex_curate(&[("memory_leg", json!("1"))]);
     let (_, fact_set_bytes) = duplex_curate(&[
-        ("memory_tier", json!("1")),
+        ("memory_leg", json!("1")),
         ("delegation_answer_mode", json!("fact")),
         ("delegation_rule", json!(rule)),
     ]);
@@ -328,7 +334,7 @@ fn delegation_rule_replaces_the_context_rule() {
 fn delegation_round_inherits_stamp_only_with_its_knob() {
     // `route_wait_ms` above 0 and the knob shipped ("0"): no stamp is read, the
     // round leaves with path "" as in 0.76.6 (#1279).
-    let waits = [("memory_tier", json!("1")), ("route_wait_ms", json!(150))];
+    let waits = [("memory_leg", json!("1")), ("route_wait_ms", json!(150))];
     let out = assemble(&waits, delegation());
     let open = in_phase(&out, "turn-open");
     assert!(
@@ -336,7 +342,7 @@ fn delegation_round_inherits_stamp_only_with_its_knob() {
         "the knob is off, no stamp read: {open}"
     );
     let off = [
-        ("memory_tier", json!("1")),
+        ("memory_leg", json!("1")),
         ("route_wait_ms", json!(150)),
         ("delegation_inherits_stamp", json!("0")),
     ];
@@ -375,7 +381,7 @@ fn delegation_round_inherits_stamp_only_with_its_knob() {
 #[test]
 fn delegation_inherits_stamp_reads_json_true() {
     let on = [
-        ("memory_tier", json!("1")),
+        ("memory_leg", json!("1")),
         ("route_wait_ms", json!(150)),
         ("delegation_inherits_stamp", json!(true)),
     ];

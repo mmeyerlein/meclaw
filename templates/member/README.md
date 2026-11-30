@@ -1,4 +1,4 @@
-# `member@2.11.2`
+# `member@2.12.0`
 
 One person, as a level. **Eight holders, three open containers and no cell of
 its own** — eleven nodes and one hundred and seven edges.
@@ -134,8 +134,8 @@ road per generation, and an edge on disk is an edge an audit can read.
 | `in_brief` | the record, to read | `context.asker` and `context.audience_set`. The door stamps `context.brief_caller = 'outside'` itself (since 1.10.0), which is what keeps the answer on this lane's exit rather than on the way into a generation |
 | `in_propose` | the record, to write | `context.actor`, and `context.subscriber` for a `subscribe` |
 | `in_build_result` | `./assistants`, under the same name | nothing. Which generation it belongs to is decided by the per-instance edge inside the container, the same way `in_bundle` finds its way home |
-| `in_export` | **all three holders**, unchanged — and `./assistants` as a fourth when the caller names a generation | nothing, or `context.assistant`. All three holders declare an empty context: an export is about the whole member, never about a round. The fourth target is the exception and it is an ADDRESS rather than a round: a member with two generations has two session ledgers, so the keeper is named, never fanned to ([#475](https://github.com/mmeyerlein/meclaw/issues/475)). Since 1.4.0 the lane fans out — until [#471](https://github.com/mmeyerlein/meclaw/issues/471) only the memory answered it |
-| `in_import` | the holder `hop.import_hive` names, memory by default | nothing, or `context.assistant` when `hop.import_hive` ends in `/session-keeper` (`talky/session-keeper`, `talky-chat/session-keeper`) — that part has to reach one generation, and the container reads the same key a turn is addressed with. One export part per message, idempotent; the receipt rides the `dump` lane this level already drains (since 1.4.0, GH #467, GH #471 and GH #475) |
+| `in_export` | **all three holders**, unchanged — and `./assistants` as a fourth when the caller names a generation | nothing, or `context.assistant`. All three holders declare an empty context: an export is about the whole member, never about a round. The fourth target is the exception and it is an ADDRESS rather than a round: a member with two generations has two session ledgers, so the keeper is named, never fanned to ([#475](https://github.com/mmeyerlein/meclaw/issues/475)). Since 1.4.0 the lane fans out — until [#471](https://github.com/mmeyerlein/meclaw/issues/471) only the memory answered it. Since [#1659](https://github.com/mmeyerlein/meclaw/issues/1659) a named generation's curators answer it beside its keepers (`talky/curator`, `talky-chat/curator`, `cogny/curator`), each writing its wall under its own path in the member (`templates/curator/README.md` § The wall travels) |
+| `in_import` | the holder `hop.import_hive` names, memory by default | nothing, or `context.assistant` when `hop.import_hive` ends in `/session-keeper` (`talky/session-keeper`, `talky-chat/session-keeper`) or, since #1659, in `/curator` (`talky/curator`, `talky-chat/curator`, `cogny/curator`; ONE message per wall, `hop.import_from` the run) — that part has to reach one generation, and the container reads the same key a turn is addressed with. One export part per message, idempotent; the receipt rides the `dump` lane this level already drains (since 1.4.0, GH #467, GH #471 and GH #475) |
 | `in_stats` | `./assistants`, unchanged, on a plain door | `context.assistant`, which the container's per-generation edge reads to pick the generation, and `hop.stats_role` for the brain inside it (`talky` when absent). A question about one brain's curator: what it counted in a window, by kind (GH #926). Nothing here reads it; a question that names no generation stops at the container as `no_route` |
 
 | out | from | what it is |
@@ -149,7 +149,7 @@ road per generation, and an edge on disk is an edge an audit can read.
 | `turn_write` | an assistant | one finished turn, offered for archiving as it is produced. Like `write` it is **also** fanned down — onto the memory's `in_episode` lane since #527 — and is not consumed by that fan-out |
 | `build` | an assistant | a structural wish or a submission leaving one of this person's generations, on its way to the one baumeister the colony shares. The member neither reads it nor answers it: everything between the tool surface and the OS level is transit (GH #425) |
 | `close_report` | the memory | what one close pass did to an ended session: added, sharpened, corrected, closed, restated, and the three counts that say what it could not do |
-| `export_done` | a holder, or a generation's keeper | that holder's seed set is complete on disk — every table written and `export_final.json` beside them, written last. `hop.seed_dir` says where, RELATIVE to the fence that holder's store declares, and `hop.export_hive` says which holder; three travel per export, four when a generation was named. Since 1.6.0 the holder says it ITSELF ([#555](https://github.com/mmeyerlein/meclaw/issues/555)); before that a cell of this level said it for all of them |
+| `export_done` | a holder, or a generation's keeper | that holder's seed set is complete on disk — every table written and `export_final.json` beside them, written last. `hop.seed_dir` says where, RELATIVE to the fence that holder's store declares, and `hop.export_hive` says which holder; three travel per export, and when a generation was named its keepers and its curators beside them (eight with the shipped assistant: two keepers and three curators, GH #475, GH #1659). Since 1.6.0 the holder says it ITSELF ([#555](https://github.com/mmeyerlein/meclaw/issues/555)); before that a cell of this level said it for all of them |
 | `dump` | a holder, or a generation's keeper | the receipt of one applied import part: `hop.rows_written` counts the inserts it dispatched, so zero means the target already had every row. It is the only positive signal an import has, and since 1.6.0 it LEAVES the level — until then it ended inside the member, in the cell that existed for the export half and read a receipt without saying anything about it |
 | `stats` | an assistant | the answer to one `in_stats`, out of the generation that was asked, unchanged — counts in the body, `hop.stats_tag` to match it by, `hop.error_code` / `hop.detail` when the question was refused (GH #926). Nothing inside consumes it, so it leaves the way `export_done` does |
 | `stamp` | an assistant | the route stamp of one turn (GH #1304): path, intent, the product's own choices and the duration, no text and no turn notes. Raised only when a surface's route knob `stamp_out` is "1"; nothing inside consumes it, so it leaves the way `stats` does |
@@ -632,7 +632,7 @@ message. A part addressed the way it was before the keeper's 2.2.2, with a bare
 `session-keeper`, does not end in `/session-keeper`: the guarded default takes it
 and it reaches the memory hive, not a keeper. `examples/memory-import/build_import.py`
 reads that old form as `talky/session-keeper`, so an old export sent through it
-arrives; a part sent by hand names the keeper's path.
+arrives; a part sent by hand names the keeper's path. **The curators ride the keeper's door** (since [#1659](https://github.com/mmeyerlein/meclaw/issues/1659)): a curator files its wall under its path in the member, `<composite>/curator`, so a part whose `hop.import_hive` ends in `/curator` takes the same edge into `./assistants`, and the generation hands it to the composite its first segment names. Unlike a keeper's, a curator's import is ONE message per wall: `hop.import_from` names the run, the receiving curator reads its set out of its own fence, and a wall that already holds rows refuses it with `wall_not_empty`, which reaches this door as `error` with `hop.reject_reason` and `hop.export_hive` naming the curator, so sending it twice changes nothing (`templates/curator/README.md` § The wall travels).
 
 For one release the lane lived only on the derived template
 [`examples/memory-import/`](../../examples/memory-import/) built, so a member
@@ -1146,7 +1146,7 @@ The whole arrangement, as three mutations. The member first:
 
 ```json
 {"scope": "<org>/members", "diff": {
-  "add_nodes": [{"name": "alex", "template": "member@2.11.2"}]
+  "add_nodes": [{"name": "alex", "template": "member@2.12.0"}]
 }}
 ```
 
@@ -1155,7 +1155,7 @@ lanes (`../assistant/README.md` § *Instantiating* writes them out):
 
 ```json
 {"scope": "<member>", "diff": {
-  "add_nodes": [{"name": "assistants/scribe", "template": "assistant@4.1.2"}],
+  "add_nodes": [{"name": "assistants/scribe", "template": "assistant@4.1.3"}],
   "add_edges": [
     {"from": "./assistants", "to": "./assistants/scribe",
      "condition": "has(hop.route) && hop.route == 'in_turn' && has(context.assistant) && context.assistant == 'scribe'"},

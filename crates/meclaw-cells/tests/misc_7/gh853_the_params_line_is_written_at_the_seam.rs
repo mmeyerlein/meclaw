@@ -215,6 +215,7 @@ fn write_overlay(cell_dir: &std::path::Path, key: &str, value: &Value) {
 /// refuse: key and rule -- without a list, not even the refused URL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_writes_the_line_and_warns_of_an_overlay_the_guards_refuse() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let events = collect::install();
     let path = "/restore-refused";
     let td = TempDir::new().unwrap();
@@ -353,6 +354,7 @@ async fn a_restore_warns_of_a_timeout_the_backstop_does_not_clear_by_its_ms() {
 /// An overlay the guards take restores with its line and no warning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_of_an_overlay_the_guards_take_writes_the_line_only() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let events = collect::install();
     let path = "/restore-taken";
     let td = TempDir::new().unwrap();
@@ -378,6 +380,7 @@ async fn a_restore_of_an_overlay_the_guards_take_writes_the_line_only() {
 /// a params-only message is this line, not an emission (OR-SN.L2.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_update_writes_the_params_line() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let events = collect::install();
     let path = "/update";
     let td = TempDir::new().unwrap();
@@ -445,6 +448,7 @@ async fn an_update_writes_the_params_line() {
 /// and the slot is named on a warning: the keys, never their values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_turn_slot_with_package_keys_is_named_on_a_warning() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let events = collect::install();
     let path = "/turn-slot";
     let mock = MockOpenAI::start(vec![canned_chat_completion("hello", "stop")]).await;

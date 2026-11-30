@@ -1247,3 +1247,39 @@ fn the_order_within_a_step_is_free_the_bytes_are_not() {
     let red = std::panic::catch_unwind(|| compare("changed", &want, &changed));
     assert!(red.is_err(), "one changed byte is red");
 }
+
+/// GH #1672: the corpus is the oracle that a curator without a
+/// code target behaves as before with the REPL in its window builder. It
+/// runs `./policy` with the REPL section and the `code` lane in it, and no
+/// case of it names a code target or hands it a `code` call -- so every case
+/// above proves the bytes unchanged. This pin itself checks only those
+/// preconditions (the REPL section is in the script, no fixture names `code`);
+/// the byte proof is the other corpus tests of this file over
+/// `tests/fixtures/d38_c0`, which are unchanged against master.
+#[test]
+fn with_no_code_target_the_corpus_is_byte_identical() {
+    if !shipped() {
+        return;
+    }
+    let script = script_of("policy");
+    assert!(
+        script.contains("# ---- repl block (GH #1668) ")
+            && script.contains("if lane == \"in_code_call\":"),
+        "the corpus runs a ./policy without the REPL section and the code lane"
+    );
+    let dir = repo(FIXTURES);
+    let mut seen = 0;
+    for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.expect("fixture").path();
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        for word in [
+            "\"tool_form\":\"code\"",
+            "\"tool_form\": \"code\"",
+            "in_code_call",
+        ] {
+            assert!(!text.contains(word), "{} names {word}", path.display());
+        }
+        seen += 1;
+    }
+    assert!(seen > 0, "no fixture under {}", dir.display());
+}

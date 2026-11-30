@@ -620,12 +620,13 @@ fn gh_d54g_listennote_a_cut_silent_answer_reaches_no_collector() {
     );
 }
 
-/// I1 (a): with the composite's `answer_check` set, the silent call's answer
-/// (a sentence beside its block) sends no check out of talky -- neither
-/// straight to the rim (without sources) nor through the curator (with
-/// `answer_check_sources`), and the curator lets none out either.
+/// I1 (a), shipped (GH #1555 knob 2 off): with the composite's `answer_check`
+/// set, the silent call's answer (a sentence beside its block) sends no check
+/// out of talky -- neither straight to the rim (without sources) nor through
+/// the curator (with `answer_check_sources`), and the curator lets none out
+/// either.
 #[test]
-fn gh_d54g_listennote_a_silent_answer_sends_no_answer_check() {
+fn gh_d54g_listennote_shipped_a_silent_answer_sends_no_answer_check() {
     if !shipped() {
         return;
     }
@@ -677,6 +678,54 @@ fn gh_d54g_listennote_a_silent_answer_sends_no_answer_check() {
     );
 }
 
+/// GH #1555 knob 2: with the policy's `silent_answer_check` naming `claims`,
+/// the silent answer's check with sources goes to the curator on
+/// `in_answer_check`, once, and never straight to the rim; without sources it
+/// stays in.
+#[test]
+fn gh_d54g_listennote_with_the_knob_a_silent_answer_sends_its_check() {
+    if !shipped() {
+        return;
+    }
+    let mut h = hearing(&[
+        ("lead", KNOB, knob()),
+        ("policy", "silent_answer_check", json!(["claims"])),
+    ]);
+    heard_turn(&mut h, Some(met()));
+    let sent = calls(&h);
+    assert_eq!(sent.len(), 1, "one silent call: {:?}", h.stderr);
+    let call = sent[0].clone();
+    let ctx = lifted_context(&call);
+    let answer = format!("I have noted that.\n{}", sections_answer());
+    let with_sources = vec![
+        ("answer_check", json!(["claims"])),
+        ("answer_check_sources", json!("turn+recall")),
+    ];
+    let emitted = split_as(&call, &answer, "stop", &with_sources);
+    let checks: Vec<_> = out_of_splitter(&emitted, &ctx)
+        .into_iter()
+        .filter(|(_, m)| m["header"]["route"] == json!("answer_check"))
+        .map(|(p, _)| (p.to.clone(), p.hop.get("route").cloned()))
+        .collect();
+    assert_eq!(
+        checks,
+        vec![("./curator".to_string(), Some(json!("in_answer_check")))],
+        "the silent check reaches the curator once"
+    );
+    let emitted = split_as(
+        &call,
+        &answer,
+        "stop",
+        &[("answer_check", json!(["claims"]))],
+    );
+    assert!(
+        out_of_splitter(&emitted, &ctx)
+            .iter()
+            .all(|(_, m)| m["header"]["route"] != json!("answer_check")),
+        "without sources the silent check stays in"
+    );
+}
+
 /// I1 (b): an error or a content filter of the silent call on `brain` says
 /// nothing to the rim; an ordinary brain error still reaches `./errors`.
 #[test]
@@ -705,11 +754,12 @@ fn gh_d54g_listennote_a_failed_silent_call_says_no_error() {
     }
 }
 
-/// I1 (c): a silent answer with `memory` and `claims`: `memory` reaches the
-/// followup, `claims` leaves talky on no edge -- unchecked (edge 55) or
-/// checked by `sidecar_verify` (edge 58).
+/// I1 (c), shipped (GH #1555: the policy's stamp names `memory` alone): a
+/// silent answer with `memory` and `claims`: `memory` reaches the followup,
+/// `claims` leaves talky on no edge -- unchecked or checked by
+/// `sidecar_verify`.
 #[test]
-fn gh_d54g_listennote_a_silent_answer_hands_out_only_memory() {
+fn gh_d54g_listennote_shipped_a_silent_answer_hands_out_only_memory() {
     if !shipped() {
         return;
     }
@@ -750,6 +800,55 @@ fn gh_d54g_listennote_a_silent_answer_hands_out_only_memory() {
                 .iter()
                 .any(|(_, m)| m["header"]["section"] == json!("claims")),
             "{over:?}: an ordinary answer's `claims` leaves the splitter"
+        );
+        memory_reaches_the_followup(&mut h, &passed);
+    }
+}
+
+/// I1 (c) with the knob (GH #1555): the policy's `silent_sections` names
+/// `claims` beside `memory`, and the silent answer's `claims` reaches the
+/// curator on `in_section` -- the road of a section the stamp names, never
+/// straight out of the rim --, unchecked or checked; `memory` still reaches
+/// the followup.
+#[test]
+fn gh_d54g_listennote_with_the_knob_a_silent_answer_hands_out_its_sections() {
+    if !shipped() {
+        return;
+    }
+    let claims = json!({"items": [{"claim": CLAIM, "quote": SAID}]});
+    let block = {
+        let text = sections_answer();
+        let inner = text
+            .trim_start_matches("```sidecar\n")
+            .trim_end_matches("\n```");
+        let mut v: Value = sj::from_str(inner).expect("the block");
+        v["claims"] = claims;
+        format!("```sidecar\n{v}\n```")
+    };
+    for over in [
+        vec![],
+        vec![("sidecar_verify", json!({"claims": {"quote": "turn"}}))],
+    ] {
+        let mut h = hearing(&[
+            ("lead", KNOB, knob()),
+            ("policy", "silent_sections", json!(["memory", "claims"])),
+        ]);
+        heard_turn(&mut h, Some(met()));
+        let sent = calls(&h);
+        assert_eq!(sent.len(), 1, "one silent call: {:?}", h.stderr);
+        let call = sent[0].clone();
+        let ctx = lifted_context(&call);
+        let emitted = split_as(&call, &block, "stop", &over);
+        let passed = out_of_splitter(&emitted, &ctx);
+        let to: Vec<_> = passed
+            .iter()
+            .filter(|(_, m)| m["header"]["section"] == json!("claims"))
+            .map(|(p, _)| (p.to.clone(), p.hop.get("route").cloned()))
+            .collect();
+        assert_eq!(
+            to,
+            vec![("./curator".to_string(), Some(json!("in_section")))],
+            "{over:?}: the silent `claims` reaches the curator once"
         );
         memory_reaches_the_followup(&mut h, &passed);
     }

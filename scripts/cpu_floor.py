@@ -47,7 +47,8 @@ def runs(binary, workdir):
         ("apply", [binary, "--root", str(work / "root"), "--env", str(work / "env.txt"),
                    "--templates", str(work / "lib"), "--apply", str(work / "s.json"),
                    "--log-stderr", "off"]),
-        ("validate", [binary, "--validate", "--root", str(hello), "--env", str(work / "env.txt")]),
+        ("validate", [binary, "--validate", "--root", str(hello), "--env", str(work / "env.txt"),
+                      "--templates", str(ROOT / "templates")]),
     ]
 
 

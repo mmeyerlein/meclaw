@@ -17,7 +17,7 @@ framework feature.
 
 Unlike `hello` and `swarm`, this colony talks to the outside world (Telegram, an LLM, a search
 endpoint). It is not part of the default test suite and is not the quickstart target. It
-validates clean without any keys (`meclaw --root ./examples/telegram-research --validate`), but to
+validates clean without any keys (`meclaw --root ./examples/telegram-research --templates ./templates --validate`), but to
 actually run it you need the `.env` below.
 
 ## The topology
@@ -146,7 +146,7 @@ returns that shape.
 ## Run it
 
 ```bash
-./target/release/meclaw --root ./examples/telegram-research --daemon --api 127.0.0.1:7777 \
+./target/release/meclaw --root ./examples/telegram-research --templates ./templates --daemon --api 127.0.0.1:7777 \
   --env ./examples/telegram-research/.env
 # watch it in the UI: http://127.0.0.1:7777/ui/
 ```

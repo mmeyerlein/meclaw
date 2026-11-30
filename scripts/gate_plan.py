@@ -1449,6 +1449,8 @@ def _classes_of_path(path):
                  "scripts/release.py", "scripts/release.sh",
                  # ci2604 (#1571): the release asset's CPU floor, its test in gate-selftest
                  "scripts/cpu_floor.py",
+                 # w3 pydeps (#1666): the Python packages of code cells, its test in gate-selftest
+                 "scripts/pydeps.py", "scripts/pydeps.lock",
                  "scripts/check_required_pins.py", REQUIRED_PINS,
                  ".config/nextest.toml", ".config/slow-debt.toml",
                  ".config/testing-bans.toml", ".config/testing-bans.baseline.json",
@@ -4643,6 +4645,16 @@ def plan(paths, mode, repo=None):
               "scripts.tests.test_pipeline_receipt",
               "scripts.tests.test_pipeline_executor",
               "scripts.tests.test_pipeline_schedule",
+              # w3 slotclaim (#1677): two passes of one satellite never share a lab slot
+              "scripts.tests.test_pipeline_slotclaim",
+              # w3 labcpu (#1679): a lab pass never runs beside a core gate on one lane
+              "scripts.tests.test_pipeline_labcpu",
+              # w3 gatecpu (#1703): a satellite pass never books more cpu than its lane's threads
+              "scripts.tests.test_pipeline_gatecpu",
+              # w3 covlane (#1696): no strand or pass on a lane under a live coverage lease
+              "scripts.tests.test_pipeline_covlane",
+              # w3 gastlane (#1697): a guest pass never lands on a foreign holder's lane
+              "scripts.tests.test_pipeline_gastlane",
               "scripts.tests.test_pipeline_lanes_cli",
               "scripts.tests.test_pipeline_plan",
               "scripts.tests.test_pipeline_cache",
@@ -4716,6 +4728,10 @@ def plan(paths, mode, repo=None):
               "scripts.tests.test_release_script",
               # ci2604 (#1571): the release asset's CPU floor under qemu
               "scripts.tests.test_cpu_floor",
+              # w3 pydeps (#1666): the lock and the installer of the cells' Python packages
+              "scripts.tests.test_pydeps",
+              # w3 cdpwait (#1698): a long page probe of a CDP driver is collected under HANG
+              "scripts.tests.test_page_settle",
               # d54g roadmap (#1518): the release's line in the Shipped section of ROADMAP.md
               "scripts.tests.test_release_roadmap",
               # d53-1 c2 (#1389): the candidate build on every lane

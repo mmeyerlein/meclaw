@@ -847,6 +847,30 @@ pub async fn run_with_hooks_tuned(
         .templates
         .clone()
         .unwrap_or_else(|| cli.root.join("templates"));
+    // GH #1678 (R-W3-4, K ruling B): the key lists of the model package come
+    // from `llm-registry/package-schema.json` of this template tree, read once
+    // here, before the bootstrap plan parses any llm cell: a broken file stops
+    // the start with its name (`llm_package_schema_invalid`), a missing one
+    // refuses every llm cell (`llm_package_schema_missing`). Sync file I/O,
+    // so on a blocking thread, under the I/O timeout of the start.
+    {
+        let lib = templates_root.clone();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || {
+                meclaw_cells::llm::package_schema::install_from(&lib)
+            }),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{}: reading the llm package schema under {} timed out",
+                meclaw_cells::llm::package_schema::ERROR_INVALID,
+                templates_root.display()
+            )
+        })?
+        .map_err(|e| anyhow::anyhow!("llm package schema read task: {e}"))??;
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

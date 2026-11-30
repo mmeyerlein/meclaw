@@ -109,6 +109,7 @@ fn is_twin_line(line: &Value) -> bool {
 
 #[tokio::test(start_paused = true)]
 async fn gh_d58_target_a_twin_announces_its_package_after_the_handover() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     // By import.
     let td = tempfile::TempDir::new().unwrap();
     let handover = handover_of_an_original(&td).await;

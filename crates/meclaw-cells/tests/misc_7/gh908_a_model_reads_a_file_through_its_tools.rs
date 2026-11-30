@@ -51,7 +51,7 @@
 //! through unchanged, so a level standing where the container stands is the
 //! same road with one pass-through fewer. The memory hive and the member's
 //! other nodes are not here: the surfaces' memory and brief legs are switched
-//! off (`memory_tier` and `brief_slots` empty, as in
+//! off (`memory_leg`, the curator's `push.memory_tier` and `brief_slots` empty, as in
 //! `gh894_a_consult_asks_back_under_its_id.rs`), and the level's own tool hive
 //! is a silent stand-in -- no `file_*` call may reach it, and none does. Every
 //! other lane the level declares is drained, `tool` and `schemas` excepted:
@@ -585,7 +585,13 @@ fn build_member(td: &tempfile::TempDir, stubs: &Stubs) -> Vec<String> {
     for node in ["talky", "talky-chat"] {
         override_params_on_disk(
             &main.join(format!("assistants/{node}/collector/assemble")),
-            &json!({"memory_tier": "", "brief_slots": []}),
+            &json!({"memory_leg": "", "brief_slots": []}),
+        );
+        // GH #1658: the ambient ask moved to the curator; its tier is the
+        // curator's `push.memory_tier`, off here as the collector's leg is.
+        override_params_on_disk(
+            &main.join(format!("assistants/{node}/curator/push")),
+            &json!({"memory_tier": ""}),
         );
     }
     copy_resolved(
@@ -892,7 +898,8 @@ fn column(db: &std::path::Path, sql: &str) -> Vec<String> {
 
 /// Wait until every `(surface, tool)` stands in that surface's curator ledger
 /// as a `tools.<name>` slot (the durable end of the menu road since GH #889):
-/// every brain call after that offers it.
+/// every brain call after that offers it. GH #1671: the ledger holds the tools
+/// whole (the collector folds nothing); the family is the policy's form per call.
 async fn wait_for_menus(root: &std::path::Path, wanted: &[(&str, &str)]) {
     let deadline = Instant::now() + DEADLINE;
     loop {
@@ -1204,7 +1211,7 @@ async fn talky_reads(text: &str, window: Option<u64>) -> String {
     let (h, mut ports) = boot(&td).await;
     h.send(menu_tick()).await;
     seed_text(&h, &mut ports, &root, text).await;
-    wait_for_menus(&root, &[("talky", "file")]).await;
+    wait_for_menus(&root, &[("talky", "file_read"), ("talky", "file_summary")]).await;
     h.send(person("t-1", SAID_A)).await;
     let mut seen = Vec::new();
     next_matching(
@@ -1262,7 +1269,7 @@ async fn a_talky_reads_a_seeded_file_through_its_tools() {
 
     h.send(menu_tick()).await;
     seed(&h, &mut ports, &root).await;
-    wait_for_menus(&root, &[("talky", "file")]).await;
+    wait_for_menus(&root, &[("talky", "file_read"), ("talky", "file_summary")]).await;
 
     h.send(person("t-1", SAID_A)).await;
     let mut seen = Vec::new();
@@ -1482,8 +1489,9 @@ async fn cogny_opens_a_workspace_replaces_against_its_base_and_commits() {
         &root,
         &[
             ("talky", "consult_cogny"),
-            ("cogny", "file_ws"),
-            ("cogny", "file"),
+            ("cogny", "file_ws_open"),
+            ("cogny", "file_ws_commit"),
+            ("cogny", "file_replace"),
         ],
     )
     .await;

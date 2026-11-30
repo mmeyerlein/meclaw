@@ -893,6 +893,7 @@ fn refusals(log: &[Logged]) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_alias_pushes_the_brief() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !(road::shipped() && space::shipped()) {
         eprintln!("a template of this road did not travel into this tree -- skipped (GH #49)");
         return;

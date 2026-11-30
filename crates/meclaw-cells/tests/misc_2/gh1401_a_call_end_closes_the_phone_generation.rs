@@ -22,7 +22,10 @@
 //! - a second call end for an already sealed generation sends nothing;
 //! - the review downstream (the consumer of the close that hands a `closed` on to
 //!   an app's `in_closed`, stubbed here) fires after the call end;
-//! - talky draws `in_call_end` to the keeper beside the curator.
+//! - talky draws `in_call_end` to the keeper beside the curator;
+//! - a call whose last line the person spoke as they hung up (an owed answer that
+//!   never comes) closes once after `call_grace_ms`, through the night's own
+//!   `release`, not at night (w3 close-out).
 
 use meclaw_cells::code::CodeCellFactory;
 use meclaw_cells::store::StoreCellFactory;
@@ -721,5 +724,181 @@ async fn a_call_end_with_an_owed_answer_closes_on_the_answer() {
     assert_eq!(text_of(&closed), format!("closed:{phone}|call_ended"));
     c.h.quiesce().await;
     assert!(c.review.try_recv().is_err(), "exactly one close");
+    c.h.shutdown().await;
+}
+
+// ------------------------------------------------------------ the grace of a hang-up
+
+/// The reply of the store to a call end's seal bundle: `seal-done` took
+/// `done` rows and `seal-owed` took `owed` rows.
+fn call_seal_reply(done: i64, owed: i64) -> Value {
+    let meta = json!({"opened_at": "2026-11-02T20:00:00.000000Z",
+                      "closed_at": "2026-11-02T20:06:00.000000Z",
+                      "channel_node": PHONE, "reason": "call_ended"});
+    json!({
+        "header": {"context": {"channel": "phone", "ses_phase": "call-seal",
+                               "keeper_session": "phone-0001",
+                               "keeper_audience": "[\"member:a\"]",
+                               "keeper_meta": meta.to_string(),
+                               "store_origin": "keeper-close"},
+                   "hop": {"operation": "bundle", "rows_affected": done + owed}},
+        "messages": [],
+        "results": [{"tool_call_id": "seal-done", "operation": "update", "rows_affected": done},
+                    {"tool_call_id": "seal-owed", "operation": "update", "rows_affected": owed}]
+    })
+}
+
+/// The close-out find (w3): the person hangs up with a line of their own that
+/// no answer follows. The seal keeps the mark (C1), and since the grace the
+/// same reply arms ONE one-shot on `./night`, `call-grace`, the shipped
+/// `call_grace_ms` ahead -- resolved on the timer's own clock (`after_ms`).
+#[test]
+fn gh1401_an_owed_call_seal_arms_the_grace() {
+    if !shipped() {
+        return;
+    }
+    let out = run_close(call_seal_reply(0, 1));
+    assert_eq!(out.len(), 1, "one order and no close yet: {out:?}");
+    assert_eq!(out[0]["header"]["route"], "night", "{out:?}");
+    let order = &out[0];
+    assert_eq!(order["op"], "add", "{order}");
+    assert_eq!(order["schedule_name"], "call-grace", "{order}");
+    assert_eq!(
+        order["after_ms"], 120000,
+        "the shipped call_grace_ms: {order}"
+    );
+    assert!(order.get("at").is_none(), "a lead, not a moment: {order}");
+    assert_eq!(order["emit_to"], "../close", "{order}");
+    // A seal that owes nothing closes at once and arms nothing.
+    let done = run_close(call_seal_reply(1, 0));
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0]["header"]["route"], "close", "{done:?}");
+}
+
+/// The strike of the grace releases what a call end sealed, through the
+/// night's own `release`: it asks only for sealed rows whose mark is still
+/// set and whose channel fell silent before the grace -- no idle threshold, no
+/// night window (`quiet` here: the shipped window does not matter).
+#[test]
+fn gh1401_the_grace_strike_asks_for_the_call_marks_past_the_grace() {
+    if !shipped() {
+        return;
+    }
+    let strike = json!({
+        "header": {"context": {},
+                   "hop": {"schedule_name": "call-grace", "schedule_id": "x",
+                           "event_id": "e", "scheduled_at": "", "fired_at": ""}},
+        "messages": [{"origin": "user", "type": "text", "text": "call-grace"}]
+    });
+    let out = run_close(strike);
+    assert_eq!(out.len(), 1, "one question: {out:?}");
+    assert_eq!(out[0]["header"]["phase"], "grace", "{out:?}");
+    let op = op_of(&out[0]);
+    assert_eq!(op["operation"], "select");
+    assert_eq!(op["where"]["closed"], 1, "{op}");
+    assert_eq!(op["where"]["owed_turn"], json!({"neq": ""}), "{op}");
+    assert!(op["where"]["last_seen"]["lt"].is_string(), "{op}");
+}
+
+fn grace_rows() -> Value {
+    let rows = json!([
+        {"channel": "phone", "session_id": "phone-0001",
+         "opened_at": "2026-11-02T20:00:00.000000Z", "last_seen": "2026-11-02T20:05:00.000000Z",
+         "closed": 1, "closed_at": "2026-11-02T20:06:00.000000Z",
+         "audience_set": "[\"member:a\"]", "owed_turn": "call_ended:t-12", "channel_node": PHONE},
+        {"channel": "tg:42", "session_id": "tg:42-0001",
+         "opened_at": "2026-11-02T19:00:00.000000Z", "last_seen": "2026-11-02T19:05:00.000000Z",
+         "closed": 1, "closed_at": "2026-11-02T19:06:00.000000Z",
+         "audience_set": "[\"member:a\"]", "owed_turn": "tg:42/t-3", "channel_node": TEXT}
+    ]);
+    json!({
+        "header": {"context": {"channel": "", "ses_phase": "grace",
+                               "store_origin": "keeper-close"},
+                   "hop": {"operation": "select", "rows_affected": 2}},
+        "messages": [{"origin": "tool", "type": "tool_result", "id": "x",
+                      "text": rows.to_string()}]
+    })
+}
+
+/// Only the mark a call end left is the grace's: a round change's owed
+/// answer still waits for the night. The release is guarded on the mark, so
+/// an answer that came in time (its acknowledgement cleared the mark and sent
+/// the close) leaves this release with zero rows -- and nothing closes twice.
+#[test]
+fn gh1401_the_grace_releases_only_call_marks_and_closes_once() {
+    if !shipped() {
+        return;
+    }
+    let out = run_close(grace_rows());
+    assert_eq!(out.len(), 1, "the call mark only: {out:?}");
+    assert_eq!(out[0]["header"]["phase"], "release");
+    assert_eq!(out[0]["header"]["session_id"], "phone-0001");
+    let op = op_of(&out[0]);
+    assert_eq!(
+        op["where"],
+        json!({"session_id": "phone-0001", "closed": 1, "owed_turn": "call_ended:t-12"}),
+        "{op}"
+    );
+    let meta: Value =
+        sj::from_str(out[0]["header"]["keeper_meta"].as_str().expect("meta")).expect("meta json");
+    assert_eq!(meta["reason"], "call_ended", "{meta}");
+
+    let lost = json!({
+        "header": {"context": {"channel": "phone", "ses_phase": "release",
+                               "keeper_session": "phone-0001",
+                               "keeper_audience": "[\"member:a\"]",
+                               "store_origin": "keeper-close"},
+                   "hop": {"operation": "update", "rows_affected": 0}},
+        "messages": []
+    });
+    assert!(
+        run_close(lost).is_empty(),
+        "an answer in time closed it already"
+    );
+}
+
+/// The tree of `build_tree` with `call_grace_ms` of `./close` set to `ms`.
+fn build_tree_with_grace(td: &tempfile::TempDir, ms: i64) {
+    build_tree(td);
+    let p = td.path().join("main/session-keeper/close/config.json");
+    let mut close: Value = sj::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    close["params"]["call_grace_ms"] = json!(ms);
+    std::fs::write(&p, sj::to_string_pretty(&close).unwrap()).unwrap();
+}
+
+/// The close-out find on the owner's colony (w3): the person's last line came
+/// as the phone was put down, and no answer followed it. Before the grace the
+/// call end only sealed the generation and the close waited for the night;
+/// now exactly one close leaves after `call_grace_ms`, reason `call_ended`,
+/// with no answer, no sweep and no night (the window is quiet). A grace of one
+/// millisecond keeps the run short; what is pinned is the close, not a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_end_after_an_unanswered_last_line_closes_after_the_grace() {
+    if !shipped() {
+        return;
+    }
+    let td = tempfile::TempDir::new().unwrap();
+    build_tree_with_grace(&td, 1);
+    let mut c = boot(&td).await;
+
+    let phone = say(&mut c, "phone", PHONE, "good evening", "t-1").await;
+    answer(&mut c, &phone, "t-1").await;
+    let again = say(&mut c, "phone", PHONE, "and one more thing", "t-2").await;
+    assert_eq!(again, phone, "one call, one generation");
+    // Hung up: the answer of t-2 never comes.
+    c.h.send(call_end(PHONE)).await;
+    let closed = recv_bounded(&mut c.review)
+        .await
+        .expect("the grace closes a call whose last line was never answered");
+    assert_eq!(closed.headers.hop["route"], "in_closed");
+    assert_eq!(text_of(&closed), format!("closed:{phone}|call_ended"));
+    c.h.quiesce().await;
+    assert!(c.review.try_recv().is_err(), "exactly one close");
+    // An answer that lands after all finds the mark released: no second close.
+    answer(&mut c, &phone, "t-2").await;
+    assert!(
+        c.review.try_recv().is_err(),
+        "a late answer closes nothing twice"
+    );
     c.h.shutdown().await;
 }

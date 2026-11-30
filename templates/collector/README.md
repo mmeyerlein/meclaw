@@ -1,4 +1,4 @@
-# `collector@8.0.1`
+# `collector@9.0.0`
 
 Context assembly as a hive of existing cell types -- no new cell type, no Rust. Three cells:
 `assemble` (a `code` cell, the state machine), `window` (a `store` cell, the state) and `clock`
@@ -15,8 +15,10 @@ the window**, in one place, and hands the result to the curator over **one** mes
 
 - **A rolling short-term conversation window** -- moved to `curator` in `collector@5.0.0`
   (GH #889): the collector reads no earlier turn back.
-- **The memory bundle, as the evidence of a round.** With `memory_tier` set, every turn
-  asks the memory hive once, and what comes back enters the round as a synthetic
+- **The memory bundle, as the evidence of a round.** Where the composite has the memory leg
+  (`memory_leg` on), the curator answers every round a turn opens with one leg -- since
+  GH #1658 the collector asks nothing itself, the curator decides whether a turn is asked --
+  and what comes back enters the round as a synthetic
   `memory_recall` **pair** at the end of `messages[]`: a `tool_call` nobody emitted, under
   a call id derived from the bundle itself (`call_recall_` + a sha256 over `as_of` and the
   query, so a re-assembly of the same turn is the same call and not a second question; a
@@ -65,7 +67,7 @@ the window**, in one place, and hands the result to the curator over **one** mes
 | cell | type | what it holds |
 |---|---|---|
 | `assemble` | `code` | the whole state machine: ten entry lanes plus the internal `in_menu_tick`, the fan-in gate, the seam, the round-robustness exits; since #1564 also the internal `in_route_wake` and `in_route_wake_error` from `./clock`, since #1596 `in_recall_wake` |
-| `clock` | `timer` | at most one one-shot per turn that waits for its route stamp, named `route_wait`, id derived from the turn (uuid5), ordered with `rearm` at the window leg + `route_wait_ms` (or the end of a route-hold notice) and taken back with `remove` when the stamp lands or the turn fires first ([#1564](https://github.com/mmeyerlein/meclaw/issues/1564)). Only with `route_wait_ms` above 0. Since [#1596](https://github.com/mmeyerlein/meclaw/issues/1596) also at most one one-shot per turn that waits for its memory leg, named `recall_wait`, ordered with `rearm` as a lead time (`after_ms`) to the window leg + `recall_wait_ms`; only with `memory_tier` set and `recall_wait_ms` above 0. |
+| `clock` | `timer` | at most one one-shot per turn that waits for its route stamp, named `route_wait`, id derived from the turn (uuid5), ordered with `rearm` at the window leg + `route_wait_ms` (or the end of a route-hold notice) and taken back with `remove` when the stamp lands or the turn fires first ([#1564](https://github.com/mmeyerlein/meclaw/issues/1564)). Only with `route_wait_ms` above 0. Since [#1596](https://github.com/mmeyerlein/meclaw/issues/1596) also at most one one-shot per turn that waits for its memory leg, named `recall_wait`, ordered with `rearm` as a lead time (`after_ms`) to the window leg + `recall_wait_ms`; only with `memory_leg` on and `recall_wait_ms` above 0. |
 | `window` | `store` | `turns` (the turns of the running round and the ones deferred behind it) and `round` (the per-turn slate: the assembled legs plus the tool round) -- since `collector@5.0.0` (GH #889) no history: the rows of a round fall when its answer leaves, and `batched` is gone. Since `3.4.0` also `menu`, one row per answerer, which is the memory the tool menu is merged out of (GH #529). Since `4.4.0` also `session` (the channel's tool scope, one row per session, GH #845) and `roster` (the legend of a channel, one row per participant, GH #847), and `turns` names the speaker of a `peer` row. |
 
 ## Ports
@@ -102,7 +104,6 @@ Exits leave **from the hive path** on `hop.route`:
 |---|---|---|
 | `curate` | the curator's `in_curate` lane | THE seam, since `collector@5.0.0` in place of `brain` (GH #889) and sent exactly when `brain` was: the running round uncut, every element rendered once, with every hop key `brain` carried. `system.consult.open` carries the correlation ids of the advice turns still in the window -- **always**, empty included (`collector@2.0.3`): the `llm` cell upserts `system.*` per slot path, so a path that is not sent is a path that is not touched, and a slot that is only ever set keeps naming a consultation that closed long ago. `system.memory` follows the same rule and, since `collector@2.1.0`, carries nothing but that rule: the bundle itself is no longer anywhere in that subtree (GH #278) -- it travels as the `memory_recall` tool result at the end of `messages[]`. What the collector still sends there on every turn is the revocation, unconditionally and no longer tied to `memory_form`: an empty `text` on the FIXED path `system.memory.recall`, which clears a bundle an older collector may have left standing and contributes nothing to the system prompt, plus the `"$replace": true` marker on the whole `system.memory` node (`collector@2.0.4`, GH #264), which is what lets it revoke the `json` form's keys -- named by the memory hive per bundle, and therefore nameable by no fixed path. **Consequence for an `llm` cell with a `system_writable` allowlist, unchanged by the move**: the allowlist must carry `memory` as a prefix -- the replace ROOT is checked too, and `memory.recall` alone does not suffice. Since `collector@4.4.0` it carries the session's tool scope as the body key `tool_scope` (absent without one) and `hop.scope_changed`, and writes two more slots on every assembly, empty included: `system.roster` (the legend of a peer or group channel) and `system.instructions.peer` (see "The channel's tool scope" and "The other side's words"). **An `llm` cell with a `system_writable` allowlist must carry `roster` from `4.4.0` on**, beside `instructions`, `consult` and `memory`: the gate refuses the WHOLE update when one slot is outside the list, so a brain whose list lacks it refuses every turn. |
 | `answer` | the reply sink | the brain's final turn -- **or** a turn that reached `max_iter`, marked `hop.round_capped=1` **and**, since `collector@3.5.0`, `hop.partial=1`, whose last turn is a named PARTIAL ANSWER rather than the raw end of the tool round (see "A capped round is a partial answer") -- **or**, since `collector@2.1.1`, a turn that could not be assembled because the store refused, marked `hop.degraded=1` with `hop.store_error` and `hop.store_operation` beside it (see "When the store says no"). Since `collector@4.2.1` every answer also carries `hop.round_id` (the key of the round it left) and `hop.late`; an answer of an advice or delegation round carries the member's turn as `hop.turn_id`. Since `collector@4.4.0` every answer carries `hop.finish_reason` and `hop.truncated` too (see "An answer says how it ended"). An answer whose text already went out in its turn carries `hop.repeat = "1"` and no other answer carries the key ([#1505](https://github.com/mmeyerlein/meclaw/issues/1505), see "At most one bridge, exactly one answer"). An answer marked `hop.silent` (GH #1305, the dispatcher's silence to an inner turn) ends its round all the same (`drop_round`) and says nothing: `"1"` leaves ONE empty `answer` with `hop.silent` `"1"` for the composite's receipt lane, `"0"` leaves no answer at all |
-| `recall` | the memory hive's recall port | the per-turn leg, and only that (`memory_tier` set); promote `recall_query`, `memory_tier`, `recall_window_from`, `recall_window_to`, `session_id`, `turn_id`, `iter`. A `memory_recall` CALL does not travel here since `4.0.0` -- it leaves the composite on the ordinary `tool` lane and the memory answers it ([#552](https://github.com/mmeyerlein/meclaw/issues/552)) |
 | `brief` | the member's `affinity` (via the member's stamping edge) | the brief leg's request, only with `brief_slots` set and a `context.counterpart` to be briefed about: one `tool_call` `{subject, channel, slots}` under an id derived from the turn and the subject, `hop.turn_id` the turn. Who asks and in which round are edge truth -- the member stamps `asker`, the turn's `audience_set` rides along. Since `collector@4.3.0` ([#834](https://github.com/mmeyerlein/meclaw/issues/834)) |
 | `schemas` | a tools hive's `in_schemas` door | the tool names `params.tools` declares, as the whole body (`{"tools": [...]}`); `["*"]` asks for everything that hive has. It leaves on a TICK, not per turn. A parent that wires this must wire the answer back, or the tick asks into a dead letter every period |
 | `menu` | the curator's `in_slots` lane (since `collector@5.0.0`, GH #889) | the menu as `system.tools` -- and, since `4.1.0`, the block contract beside it on `system.instructions.sidecar` (GH #606) -- with **no** `messages[]` beside either. Durable: the curator keeps it and hands it to the brain when it changed. The `tools` subtree carries `$replace`, so a menu with nothing usable in it writes NOTHING rather than an empty menu that would revoke the model's whole tool set; the block contract carries none, and an empty one is written EMPTY rather than withheld. Since `3.4.0` what travels here is not one answer but the UNION over every answerer's stored row (GH #529), and since `4.1.0` the two halves are read separately -- an answerer that offered a section without declaring a tool leaves `system.tools` untouched. `hop.menu_answerers` names the answerers it was derived from, beside `menu_count`, `menu_self`, `menu_unknown` and `sidecar_sections` |
@@ -206,7 +207,7 @@ for how to retune one, and for what `override_params` can and cannot do).
 | `late_after_ms` | `30000` | deadline of a consult or a delegation (GH #728). A handed call leaves a `depart` row stamped now + this value; the answer of the round its return opens carries `hop.late = "1"` once the deadline has passed when the answer leaves, `"0"` before. Set per assistant on its talky ref markers. |
 | `defer_turns` | `"1"` | whether a turn that arrives while a tool round of its session is open waits for the next round (`"1"`, GH #103, the telephone model of a channel voice) or opens its own (`"0"`, since `5.1.0`, [#894](https://github.com/mmeyerlein/meclaw/issues/894)) -- a core sets `"0"`, because its session is the conversation that consults it, and a deferred errand or reply there waited for a round nobody opened and came back under another errand's `consult_id`. Blank is the shipped value. |
 | `round_idle_ms` | `120000` | idle window of one tool round (two minutes). A round whose last progress is older **and** whose fan-in is incomplete is closed at the next occasion with synthetic error results and fires with `hop.round_stale=1`. |
-| `memory_tier` | `""` | empty = no memory leg at all, and the assembly waits for the window leg alone. `"0"` / `"1"` / `"2"` request that recall tier once per turn, and **the ambient leg arrives as a synthetic `memory_recall` result** at the end of the round -- never as durable system state (`collector@2.1.0`, GH #278). |
+| `memory_leg` | `""` | whether the composite has the memory leg (GH #1658, in place of `memory_tier`): empty = no memory leg at all, and the assembly waits for the window leg alone; on (`"1"`), a round `in_turn` opens waits for `leg-memory` -- the curator's bundle, or at once its empty leg (`recall_unasked` "1", rendered as nothing) -- until `recall_wait_ms`. No tier and no decision: whether a turn is asked is the curator's word (`curator/push.memory_tier`), and a lock holds the knob to the edge that brings `in_bundle` into the collector. A round whose key this cell mints (a turn that arrived without one) waits for no memory leg, and neither does a round from `in_advice` or `in_delegation` -- read off its own opening row, so an advice or a delegation deferred into a round a turn of the person opens leaves that round waiting for its leg. **The ambient leg arrives as a synthetic `memory_recall` result** at the end of the round -- never as durable system state (`collector@2.1.0`, GH #278). |
 | `memory_form` | `"readable"` | which form of the bundle reaches the brain **in that tool result**: `readable` (the rendered block a model reads), `json` (the machine-readable bundle), `both` (the two joined by a newline, under one call id and one cap). Applies to the AMBIENT leg alone since `4.0.0` -- a model's own `memory_recall` call is rendered by `memory-hive/tool`, which has a `form` of its own ([#552](https://github.com/mmeyerlein/meclaw/issues/552)). Whatever the form, `system.memory` carries only the revocation -- the empty leaf on the fixed path `recall` plus the `$replace` marker on the node above it (see the `curate` lane, `collector@2.0.4`) -- and both halves are sent unconditionally, no longer chosen by this knob: an instance retuned from `readable` to `json` would otherwise carry its last leaf, or its last keys, for the rest of its life. |
 | `brief_slots` | `[]` | slots to brief affinity about the counterpart of a turn; empty = no brief leg ([#834](https://github.com/mmeyerlein/meclaw/issues/834)). Set (`["peer", "channel"]`), a turn whose context carries `counterpart` raises ONE `brief` at its opening and the fan-in waits for `leg-brief`; a turn without one parks the leg empty and waits for nothing. See "The brief leg" below. |
 | `brief_hints` | `"0"` | [#1279](https://github.com/mmeyerlein/meclaw/issues/1279): `"1"` asks the brief for affinity's slot `hints` on every turn -- how the person meant earlier requests -- about the counterpart (beside `brief_slots`), else about the round's ONE person (its one `audience_set` entry that is no `agent:`, the subject the curator proposes a clarify pair under), and the fan-in waits for `leg-brief`; a round with no single person parks the leg empty. The answer's `hints` list rides on `curate` as a contribution to the section of `part_target` (`parts`, D58 judge #1480); a brief of the hints alone renders no `affinity_brief` pair. See "The brief leg" below. |
@@ -215,12 +216,11 @@ for how to retune one, and for what `override_params` can and cannot do).
 | `sidecar` | `""` | **the block contract this collector asks its brain for** (GH #606, and GH #525 before it). Non-empty composes the sections OFFERED on the menu lane into ONE contract and writes it beside `system.tools` on `system.instructions.sidecar` -- one write per change and nothing per turn. **What is IN the block is not this cell's business**; what it owns is the frame: one fence, one JSON object, one key per section, required before optional ("One block, several offers" below). It ships OFF: what takes the block back OUT of the answer is a `splitter` between the brain and the dispatcher, and this cell cannot see whether one stands behind it -- asking with nothing cutting leaves a json block in the reader's face on every turn. So the COMPOSITE decides: `talky` and, since GH #892, `cogny` cut the block and switch it on; a composite without a splitter leaves it off. Nobody offering anything writes the slot **empty** rather than not writing it -- durable state is revoked, never abandoned. The write carries no `$replace` marker, so a person's charter in `instructions.reply` is untouched, and the leaf name sorts AFTER it on purpose -- an `llm` cell walks a family's leaves alphabetically and the block belongs after the answer it follows. |
 | `tools` | `[]` | the tool names this agent **declares** it uses (GH #464), e.g. `["web_search", "web_fetch"]`; `["*"]` asks for everything the tools hive has. A comma string reads the same way. Empty is the shipped default and asks nothing at all -- a collector standing in a colony with no tools hive is silent rather than noisy. |
 | `partial_head` | `200` | the characters of the last tool result the named partial answer of a capped round quotes; a longer result is cut with the mark `…` ([#1225](https://github.com/mmeyerlein/meclaw/issues/1225)) |
-| `fold_tools` | `"0"` | `"1"` folds the merged menu into one tool per name-prefix family before it is written ([#1244](https://github.com/mmeyerlein/meclaw/issues/1244)); `"0"` writes the flat menu and is the way back. See "Folded menu and route stamp". |
-| `hint_own_op` | `"0"` | `"1"` keeps every tool that stays single for its own `op` (the tools hive's `file`, `edit`) at hint level and names them on every seam as `hop.tools_hinted` ([#1272](https://github.com/mmeyerlein/meclaw/issues/1272)); only with `fold_tools` `"1"`. talky sets it. See "Folded menu and route stamp". |
-| `turn_answerers` | `[]` | the answerers whose menu row holds for one turn ([#1292](https://github.com/mmeyerlein/meclaw/issues/1292)): their tools never fold and an empty answer of theirs is written, so a turn without them empties their row. The simple agent sets `["client"]`. See "Folded menu and route stamp". |
-| `fold_families` | `["file_ws"]` | family names longer than the first name segment; every other tool folds by its first segment, so a new hive folds without an entry. |
+| `fold_tools`, `hint_own_op` | -- | **not collector knobs** since [#1671](https://github.com/mmeyerlein/meclaw/issues/1671): this cell gathers the whole menu with full declarations and folds nothing; the form of the menu per target (folded, flat, or code) is built by the curator's `./policy`, whose knobs `fold_tools`, `hint_own_op`, `fold_families` and `code_direct` set it (`templates/curator/README.md` § Knobs). A `fold_tools` left on this cell is read by nothing. See "Folded menu and route stamp". |
+| `turn_answerers` | `[]` | the answerers whose menu row holds for one turn ([#1292](https://github.com/mmeyerlein/meclaw/issues/1292)): their tools carry the mark `turn_answerer`, so the curator's fold keeps them single beside the families (and strips the mark), and an empty answer of theirs is written, so a turn without them empties their row. The simple agent sets `["client"]`. See "Folded menu and route stamp". |
+| `fold_families` | `["file_ws"]` | family names longer than the first name segment, for `help` and the op lookup of an error out of the menu store; every other tool belongs to the family of its first segment, so a new hive needs no entry. The fold itself is the curator's (`fold_families` at `./policy`, [#1671](https://github.com/mmeyerlein/meclaw/issues/1671)). |
 | `route_wait_ms` | `0` | how long the first assembly of a turn waits for its route stamp on `in_route`, in ms ([#1244](https://github.com/mmeyerlein/meclaw/issues/1244)). `0` = no route leg. A notice on `in_route` (`hop.wait_ms`, [#1506](https://github.com/mmeyerlein/meclaw/issues/1506)) holds a turn for its stamp that long from `hop.wait_from` (else from the notice on), whatever the age of its window leg; after it this bound decides again. The bound is kept by `./clock` ([#1564](https://github.com/mmeyerlein/meclaw/issues/1564)), not by a later leg: a turn that waits for its stamp orders a one-shot at the window leg's `recorded_at` + `route_wait_ms`, or at the end of the notice when that is later, and the strike fires the turn without the stamp. The order carries the turn's context (`wake_ctx`), which the edge `./clock -> ./assemble` lifts back; a notice that comes after the order moves the strike to its end; the order is `catch_up`, so a strike missed while the colony was down still comes. The timer strikes on the millisecond; the latest release is that point plus the hops of the strike (timer, assemble, store, assemble, curate). |
-| `recall_wait_ms` | `10000` | the bound of the wait for the memory leg, in ms, counted from the window leg ([#1596](https://github.com/mmeyerlein/meclaw/issues/1596)); read only with `memory_tier` set. See "The bound of the memory leg" below. `0` = no bound, the fan-in of before. |
+| `recall_wait_ms` | `10000` | the bound of the wait for the memory leg, in ms, counted from the window leg ([#1596](https://github.com/mmeyerlein/meclaw/issues/1596)); read only with `memory_leg` on. See "The bound of the memory leg" below. `0` = no bound, the fan-in of before. |
 | `route_no_recall` | `["simple"]` | the stamped paths whose turn does not wait for the memory leg; read only while `route_wait_ms` is above 0. |
 | `needs_wait_recall` | `"0"` | `"1"` or true: a turn whose route stamp names a need of `recall_needs` waits for the memory leg even on a path listed in `route_no_recall` ([#1435](https://github.com/mmeyerlein/meclaw/issues/1435)); read only while `route_wait_ms` is above 0. `"0"` = the fan-in of before. |
 | `needs_no_recall` | `"0"` | `"1"` or true: a turn whose route stamp names no need of `recall_needs` stops waiting for the memory leg on any path; a stamp that names `memory` and a fallback stamp (its `hop.fallback`: no judgement of the needs) wait as before, and the seam of a fallback stamp carries `hop.fallback` ([#1441](https://github.com/mmeyerlein/meclaw/issues/1441)); read only while `route_wait_ms` is above 0. `"0"` = the fan-in and the seam of before. |
@@ -259,7 +259,7 @@ caller that may use it, and no caller could offer a model anything nobody typed.
 own template says it uses -- and the schemas behind those names are **asked for**:
 
 ```json
-{"add_nodes": [{"name": "scribe", "template": "collector@8.0.1",
+{"add_nodes": [{"name": "scribe", "template": "collector@9.0.0",
                 "override_params": {"assemble": {"tools": ["web_search", "web_fetch"]}}}]}
 ```
 
@@ -580,80 +580,51 @@ Pins: `gh1573_a_menu_answer_carries_the_contacts_family` (record, merge, revocat
 an answer without the key and by `[]`, no product name in the block) and `gh1573_a_held_contacts_slot_reaches_the_window`
 (the family in a whole-tree and in a delta window, nothing without the slot).
 
-### Folded menu and route stamp (`fold_tools`, `in_route`, [#1244](https://github.com/mmeyerlein/meclaw/issues/1244))
+### Folded menu and route stamp (the menu store, `in_route`, [#1244](https://github.com/mmeyerlein/meclaw/issues/1244), [#1671](https://github.com/mmeyerlein/meclaw/issues/1671))
 
-**The folded menu.** With `fold_tools: "1"` the merged menu is folded into one tool per *family* before it
-is written to `system.tools`. A family is the first segment of a tool name (`file_read` and `file_write`
-fold into `file`), or a longer name listed in `fold_families` (`file_ws_open` folds into `file_ws`). Reading
-and writing tools share a family. A family needs at least two members; a smaller one stays a plain tool, and
-so does every tool that already takes an `op` parameter (`edit`, `orga_change`). A plain tool named like a
-family (the tools hive's `file` beside the file family) gives way to the family and is named on
-`hop.menu_shadowed`.
-
-A family is one declaration:
-
-```json
-{"name": "file",
- "description": "Operations on `file`: read, write; `help` gives their arguments. Name one in `op` and pass its parameters in `args`, ...\n- read(file, offset?): Describe a file -- path, kind, size.\n- write(file, text): Write a file.\n- help(op?, query?): the full schema of one op, or the op list.",
- "parameters": {"type": "object",
-                "properties": {"op": {"type": "string", "enum": ["read", "write", "help"]},
-                               "args": {"type": "object"}},
-                "required": ["op", "args"]}}
-```
-
-The first sentence names the ops ([#1260](https://github.com/mmeyerlein/meclaw/issues/1260)): it is all a family
-keeps at the hint level (`context.tools_hint`, below), so it says what there is to call and where the arguments are.
-Each op gets one signature line: its parameters in declared order, `?` for an optional one, then the first
-sentence of its description without the address phrase. `args` is free but required (`{}` for an op
-without parameters, `help` among them); the full schema of an op comes with
-`help`. The dispatcher unfolds `file{op: "read", args}` back into `file_read`, so the answerers stay flat, and since
-#1260 it unfolds `{op}` alone as `{op, args: {}}` -- the shape a hinted family is called in. It unfolds only a
-family this cell folded: the seam names them in `hop.tools_folded` (comma list, sorted; empty with the fold off),
-and the composite's `curate` edge lifts that key into `context.tools_folded`, the one way it reaches the dispatcher
-behind the brain. A composite that turns the fold on draws that lift
-(`"tools_folded": "has(hop.tools_folded) ? hop.tools_folded : ''"`) and deletes the key on every edge out to `.`,
-as talky and cogny do; without it every folded call comes back `unknown_tool`.
-
-A tool with its own `op` stays single and goes whole -- unless `hint_own_op` is `"1"` (#1272): then it goes at
-hint level like a hinted family (name, first sentence, `{op}`; the `tool_scope` `hint` list names it after the
-stated hints), and the seam names these tools in `hop.tools_hinted` (comma list, sorted; empty without). The
-composite lifts that key beside `tools_folded` and deletes it on the same edges; the dispatcher then answers
-`{op: "help"}` of such a tool in place, and this cell answers it from the menu store with the tool's whole
-schema (`Schema of `<name>`:` and its description and parameters). talky turns it on.
+**The menu goes whole; the curator builds its form** ([#1671](https://github.com/mmeyerlein/meclaw/issues/1671),
+R-78-4). This cell gathers the merged menu with the full declarations of every answerer and writes it to
+`system.tools` flat, as it came: it folds nothing and stamps no family on the seam. The form a target sees is
+the curator's: `./policy` builds it per target -- the folded form (one tool per name-prefix family, `{op, args}`,
+byte for byte the menu this cell wrote while it folded), the flat one, or the code form (one tool `code` and a
+sheet of signatures) for a target whose catalogue row names `tool_form` `code`. The families the dispatcher
+unfolds ride on the curator's call as `hop.tools_folded` (beside it `hop.tools_hinted` with `hint_own_op`), and
+the composite's model edges lift them into the context; the knobs are `./policy`'s (`fold_tools`,
+`hint_own_op`, `fold_families`, `code_direct`, `templates/curator/README.md` § Knobs). A `fold_tools` set on
+this cell is read by nothing.
 
 An answerer named in `turn_answerers` (#1292) delivers tools that hold for one turn -- the simple agent's
-caller, `client`. Its row stands outside the fold: its tools go single beside the families (one named like a
-family loses to it and is named in `hop.menu_shadowed`), they never make a family of their own, the seam's
-`tools_folded` never names one, and `help` never reads them. Its empty answer is recorded and written instead of
-parked, so the next turn without client tools takes the last ones away -- even when that row was all the menu
+caller, `client`. Its tools carry the mark `turn_answerer` on the menu this cell writes; the curator's fold keeps
+them single beside the families (one named like a family loses to the family), never makes a
+family of them and strips the mark, and `help` never reads them. Its empty answer is recorded and written instead
+of parked, so the next turn without client tools takes the last ones away -- even when that row was all the menu
 held. Every other answerer is merged as before.
 
-The fold runs where the menu is written, once per menu tick and never per turn, and sorts families, ops and
-the menu by name: the menu is the prefix every request starts with. `hop.menu_folded` names the families
-written, `hop.menu_shadowed` the displaced tools, and `hop.menu_count` counts the tools as written; the two
-new keys are present and empty with the fold off. `"0"` (shipped) writes the flat menu and is the way back for
-a composite that turned the fold on.
+What stays here is the **menu store**: the rows of every answerer, from which `help` and the op lookup of an
+error below are answered, with the family rule of `fold_families` (a declared longer family first, else the first
+name segment; a family needs two members; a tool with its own `op` stays single). `hop.menu_count` counts the
+tools as written.
 
-**Help, the error and the scope** ([#1246](https://github.com/mmeyerlein/meclaw/issues/1246)). All three read the
-same menu store the fold is derived from, with the same family rule:
+**Help and the error** ([#1246](https://github.com/mmeyerlein/meclaw/issues/1246)). Both read the menu store,
+with the same family rule:
 
 - `help` reaches no answerer. The dispatcher hands it back on `in_tool` with the family on `hop.help_for` and the
   call's `args` as the result text; the collector parks the request as a `help` row under the call id, reads the
   menu store in the same bundle and answers under that id: without `op` the op list (one signature line each),
   with `op` the full schema of that op (whole description and parameters), with `query` the op lines whose name,
-  signature or short description holds one of its words.
-- With the fold on, a result with `hop.error_code` `bad_request` or `invalid_input` takes the same way: the op is
-  read off the round's assistant row (a result names its call by id only), and the op's full schema is appended to
-  the error text, so the retry needs no help round. An error text that is a JSON object (the file tools' refusal)
-  stays one and takes the schema as the field `op_schema`, so the curator still reads the failure and its code
+  signature or short description holds one of its words. With `hint_own_op` at the curator, `{op: "help"}` of a
+  tool with its own `op` is answered the same way with the tool's whole schema (`Schema of \`<name>\`:`).
+- A result with `hop.error_code` `bad_request` or `invalid_input` takes the same way: the op is read off the
+  round's assistant row (a result names its call by id only), and the op's full schema is appended to the error
+  text, so the retry needs no help round. An error text that is a JSON object (the file tools' refusal) stays one
+  and takes the schema as the field `op_schema`, so the curator still reads the failure and its code
   (`tool_error`, GH #925). A result with `unknown_tool` for a folded call whose op the family does not have
   (`web_lookup`) takes the way too and gets the line `` `web` has no op `lookup`; its ops: fetch, search. ``
-  appended. Any other error is parked as it came.
-- With the fold on, the channel's `tool_scope` (stated in op names) is translated to families before it leaves on
-  `curate`: a family stays when one of its ops is allowed and falls only when every op is denied (the op-exact cut
-  stays with the answerer). `context.tools_hint` names the families the `llm` cell sends at hint level, as
-  `tool_scope.hint` (per call, not kept in the session row); a name in no family is dropped. The opening of a round
-  reads the menu store beside the session row for this, in the same bundle and only with the fold on.
+  appended. Any other error is parked as it came. Since #1671 this way is taken whatever the form (before, only
+  with this cell's fold on): a composition whose curator does not fold gets the schema in a `bad_request` or
+  `invalid_input` error too.
+- The channel's `tool_scope` leaves on `curate` in the names the channel stated; stating it in families for a
+  folded target, and the hint level (`tool_scope.hint`), are the curator's form (#1671).
 
 **The route stamp.** A route cell that decides the path of a turn (`talk`, `simple`, `complex`, `research`)
 sends it on `in_route` as ONE body slot `stamp` = `{turn_id, path, p, intent, needs, families, duration}`,
@@ -728,7 +699,7 @@ the stamp is a leg of the turn, parked beside the window, memory and brief legs,
   turn; `./clock` declares `contract.parks_context`, so the colony lets them pass, and the edge restores them
   (`has(hop.ctx_<key>) ? hop.ctx_<key> : ''`) and drops the hop keys. The park lives in the round's rows and
   goes with them, the order with the strike or its `remove`; a turn that can wait for neither its stamp
-  (`route_wait_ms` 0) nor its memory leg (no `memory_tier`, or `recall_wait_ms` 0) keeps nothing. Before
+  (`route_wait_ms` 0) nor its memory leg (no `memory_leg`, or `recall_wait_ms` 0) keeps nothing. Before
   [#1648](https://github.com/mmeyerlein/meclaw/issues/1648) only `route_wait_ms` was read here, so at its shipped 0 a
   recall past its bound sent the answer out without its channel.
   Because the clock holds that privilege, an app (`privileged: false`) cannot bring this collector.
@@ -741,7 +712,7 @@ the stamp is a leg of the turn, parked beside the window, memory and brief legs,
 
 The path rides on every seam of the round (`curate`, `answer`) as `hop.path`, the stamp's families beside it
 as `hop.families` and its needs as `hop.needs` (GH #1260; comma lists in stamp order), all empty without a
-stamp, and the folded families as `hop.tools_folded` (see the fold above), for the curator to branch on, to scope the quick path's tools and to require the call of a turn that
+stamp, for the curator to branch on, to scope the quick path's tools and to require the call of a turn that
 needs a `tool`. `0` (shipped) is off: no route leg, a stamp on `in_route` is ignored, and the fan-in
 is the one of before.
 
@@ -849,7 +820,7 @@ route is gone -- there is no `COLLECTOR_*` fallback left to read. Three conseque
 "params": {
   "runner": "python3",
   "max_iter": 12,
-  "memory_tier": "1",
+  "memory_leg": "1",
   …
 }
 ```
@@ -981,7 +952,7 @@ The brief is the THIRD leg of a turn, built the way the memory leg is:
 
 - **Asked once, at the turn's opening.** With `brief_slots` set and a `context.counterpart`
   -- an entity reference (`peer:<...>`) the ENTRY EDGE of such a channel stamps beside
-  `channel` -- `open_round` raises `brief` beside `recall`: one `tool_call` in affinity's
+  `channel` -- `open_round` raises `brief`: one `tool_call` in affinity's
   own request shape, `{"subject": <counterpart>, "channel": <channel_node or channel>,
   "slots": [...]}`, `hop.turn_id` the turn. The asker and the round are not in it: the
   member's edge stamps `asker = 'agent:' + context.assistant`, and the round is the turn's
@@ -1468,23 +1439,21 @@ tool, an edge OUTSIDE the composite knows the cell, and the result arrives on `i
 any other. The lane `in_memory_call` and the setting `memory_call_tier` are gone with it,
 which is the first version digit this cell has ever spent.
 
-**What is left here is the ambient leg**, and it is unchanged:
+**What is left here is the ambient leg**, and since [#1658](https://github.com/mmeyerlein/meclaw/issues/1658)
+this cell no longer asks it: the turn reaches the curator beside this cell (`in_round_open`),
+the curator asks the memory -- or not -- and answers every round it was told about with one
+leg, which the composite draws back into this cell:
 
 ```jsonc
-// the recall port, carrying four keys -- and no correlation, because the lane
-// has ONE meaning again
-{"from": "./collector", "to": "<memory hive>",
- "condition": "hop.route == 'recall'",
- "modifier": {"set_hop": {"route": "'in_query'"},
-              "set_context": {"recall_query": "hop.recall_query",
-                              "memory_tier": "hop.memory_tier",
-                              "recall_window_from": "hop.recall_window_from",
-                              "recall_window_to": "hop.recall_window_to"}}}
+// the curator's leg into the collector (talky, cogny): the bundle, or an
+// empty one at once (`hop.recall_unasked` "1"), under the round's key
+{"from": "./curator", "to": "./collector",
+ "condition": "hop.route == 'bundle'",
+ "modifier": {"set_hop": {"route": "'in_bundle'"},
+              "set_context": {"turn_id": "hop.turn_id"}}}
 ```
 
-Every key is always present and empty rather than absent -- a missing hop key makes the
-promoting CEL modifier fail, and a failed modifier skips the edge. The ambient bundle comes
-back on `in_bundle` and reaches the brain as a SYNTHETIC `memory_recall` tool result at the
+The ambient bundle comes back on `in_bundle` and reaches the brain as a SYNTHETIC `memory_recall` tool result at the
 end of the round (GH #278), under the name the member's memory now really serves: a model
 that reacts to it by calling the tool itself reaches a real cell instead of a void.
 

@@ -1,7 +1,7 @@
 {
   "cell": {
     "type": "ref",
-    "template": "talky@9.0.2"
+    "template": "talky@9.0.3"
   },
   "override_params": {
     "brain": {
@@ -52,12 +52,14 @@
         "lib_related",
         "lib_tree"
       ],
-      "memory_tier": "1",
       "brief_slots": [
         "peer",
         "channel"
       ],
       "late_after_ms": 30000
+    },
+    "curator/push": {
+      "memory_tier": "1"
     }
   },
   "description": {

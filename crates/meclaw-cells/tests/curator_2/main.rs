@@ -1,14 +1,20 @@
 //! Test harness `curator_2` of `meclaw-cells`: one binary, one module per old file.
 //! Written by scripts/harness_fold.py from tests/HARNESS.toml -- edit the table, not this file.
 
+#[path = "../support/assistant_followup.rs"]
+pub mod assistant_followup;
 #[path = "../support/composite_colony.rs"]
 pub mod composite_colony;
 #[path = "../support/curator_hive.rs"]
 pub mod curator_hive;
+#[path = "../support/curator_live.rs"]
+pub mod curator_live;
 #[path = "../support/curator_llm.rs"]
 pub mod curator_llm;
 #[path = "../support/curator_profiles.rs"]
 pub mod curator_profiles;
+#[path = "../support/curator_target.rs"]
+pub mod curator_target;
 pub mod gh1225_kr_an_old_ledger_heals_and_the_index_follows;
 pub mod gh1225_kr_p_a_sweep_names_only_what_went;
 pub mod gh1225_kr_p_an_unread_part_of_the_window_is_a_cut;
@@ -50,17 +56,17 @@ pub mod gh1436_b_a_renewed_mention_keeps_the_topic;
 pub mod gh1436_c_the_switch_off_reads_byte_identical;
 pub mod gh1436_d_one_aging_function_in_history_and_policy;
 pub mod gh1436_e_an_aged_seed_is_not_fed_back;
+pub mod gh1555_gehoert_the_silent_call_names_its_sections;
 pub mod gh1566_a_copied_frame_of_an_own_answer_is_not_filed;
+pub mod gh1657_the_line_of_a_target_names_its_provider;
+pub mod gh1660_every_episode_names_its_row;
+pub mod gh1706_the_rounds_own_recall_pairs_stay_in_the_window;
 pub mod gh892_the_window_follows_its_role_and_the_models_trim;
 pub mod gh896_a_session_starts_with_its_handover;
 pub mod gh901_a_broken_file_is_never_written;
 pub mod gh901_the_hook_register_parses_three_languages;
 pub mod gh904_the_curator_clock_keeps_one_row;
 pub mod gh916_a_pin_source_is_replaced;
-pub mod gh926_a_curator_counts_its_own_ledger;
-pub mod gh932_the_curator_pages_only_over_visible_rows;
-pub mod gh935_the_identity_budget_splits_the_pack;
-pub mod gh943_a_plan_per_round;
 #[path = "../support/history_judge.rs"]
 pub mod history_judge;
 #[path = "../mock_openai.rs"]

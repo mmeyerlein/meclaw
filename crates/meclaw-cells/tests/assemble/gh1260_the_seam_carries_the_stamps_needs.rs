@@ -30,7 +30,7 @@ fn seam_of(stamp: Value) -> Value {
                "deferred": 0, "deferred_turns": []}),
     );
     let out = assemble(
-        &[("memory_tier", json!("1")), ("route_wait_ms", json!(150))],
+        &[("memory_leg", json!("1")), ("route_wait_ms", json!(150))],
         bundle_reply(
             "collect",
             TURN,

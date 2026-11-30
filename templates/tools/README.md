@@ -1,4 +1,4 @@
-# `tools@1.7.2`
+# `tools@1.7.3`
 
 The tool surface of one assistant as **one node with one contract**: `tool_call` in,
 `tool_result` out.
@@ -45,6 +45,47 @@ with `required_drain_missing` before anything is staged. There is no topology in
 handing this hive a call and not taking the answer back is the intended shape -- the tool
 would run, cost whatever it costs, and answer into nothing while the brain waits for a turn
 that was produced and delivered nowhere.
+
+## A value beside the text
+
+**A `tool_result` may carry a structured value beside its text** ([#1669](https://github.com/mmeyerlein/meclaw/issues/1669)).
+A tool that has an answer object -- the `orga_*` tools write theirs at the end of their
+text today -- hands the same object a second time, as a value, in the top-level body slot
+`values`, keyed by the `id` of the `tool_result` turn it belongs to:
+
+```json
+{"header": {"operation": "orga_find", "tool_call_id": "c1"},
+ "messages": [{"origin": "tool", "type": "tool_result", "id": "c1",
+               "text": "1 open task:\n- t-1 Call the plumber (open)\n\n{\"ok\": true, \"count\": 1, ...}"}],
+ "values": {"c1": {"ok": true, "count": 1, "items": [{"id": "t-1", "title": "Call the plumber"}]}}}
+```
+
+| rule | |
+|---|---|
+| where | the body slot `values`, an object `{"<id of the tool_result turn>": <value>}` -- one key per result turn that has a value, so a message that answers two calls carries two keys |
+| what | the object the text already ends with, not a second schema; any JSON value is allowed, an object is the usual one |
+| text | unchanged, byte for byte: a classic model reads the text, as before, and no value reaches its wire |
+| code | a tool called from code returns the value; a result without a key returns its text |
+| absent | a tool without an object leaves its key out, and a message without any value carries no slot |
+
+**Why a body slot and not a field on the turn.** A turn of `messages[]` is closed
+(`$defs/TurnObject` in `crates/meclaw-core/schemas/ubf-body.json`, `additionalProperties:
+false`): a turn carrying a `value` is refused as `invalid_ubf_body`. The body itself is
+open to cell-specific top-level slots, so the slot needs no change to the substrate, and the
+hive's exit carries it as it came.
+
+**Who reads it today.** A round that calls tools from code: `curator/policy` answers an inner
+call's result with the value under its turn's id, so the script gets the object, and a result
+without a key with its text ([#1704](https://github.com/mmeyerlein/meclaw/issues/1704)). The
+collector keeps a tool result's `messages[]` and nothing else ([`collector/README.md`](../collector/README.md)
+§ *What a tool result may carry*), and `curator/intake` parks only the slots it names, so in a
+classic round the value stops at the collector's door and the model reads the text as before.
+
+Pins: `crates/meclaw-cells/tests/assemble/gh1669_a_tool_result_may_carry_a_value_beside_its_text.rs` --
+`a_tool_result_may_carry_a_value_beside_its_text` (a tool of the shipped hive answers with
+both, the exit carries both unchanged, the value is the object at the end of the text) and
+`a_classic_round_reads_the_text_as_before` (collector and `./intake` file the text byte for
+byte, and no value stands on the turn or in the curate).
 
 ## Why it is sealed
 

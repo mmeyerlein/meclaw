@@ -24,7 +24,7 @@
 use crate::curator_hive; // harness_fold: mod curator_hive;
 
 use curator_hive::*;
-use meclaw_core::serde_json::{Value, json};
+use meclaw_core::serde_json::{Map, Value, json};
 
 const S: &str = "tg:7-2026-10-24T08:00:00.000000Z";
 const EVENT: &str = "The dentist appointment moved to Thursday at ten.";
@@ -164,6 +164,19 @@ fn gh1305_a_refused_close_still_says_closed_degraded() {
     assert_eq!(c[0].hop["reason"], "night");
 }
 
+/// A `write` body without the `seq` of its `wall_refs` (GH #1660): the
+/// wall's clock reading at ingest, which differs between two hives whatever
+/// they were sent; curator, hash and nth stay compared.
+fn unclocked(body: &Map<String, Value>) -> Map<String, Value> {
+    let mut b = body.clone();
+    if let Some(refs) = b.get_mut("wall_refs").and_then(Value::as_array_mut) {
+        for r in refs.iter_mut().filter_map(Value::as_object_mut) {
+            r.remove("seq");
+        }
+    }
+    b
+}
+
 #[test]
 fn gh1305_events_off_sends_nothing() {
     if !shipped() {
@@ -189,8 +202,8 @@ fn gh1305_events_off_sends_nothing() {
     );
     let (a, b) = (&off.routed("write")[0], &plain.routed("write")[0]);
     assert_eq!(
-        (&a.hop, &a.context, &a.body),
-        (&b.hop, &b.context, &b.body),
+        (&a.hop, &a.context, unclocked(&a.body)),
+        (&b.hop, &b.context, unclocked(&b.body)),
         "write is byte for byte the write without the keeper's facts"
     );
     // The knob on, `write` is the same as well.
@@ -198,7 +211,10 @@ fn gh1305_events_off_sends_nothing() {
     one_turn(&mut on);
     close_with_meta(&mut on, S);
     let c = &on.routed("write")[0];
-    assert_eq!((&c.hop, &c.context, &c.body), (&a.hop, &a.context, &a.body));
+    assert_eq!(
+        (&c.hop, &c.context, unclocked(&c.body)),
+        (&a.hop, &a.context, unclocked(&a.body))
+    );
 }
 
 // ------------------------------------------------------------ inner turns

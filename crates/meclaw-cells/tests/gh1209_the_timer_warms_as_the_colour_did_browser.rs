@@ -46,10 +46,19 @@
 //! **Why SKIP and not RED** -- the tool guard every browser proof in this tree uses:
 //! without `playwright`, `node` or `python3` the driver says `SKIP`; under
 //! `MECLAW_REQUIRE_BROWSERS=1` (the gate booked the engine) a SKIP is red.
+//!
+//! **The run's hang mark comes from Rust** (`support/browser_run.rs`): the driver gets
+//! `deadline::BROWSER_RUN_SHEET`, scaled by the lane, and the child runs under it plus
+//! `BROWSER_RUN_OUTSIDE`. Without it the laboratory fell back to its unscaled 90 s and
+//! a loaded lane ended an honest WebKit run there (gate 8df05c4, 93.7 s; GH #1699).
 
 use std::process::Command;
 
 use meclaw_core::serde_json::Value;
+
+// The Rust marker over the driver's child (orchestrator decision tv-bn-lb.2).
+#[path = "support/browser_run.rs"]
+mod browser_run;
 
 fn repo(rel: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -157,7 +166,7 @@ fn progress(timing: &Value, name: &str, on: &str) -> Option<f64> {
         .as_f64()
 }
 
-fn the_timer_warms_as_the_colour_did_in(engine: &str) {
+async fn the_timer_warms_as_the_colour_did_in(engine: &str) {
     if !repo("templates/display/template.json").is_file() {
         return skip("the template library does not ship in this tree");
     }
@@ -165,11 +174,15 @@ fn the_timer_warms_as_the_colour_did_in(engine: &str) {
         return skip("the browser driver does not ship in this tree");
     }
     let td = tempfile::TempDir::new().expect("tempdir");
-    if write_parts(td.path()).is_none() {
+    let dir = td.path().to_path_buf();
+    let parts = tokio::task::spawn_blocking(move || write_parts(&dir))
+        .await
+        .expect("the parts are written");
+    if parts.is_none() {
         return skip("no python3 on this host");
     }
-    let out = match Command::new("sh")
-        .arg("-c")
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
         .arg(WITH_LAB)
         .arg("sh")
         .arg(repo(WKENV))
@@ -178,9 +191,18 @@ fn the_timer_warms_as_the_colour_did_in(engine: &str) {
         .arg("--engine")
         .arg(engine)
         .arg("--bound")
-        .arg(MAX_DELTA.to_string())
-        .output()
-    {
+        .arg(MAX_DELTA.to_string());
+    // Under the Rust marker: the driver's run mark is the sheet's, scaled by the lane; a
+    // child that outlives it plus what runs outside it is reported as HANG by name.
+    let run = browser_run::run_marked(
+        &mut cmd,
+        &format!("the timer-warmth driver ({engine})"),
+        browser_run::sheet_run(),
+        browser_run::outside(),
+    )
+    .await
+    .unwrap_or_else(|hung| panic!("{hung}"));
+    let out = match run {
         Ok(out) => out,
         Err(e) => {
             return skip(&format!(
@@ -342,12 +364,12 @@ fn the_timer_warms_as_the_colour_did_in(engine: &str) {
     );
 }
 
-#[test]
-fn the_timer_warms_as_the_colour_did_in_chromium() {
-    the_timer_warms_as_the_colour_did_in("chromium");
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_timer_warms_as_the_colour_did_in_chromium() {
+    the_timer_warms_as_the_colour_did_in("chromium").await;
 }
 
-#[test]
-fn the_timer_warms_as_the_colour_did_in_webkit() {
-    the_timer_warms_as_the_colour_did_in("webkit");
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_timer_warms_as_the_colour_did_in_webkit() {
+    the_timer_warms_as_the_colour_did_in("webkit").await;
 }

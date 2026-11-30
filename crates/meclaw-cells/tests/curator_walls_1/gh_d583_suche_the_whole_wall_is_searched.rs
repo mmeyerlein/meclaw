@@ -18,7 +18,8 @@
 //!   start steps and searched like a new one (backfill, no hand step);
 //! - a regular expression takes its candidates out of the index by its
 //!   literal parts and checks each of them against the pattern; a pattern
-//!   without a literal is refused with `needs_literal`, never cut silently.
+//!   without a literal reads the wall page by page instead (GH #1656), never
+//!   cut silently.
 //!
 //! The history cell runs here the way `gh1225_kh_history_reads_the_whole_wall`
 //! runs it: the shipped script, its store messages answered by the store
@@ -358,8 +359,9 @@ fn gh_d583_suche_backfill_indexes_an_existing_wall() {
 /// the literal `dentist appointment on ` and so are both candidates, only the one
 /// the pattern matches is a hit, however many rows lie above them -- a search
 /// that took every candidate for a hit would answer two. A pattern with no
-/// literal to look up is refused with `needs_literal` -- the answer says so
-/// instead of a silent cut.
+/// literal to look up reads the wall page by page, newest first (GH #1656):
+/// the answer says so and names `next` for the older pages instead of a
+/// silent cut.
 #[test]
 fn gh_d583_suche_regex_checks_index_candidates() {
     let mut h = Hive::new();
@@ -403,11 +405,24 @@ fn gh_d583_suche_regex_checks_index_candidates() {
     assert_eq!(p["truncated_scan"], json!(false), "nothing is cut: {p}");
 
     let (code, p, _) = search(&h, json!({"query": r"\d{4}", "mode": "regex"}));
+    assert_eq!(code, "", "a pattern without a literal is answered: {p}");
     assert_eq!(
-        code, "needs_literal",
-        "a pattern without a literal is refused, not cut: {p}"
+        p["order"],
+        json!("newest_first"),
+        "by age, and it says so: {p}"
     );
-    assert_eq!(p["error"], json!("needs_literal"), "{p}");
+    assert_eq!(hit_ids(&p).len(), 8, "a page of hits up to `limit`: {p}");
+    assert!(
+        p["hits"][0]["excerpt"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("line 5199:"),
+        "the newest row first: {p}"
+    );
+    assert!(
+        p["next"].as_str().unwrap_or("").starts_with('<'),
+        "older rows follow with `next`: {p}"
+    );
 }
 
 /// A word inside a compound is found: the index takes every three characters

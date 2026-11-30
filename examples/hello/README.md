@@ -30,7 +30,7 @@ edge here exists only so you can watch the answer arrive.
 
 ```bash
 # from the repo root, on a fresh release build
-./target/release/meclaw --root ./examples/hello --daemon --api 127.0.0.1:7777
+./target/release/meclaw --root ./examples/hello --templates ./templates --daemon --api 127.0.0.1:7777
 # open http://127.0.0.1:7777/ui/
 ```
 
@@ -51,7 +51,8 @@ printf '%s' "$OPENROUTER_KEY" | ./target/release/meclaw --root ./examples/hello 
     --vault /main/access/vault --vault-key-source plainfile --vault-key-file "$KEYFILE" \
     --vault-add cred:openrouter
 
-./target/release/meclaw --root ./examples/hello --daemon --api 127.0.0.1:7777 --env ./examples/hello/.env
+./target/release/meclaw --root ./examples/hello --templates ./templates --daemon --api 127.0.0.1:7777 \
+    --env ./examples/hello/.env
 ```
 
 Without a deposit the colony still boots and the UI still loads; the `llm` cell's credential round

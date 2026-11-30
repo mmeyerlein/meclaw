@@ -128,13 +128,11 @@ fn answer_round(h: &mut Hive, turn: &str, usage: Value) {
 /// The collector's ask of one turn; every `recall` that left for it.
 fn recall_ask(h: &mut Hive, turn: &str) -> Vec<Msg> {
     h.out.clear();
-    h.lane(
-        "in_recall_ask",
+    h.open_round(
         json!({"session_id": "s1", "channel": "test", "audience_set": ROUND_E}),
-        json!({"phase": "recall", "turn_id": turn, "session_id": "s1", "iter": "0",
-               "recall_query": "And what does he do?", "memory_tier": "1",
-               "recall_window_from": "", "recall_window_to": ""}),
-        json!({"messages": [user("And what does he do?")]}),
+        "s1",
+        turn,
+        "And what does he do?",
     );
     h.routed("recall")
 }
@@ -684,7 +682,9 @@ fn every_lift_of_the_window_lifts_its_rate() {
         }
     }
     // GH #1584: talky's two lifts onto `./quick_spec` went with the cell.
-    assert_eq!(seen, 15, "talky 6, cogny 1, simple-agent 5, member 3");
+    // GH #1658: simple-agent's round recall (`./curator -> ./memory-hive`
+    // without `gap_ask`) went with the collector's ask; its gap lift stays.
+    assert_eq!(seen, 14, "talky 6, cogny 1, simple-agent 4, member 3");
 }
 
 /// `./intake` cuts a registered section by the window and the rate the

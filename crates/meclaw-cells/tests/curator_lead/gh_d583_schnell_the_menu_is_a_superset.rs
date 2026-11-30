@@ -388,51 +388,19 @@ const FLAT_TOOLS: [(&str, &str); 4] = [
     ("story_tell", "Tell a story of its own."),
 ];
 
-/// The shipped collector's pure half under `params`, then the fold of
-/// `menu` (`fold_menu`) as the `system.tools` subtree it hands on
-/// (`tools_slot`) and the names of the families it folded.
-const COLLECTOR_FOLD: &str = r#"
-import ast, io, json, sys
-inp = json.load(sys.stdin)
-sys.stdin = io.StringIO("")
-params = inp["params"]
-scope = {"P": params, "doc": {"params": params, "body": {}, "envelope": {}}}
-for n in ast.parse(inp["src"]).body:
-    if isinstance(n, (ast.Import, ast.ImportFrom, ast.FunctionDef)) or (
-            isinstance(n, ast.Assign)
-            and all(isinstance(t, ast.Name) and t.id.isupper() for t in n.targets)):
-        try:
-            exec(compile(ast.Module(body=[n], type_ignores=[]), "collector", "exec"), scope)
-        except Exception:
-            if not isinstance(n, ast.Assign):
-                raise
-menu, fams, _ = scope["fold_menu"](inp["menu"])
-print(json.dumps({"tools": scope["tools_slot"](menu), "folded": ",".join(fams)}))
-"#;
-
-/// The menu of [`FLAT_TOOLS`] as the SHIPPED talky collector folds it: its
-/// `override_params` over the collector template's params, run through the
-/// template's own `fold_menu` and `tools_slot`. Returns the `system.tools`
-/// subtree and the seam's `tools_folded`.
+/// The menu of [`FLAT_TOOLS`] in the classic form the SHIPPED talky's curator
+/// builds (GH #1671, R-78-4: the fold is the policy's, no longer the
+/// collector's): its `override_params` over the policy's params, run through
+/// the policy's own `fold_menu`, written as the `system.tools` subtree one leaf
+/// per tool. Returns the subtree and the call's `tools_folded`.
 fn talky_folded_menu() -> (Value, String) {
-    let over =
-        read_json(&repo("templates/talky/collector/config.json"))["override_params"]["assemble"]
-            .clone();
+    let over = read_json(&repo("templates/talky/curator/config.json"))["override_params"]["policy"]
+        .clone();
     assert_eq!(
         over["fold_tools"],
         json!("1"),
         "check of the setup: the shipped talky folds its menu"
     );
-    let cfg = read_json(&repo("templates/collector/assemble/config.json"));
-    let src = cfg["params"]["script_inline"]
-        .as_str()
-        .expect("script_inline")
-        .to_string();
-    let mut params = cfg["params"].as_object().cloned().unwrap_or_default();
-    params.remove("script_inline");
-    for (k, v) in over.as_object().cloned().unwrap_or_default() {
-        params.insert(k, v);
-    }
     let menu: Vec<Value> = FLAT_TOOLS
         .iter()
         .map(|(name, what)| {
@@ -440,18 +408,17 @@ fn talky_folded_menu() -> (Value, String) {
                    "parameters": {"type": "object", "properties": {}}})
         })
         .collect();
-    let doc = json!({"src": src, "params": params, "menu": menu});
-    let out = run_python(COLLECTOR_FOLD, &doc.to_string());
-    assert!(
-        out.status.success(),
-        "the collector's pure half does not load: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let (got, _) = policy_scope(
+        over,
+        "(lambda f: {\"tools\": dict([(\"$replace\", True)] + [(decl_name(t), \
+         {\"text\": json.dumps(t)}) for t in f[0]]), \"folded\": \",\".join(f[1])})\
+         (fold_menu(ARGS))",
+        json!(menu),
     );
-    let got: Value = sj::from_slice(&out.stdout).expect("the fold as JSON");
     let folded = got["folded"].as_str().unwrap_or_default().to_string();
     assert_eq!(
         folded, "orga,story",
-        "check of the setup: the collector folds both families: {got}"
+        "check of the setup: the policy folds both families: {got}"
     );
     (got["tools"].clone(), folded)
 }

@@ -20,6 +20,7 @@ templates/curator/handover/config.json merge=script-inline
 templates/curator/history/config.json merge=script-inline
 templates/curator/intake/config.json merge=script-inline
 templates/curator/policy/config.json merge=script-inline
+templates/curator/porter/config.json merge=script-inline
 templates/curator/push/config.json merge=script-inline
 templates/curator/reader/config.json merge=script-inline
 templates/curator/schemas/config.json merge=script-inline

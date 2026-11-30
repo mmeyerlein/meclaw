@@ -530,6 +530,10 @@ pub struct Hive {
     /// through [`Hive::report_profile`]; a curate on a lane that names no
     /// target names this one, as the curate edge of a composite does.
     pub target: Option<String>,
+    /// Fix round 1 of bundle repl (review A C1): the address the hive's cells
+    /// live under (`envelope.target` is `<root>/curator/<cell>`); two hives at
+    /// two roots are two curators of one colony.
+    pub root: String,
 }
 
 /// D58 target (contract point 13): the model cell a test's curates go to
@@ -829,6 +833,7 @@ impl Hive {
                 .map(|(_, key, value)| ((*key).to_string(), value.clone()))
                 .collect(),
             target: None,
+            root: "/x".to_string(),
         }
     }
 
@@ -865,7 +870,7 @@ impl Hive {
         let hive = if name == "lead" { "lead" } else { "curator" };
         let doc = json!({
             "envelope": {"header": {"context": msg.context, "hop": msg.hop},
-                         "target": format!("/x/{hive}/{name}"),
+                         "target": format!("{}/{hive}/{name}", self.root),
                          "reply_to": msg.reply_to},
             "body": msg.body,
             "params": params,
@@ -1442,6 +1447,33 @@ impl Hive {
         self
     }
 
+    /// GH #1658 (R-39-5): a round opens -- the turn the collector is given,
+    /// on `in_round_open`, with the hop talky's edge out of the session keeper
+    /// hands on ([`round_open_hop`]) and the turn as `messages[]`. This is the
+    /// door of a curator that ASKS: `push.memory_tier` is set to "1" first, as
+    /// a talky in an assistant ships it ([`Hive::asks_the_memory`]); a test of
+    /// a curator that does not ask sends the lane itself. It replaces the
+    /// collector's ask on `in_recall_ask`, which is gone.
+    pub fn open_round(&mut self, context: Value, session: &str, turn: &str, text: &str) {
+        self.asks_the_memory();
+        self.lane(
+            "in_round_open",
+            context,
+            round_open_hop(session, turn),
+            json!({"messages": [user(text)]}),
+        );
+    }
+
+    /// GH #1658: `push.memory_tier` "1" on the hive as built -- this curator
+    /// asks the memory when a round opens.
+    pub fn asks_the_memory(&mut self) {
+        self.cells
+            .get_mut("push")
+            .and_then(|c| c["params"].as_object_mut())
+            .expect("push has params")
+            .insert("memory_tier".to_string(), json!("1"));
+    }
+
     /// [`Hive::report_composite_with`] on a hive just built.
     pub fn reporting_composite_with(mut self, comp: &str, patches: &[(&str, Value)]) -> Self {
         self.report_composite_with(comp, patches);
@@ -1539,6 +1571,15 @@ impl Hive {
     /// order (`msg_type` `timer_op_error`), run to rest (D58 coldgc M2).
     pub fn from_clock(&mut self, msg: Msg) {
         self.pump("./clock", msg);
+    }
+
+    /// GH #1673: a message that leaves the hive cell `from`
+    /// on route `route` (the round's audience as on a lane), run to rest over
+    /// the hive's edges from there -- an emission of a cell whose sender the
+    /// test stands in for.
+    pub fn from_cell(&mut self, from: &str, route: &str, context: Value, hop: Value, body: Value) {
+        let msg = Self::lane_msg(route, context, hop, body);
+        self.pump(from, msg);
     }
 
     fn strike_of(&self, order: &Msg) -> Msg {
@@ -2197,6 +2238,13 @@ pub fn transcript_id_of(text: &str) -> Option<String> {
 /// The short id of an element: the first 12 hex digits of its block hash.
 pub fn short_id(el: &Value) -> String {
     sha256_hex(&canonical(el))[..12].to_string()
+}
+
+/// GH #1658 (R-39-5): the hop of a round that opens, as talky's edge out of
+/// the session keeper hands its `turn` on: the keeper's keys (`phase` empty,
+/// `channel`, `session_id`, `turn_id`), the route renamed by the lane.
+pub fn round_open_hop(session: &str, turn: &str) -> Value {
+    json!({"phase": "", "channel": "test", "session_id": session, "turn_id": turn})
 }
 
 pub fn user(text: &str) -> Value {

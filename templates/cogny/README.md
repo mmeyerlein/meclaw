@@ -1,4 +1,4 @@
-# `cogny@5.16.7`
+# `cogny@5.17.0`
 
 The agent core as one template. Seven units under one hive: [`collector`](../collector/),
 [`curator`](../curator/) and [`dispatcher`](../dispatcher/) -- each carrying its
@@ -53,7 +53,7 @@ runs is a lens on the same hive, and a second one inherits what the member alrea
   opens no expectation for it and the round it leaves behind is over. Thinking time never
   races an idle window. That property lives on the *asking* side; this template is the half
   that is allowed to be slow.
-- **A memory it asks on purpose (4.4.0, moved in 5.0.0).** `memory_tier` is empty: the core
+- **A memory it asks on purpose (4.4.0, moved in 5.0.0).** The curator's `memory_tier` is empty (since GH #1658 the curator decides): the core
   has no ambient bundle handed to it and a `memory_recall` tool instead, with a time range
   and a session it chose itself. A problem solver asks; it is not read to. Since 5.0.0 the
   tool is not this composite's to answer ([#552](https://github.com/mmeyerlein/meclaw/issues/552)):
@@ -97,12 +97,12 @@ The three sub-units are **references**, not copies. Each of the three directorie
 `config.json` and nothing else:
 
 ```json
-{"cell": {"type": "ref", "template": "collector@8.0.1"},
+{"cell": {"type": "ref", "template": "collector@9.0.0"},
  "override_params": {"assemble": {"tools": ["*"]}}}
 ```
 
 ```json
-{"cell": {"type": "ref", "template": "curator@4.1.0"},
+{"cell": {"type": "ref", "template": "curator@4.2.0"},
  "override_params": {"writer": {"turn_write": "0"}}}
 ```
 
@@ -190,7 +190,7 @@ edge the PARENT draws knows the cell. Nothing here has to be switched on for it 
 declared list is `["*"]`, so whatever answerers the level wires are asked, the memory among
 them.
 
-**The ambient leg goes the other way.** `memory_tier` stays empty, and that is the whole
+**The ambient leg goes the other way.** The curator's `memory_tier` stays empty, and that is the whole
 shape of the ruling: the core is the problem solver, so it asks about a time range or a
 session **on purpose** and is not handed a bundle before it has read the question. The
 conversation surface is the one that wants the free floor, because it is the one with a
@@ -200,7 +200,7 @@ read (GH #889).
 At instantiation the referenced template's tree takes that position, so the instance is
 byte-for-byte the tree the copies used to produce -- and every cell inside it now records
 the template it really came from: `collector/assemble` is stamped with the `collector` version it was grown from, with
-`cogny@5.16.7` above it in its provenance chain.
+`cogny@5.17.0` above it in its provenance chain.
 
 **The library has to carry all three.** A reference resolves against the colony's template
 registry, so `collector`, `curator` and `dispatcher` have to sit in the same `templates/` directory
@@ -412,7 +412,11 @@ read the collector's round table and left with it in `5.2.0`
 **guarded default edge** of `4.0.2`
 ([#283](https://github.com/mmeyerlein/meclaw/issues/283), ruling Q1), `{"from": "./dispatcher",
 "to": ".", "default": true, "condition": "has(hop.route) && hop.route == 'tool'"}`, consulted
-only when no ordinary edge out of `./dispatcher` fired for the message.
+only when no ordinary edge out of `./dispatcher` fired for the message. **`code` is served by the curator**
+([#1670](https://github.com/mmeyerlein/meclaw/issues/1670)): one ordinary edge takes it to `./curator`
+(`in_code_call`), the script's inner calls leave the curator marked (`hop.code_mark`) and leave the core like a
+dispatcher's tool call, stamped as `cogny`, and their results come back to the curator by the mark
+(`in_code_result`), never to the collector; the answer of `code` reaches the collector as a `tool_result`.
 
 The guard on that default is not decoration: `./dispatcher` emits four sorts (`calls`,
 `result`, `answer`, `tool`) and default suppression is **sender-wide**, so an unguarded
@@ -447,8 +451,15 @@ gone from this road and the parent carries no correlation on it at all. Every ke
 it is always present and empty rather than absent, because a missing hop key makes the
 promoting CEL modifier fail and a failed modifier skips the edge.
 
-`params.memory_tier` on `./collector/assemble` stays **empty** here: this core takes no
-ambient bundle. It asks on purpose, and since 5.0.0 it asks the member's memory the way it
+`memory_tier` on `./curator/push` stays **empty** here (since GH #1658 the curator decides
+whether a round is asked, the collector asks nothing): this core takes no ambient bundle --
+the consult on `in_turn` opens the round at the curator too (`in_round_open`, beside the
+edge to the collector, both keyed with the consult's call because a consult carries no turn
+id of its own: `<context.consult_turn>:<hop.tool_call_id>`, the asker's turn the assistant's
+consult edges hand along before they drop `context.turn_id`, else the bare call id -- a
+provider that leaves its call ids empty gets them filled by index (`call-0`), and two
+consults of one session would otherwise share a round), and the curator hands the collector an empty leg at
+once. It asks on purpose, and since 5.0.0 it asks the member's memory the way it
 asks any other tool. The tier of such a call is read off the hive's own `tool` cell and never
 off the model's arguments -- a tier is a cost decision of the tree, not something a prompt
 gets to raise.
@@ -544,8 +555,8 @@ collector  --(schemas)----------------------------------> curator   in_schemas <
                                                                     answers the menu too, #892
 curator    --(tool_schemas, !refused_subscriber)---------> collector in_menu   <- tool_answerer
                                                                     'curator', #892
-collector  --(recall)----------------------------------> curator   in_recall_ask  <- the
-                                                                    question, #895
+curator    --(bundle, !refused_subscriber)-------------> collector in_bundle  <- the empty
+                                                                    leg, #1658
 brain      --(stop | tool_calls | length)--> splitter   <- the sidecar cut, #892
 brain      --(any answer, !refused_subscriber)--> curator  in_llm   <- the tap, #889
 splitter   --(stop | tool_calls)--> dispatcher
@@ -559,9 +570,14 @@ dispatcher --(result)--> collector  in_tool
 dispatcher --(answer)--> collector  in_answer     -> and out of the advice port
 dispatcher --(tool, history_*)--> curator  in_history_call  <- the model's own wall, #893
 curator    --(tool_result)-------> collector  in_tool
+dispatcher --(tool, code)--------> curator    in_code_call   <- the model's script, #1670
+curator    --(tool, code_mark)---> .                         <- an inner call, stamped as cogny, #1670
 
-.          --(in_turn)-----------> collector         THE DOORS
-.          --(in_tool|in_bundle|in_menu)-> collector   (a bundle with context.gap_ask: not)
+.          --(in_turn)-----------> collector         THE DOORS (turn_id := asker's turn:the call, #1658)
+.          --(in_turn)-----------> curator   in_round_open   <- the round opens, #1658
+.          --(in_tool|in_bundle|in_menu)-> collector   (a bundle with context.gap_ask: not;
+                                                         a tool result with context.code_mark: not)
+.          --(in_tool, context.code_mark)--> curator  in_code_result   <- #1670
 .          --(in_bundle, context.gap_ask)--> curator  in_gap_bundle   <- #895
 .          --(mutation_committed)-> collector
 .          --(in_pack)-----------> curator           <- THE DOOR IN THE WALL, #458
@@ -647,9 +663,11 @@ usable window, empty without a package) into the call's context, and a `memory_r
 model leaves on the tool exit with it on the hop (empty on every other tool); every exit of the
 composite clears the key.
 
-The `curate` edge lifts `hop.tools_folded` (the families of the folded menu, `fold_tools` `"1"` below) into
-`context.tools_folded` ([#1260](https://github.com/mmeyerlein/meclaw/issues/1260)); `./dispatcher` behind the brain
-unfolds a call of one of those families and of no other name, and every exit of the composite clears the key.
+The curator's model call carries `hop.tools_folded` (the families of the folded menu, `fold_tools` `"1"` below;
+since [#1671](https://github.com/mmeyerlein/meclaw/issues/1671) the curator's `./policy` folds, not the collector), and
+`./curator -> ./brain` lifts it into `context.tools_folded` ([#1260](https://github.com/mmeyerlein/meclaw/issues/1260));
+`./dispatcher` behind the brain unfolds a call of one of those families and of no other name, and every exit of
+the composite clears the key.
 
 Since `5.8.7` ([#1036](https://github.com/mmeyerlein/meclaw/issues/1036)) the splitter is again the talky
 splitter byte for byte (contract 1.0.4): the sentence the model writes beside a tool call loses its
@@ -675,12 +693,13 @@ once. Its fourth, `interim`, is a param like the collector's, and this template 
 |---|---|---|---|
 | `max_iter` | param | `16` (collector default `8`, [#980](https://github.com/mmeyerlein/meclaw/issues/980)) | collector -- **the loop bound**; at the cap the seam leaves on `answer` with `hop.round_capped == "1"`, `hop.partial == "1"` and a named partial answer as its last turn ([#570](https://github.com/mmeyerlein/meclaw/issues/570)). Raise it per instance for research-sized errands -- see above |
 | `round_idle_ms` | param | `630000` (collector default `120000`, [#980](https://github.com/mmeyerlein/meclaw/issues/980)) | collector -- idle window of one tool round; one program run of a file space's projection may take `exec_timeout_ms` (600000), so the window is that plus 30 s. Since GH #1097 the longest call of a round is held to it by a test: `tools/bash` runs as long as a projection (`external_timeout_ms` 600000) and every tool runs a full fan-out of the dispatcher's `max_calls` in one wave (`max_concurrency` 16), so the window outlasts every call by 30 s |
-| `memory_tier` | param | `""` | collector -- the AMBIENT memory leg, and it stays **empty** at this template since 4.4.0: a problem solver asks on purpose. Setting it gives the core a bundle before it has read the question, and pays for it every consult |
+| `memory_leg` | param | `"1"` | collector -- the composite has the memory leg (GH #1658): every consult round waits for the curator's leg, at once an empty one while the tier below is empty |
+| `memory_tier` | param | `""` | curator/push (on the collector until GH #1658) -- the AMBIENT memory leg, and it stays **empty** at this template since 4.4.0: a problem solver asks on purpose. Setting it gives the core a bundle before it has read the question, and pays for it every consult |
 | `memory_form` | param | `"readable"` | collector -- `readable` / `json` / `both` |
 | `interim` | param | `""` | dispatcher -- **off at this template since 4.4.0** ([#539](https://github.com/mmeyerlein/meclaw/issues/539)). On (the shipped default, and what a channel voice keeps) a sentence standing next to a tool bundle leaves on the `answer` lane at once. This core has no channel, and its `answer` lane is the asking voice's advice lane, so such a sentence arrives as an advice nobody gave. Off it does not leave the dispatcher at all, and therefore does not enter this core's own window either -- a sentence nobody could hear was never said. The FINAL answer is untouched |
 | `turn_write` | param | `"0"` | curator/writer -- per-turn episodes, **off at this template since `5.2.0`** (GH #889): the write belongs at the **talky**, and at an unwired core it dead-lettered one message per consult turn. The curator's own default is `"1"` (GH #298) |
 | `tools` | param | `["*"]` | collector -- the tool names this core **declares** it uses (GH #464). Set at this template since `4.3.0`, and set to EVERYTHING on purpose: a reasoning core should reach whatever its surface can, and a list typed here would be a second copy of a catalogue that drifts on the first tool added to the hive. The declarations are asked for on the `schemas` lane and written into the brain as durable `system.tools`. `memory_recall` reaches this list the ordinary way since 5.0.0: `["*"]` asks every answerer the level wired, the member's memory among them ([#552](https://github.com/mmeyerlein/meclaw/issues/552)) |
-| `fold_tools` | param | `"1"` (collector default `"0"`, [#1246](https://github.com/mmeyerlein/meclaw/issues/1246)) | collector -- the core sees its menu folded: one tool per name-prefix family (`file{op, args}`), `help` answered from the collector's menu store, the op's schema in a `bad_request`/`invalid_input` error. The runner works with the `file`/`file_ws` families. `"0"` on the ref marker is the way back. |
+| `fold_tools` | param | `"1"` (policy default `"0"`, [#1246](https://github.com/mmeyerlein/meclaw/issues/1246); at `./curator/policy` since [#1671](https://github.com/mmeyerlein/meclaw/issues/1671)) | curator/policy -- the core sees its menu folded: one tool per name-prefix family (`file{op, args}`), `help` answered from the collector's menu store, the op's schema in a `bad_request`/`invalid_input` error. The runner works with the `file`/`file_ws` families. A target whose catalogue row names `tool_form` `code` gets the code form instead; `code_direct` `["ask_requester"]` keeps the question back a direct call beside `code`. `"0"` on the ref marker (`curator/policy`) is the way back. |
 | `defer_turns` | param | `"0"` (#894) | collector -- a turn that lands in another errand's open tool round opens a round of its own instead of waiting for the next one: this core's session is the conversation that consults it, so a second errand or the asker's `reply_to_consult` would otherwise wait for a round nobody opens and come back under the other errand's `consult_id`. The collector's own default, `"1"`, is the telephone model of a channel voice |
 | `keep_recent`, `compress_at`, `rebuild_to`, `horizon`, `tiers`, `keep_rounds`, `stub_tools_after`, `context_window` | param | the value set of the former role `consult` (GH #892), the rest see [`curator`](../curator/#knobs) | curator/policy -- the window, since `5.2.0` (GH #889). D58 target: the curator has no role any more; the value set stands in `./brain`'s `window_profile` alone, none as knobs of `./curator` |
 | `max_calls` | param | `16` | cogny/dispatcher -- per-answer call budget |
@@ -711,7 +730,7 @@ Now the knob is set where it belongs, and the sub-unit stays a reference to the 
 `collector`:
 
 ```json
-{"op": "instantiate", "template": "cogny@5.16.7", "at": "/cores/deep",
+{"op": "instantiate", "template": "cogny@5.17.0", "at": "/cores/deep",
  "override_params": {"collector/assemble": {"max_iter": 16}}}
 ```
 
@@ -929,6 +948,10 @@ rides on `hop.route`.
 | `in_schemas` | in | somebody asking what THIS core's consult contract looks like: `{"tools": ["consult_cogny", "reply_to_consult"]}` or `["*"]`. **Paired**: see `tool_schemas`. Since 4.4.0 |
 | `tool_schemas` | out | the voices' declarations, `consult_cogny` and `reply_to_consult` (#894), provider-neutral, in the tools hive's own answer shape. Since 4.4.0 |
 | `ask` | out | the core's question back: one text turn `the core asks: <question>`, `hop.consult_id` naming the consultation. Route it to the asker's advice lane, promoting `hop.consult_id` and clearing `col_phase`. Since #894 |
+| `in_export` | in | a demand for the one store this core owns that a member cannot recompute: the wall of `./curator`. It crosses unchanged; the curator writes its wall under its own path, `cogny/curator`, and says `export_done`. No turn, no model. **Paired**: see `export_done`. Since #1659 |
+| `in_import` | in | one curator's wall, for a core that is already running: `hop.import_hive` `cogny/curator`, `hop.import_from` the run. ONE message for the whole wall, read out of the curator's own fence, only into an empty wall (`templates/curator/README.md` § The wall travels). **Paired**: see `dump`. Since #1659 |
+| `export_done` | out | the curator wrote its wall itself and says where: `hop.seed_dir` (relative to the fence its ledger declares), `hop.export_hive` (`cogny/curator`), `hop.export_of`, `hop.rows_written`. Carried out unchanged. Since #1659 |
+| `dump` | out | the receipt of one applied import (`hop.rows_written` the new rows, `hop.export_final` `"1"`). A refused import (`wall_not_empty`, `import_failed`) and a refused export (`export_write_failed`) leave on `error`, recognised by `hop.port_run`, with `hop.reject_reason` and `hop.export_hive` `cogny/curator`. Drain it with a PLAIN `hop.route == 'dump'` test. Since #1659 |
 
 **The door in the wall (`in_pack`, GH #458) moved to `curator`** with `5.2.0`
 ([#889](https://github.com/mmeyerlein/meclaw/issues/889)): the pack enters `./curator`, which

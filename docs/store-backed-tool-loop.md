@@ -463,7 +463,7 @@ rebuild the thread only after winning it. Count the rounds on the edge that re-e
 Validate the worked example without external credentials:
 
 ```bash
-cargo run --bin meclaw -- --root ./examples/telegram-research --validate
+cargo run --bin meclaw -- --root ./examples/telegram-research --templates ./templates --validate
 ```
 
 Running the live example additionally requires the Telegram, LLM, and search credentials

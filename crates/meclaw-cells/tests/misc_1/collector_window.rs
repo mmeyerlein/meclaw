@@ -470,7 +470,7 @@ fn the_gate_waits_for_every_declared_leg_and_only_for_those() {
 
 #[test]
 fn a_configured_memory_leg_is_waited_for() {
-    let over = [("memory_tier", "0")];
+    let over = [("memory_leg", "1")];
     let rows = serde_json::json!([leg_window_row(serde_json::json!([]))]);
     let out = emit_with(&over, reply_doc("collect", "bundle", 1, rows));
     assert!(
@@ -562,8 +562,9 @@ fn the_brain_is_handed_one_assembled_context_over_one_route() {
 /// channel itself is pinned.
 #[test]
 fn the_memory_bundle_enters_through_the_collector_and_verbatim() {
-    let over = [("memory_tier", "0")];
-    // A turn with the memory leg on asks exactly once, next to the write.
+    let over = [("memory_leg", "1")];
+    // A turn with the memory leg on asks nothing (GH #1658): the curator asks
+    // the memory when the round opens, so the write leaves alone.
     let out = emit_with(
         &over,
         lane_doc(
@@ -571,16 +572,10 @@ fn the_memory_bundle_enters_through_the_collector_and_verbatim() {
             serde_json::json!([{"origin": "user", "type": "text", "text": "what do you know?"}]),
         ),
     );
-    assert_eq!(out.len(), 2);
-    let ask = out
-        .iter()
-        .find(|m| m["header"]["route"] == "recall")
-        .expect("a recall request per turn");
-    assert_eq!(ask["header"]["memory_tier"], "0");
-    assert_eq!(ask["header"]["recall_query"], "what do you know?");
-    assert_eq!(
-        ask["header"]["turn_id"], out[0]["header"]["turn_id"],
-        "the bundle has to find its way back to THIS turn"
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(
+        out.iter().all(|m| m["header"]["route"] != "recall"),
+        "no recall request from the collector: {out:?}"
     );
 
     // The bundle arrives on its own lane and becomes a leg.
@@ -624,7 +619,7 @@ fn the_memory_bundle_enters_through_the_collector_and_verbatim() {
 
     // The machine-readable half is a configuration choice, not a second render.
     let out = emit_with(
-        &[("memory_tier", "0"), ("memory_form", "json")],
+        &[("memory_leg", "1"), ("memory_form", "json")],
         reply_doc("collect", "bundle", 2, rows),
     );
     let msgs = out[0]["messages"].as_array().expect("messages");
@@ -657,7 +652,7 @@ fn the_memory_bundle_enters_through_the_collector_and_verbatim() {
 /// Two rounds, and the second one is the test.
 #[test]
 fn a_recall_that_found_nothing_overwrites_the_bundle_of_the_turn_before() {
-    let over = [("memory_tier", "0")];
+    let over = [("memory_leg", "1")];
     let window = leg_window_row(serde_json::json!([{"role": "user", "text": "and my editor?"}]));
     let leg = |payload: serde_json::Value| {
         serde_json::json!({"turn_id": "t1", "iter": 0, "role": "leg-memory",
@@ -751,7 +746,7 @@ fn a_recall_that_found_nothing_overwrites_the_bundle_of_the_turn_before() {
 /// green with and without the repair, the same lesson as GH #259.
 #[test]
 fn a_json_key_the_next_turn_does_not_name_is_revoked_with_the_bundle() {
-    let over = [("memory_tier", "0"), ("memory_form", "json")];
+    let over = [("memory_leg", "1"), ("memory_form", "json")];
     let window = leg_window_row(serde_json::json!([{"role": "user", "text": "and my editor?"}]));
     let leg = |payload: serde_json::Value| {
         serde_json::json!({"turn_id": "t1", "iter": 0, "role": "leg-memory",
@@ -817,7 +812,7 @@ fn a_json_key_the_next_turn_does_not_name_is_revoked_with_the_bundle() {
 /// subtree as before.
 #[test]
 fn under_both_forms_one_marker_covers_the_whole_memory_subtree() {
-    let over = [("memory_tier", "0"), ("memory_form", "both")];
+    let over = [("memory_leg", "1"), ("memory_form", "both")];
     let window = leg_window_row(serde_json::json!([{"role": "user", "text": "and my editor?"}]));
     let leg = |payload: serde_json::Value| {
         serde_json::json!({"turn_id": "t1", "iter": 0, "role": "leg-memory",
@@ -895,7 +890,7 @@ fn under_both_forms_one_marker_covers_the_whole_memory_subtree() {
 /// brain, `system.instructions` and `system.handover` included.
 #[test]
 fn the_marker_sits_on_the_memory_node_and_on_nothing_else() {
-    let over = [("memory_tier", "0"), ("memory_form", "both")];
+    let over = [("memory_leg", "1"), ("memory_form", "both")];
     let rows = serde_json::json!([
         leg_window_row(serde_json::json!([{"role": "user", "text": "and my editor?",
                                 "consult_id": "c1"}])),
@@ -945,7 +940,7 @@ fn the_marker_sits_on_the_memory_node_and_on_nothing_else() {
 #[test]
 fn a_bundle_that_found_nothing_revokes_under_every_form() {
     for form in ["readable", "json", "both"] {
-        let over = [("memory_tier", "0"), ("memory_form", form)];
+        let over = [("memory_leg", "1"), ("memory_form", form)];
         let rows = serde_json::json!([
             leg_window_row(serde_json::json!([{"role": "user", "text": "and my editor?"}])),
             {"turn_id": "t1", "iter": 0, "role": "leg-memory", "fired": 0,
@@ -973,7 +968,7 @@ fn a_bundle_that_found_nothing_revokes_under_every_form() {
 /// a literal — and a bundle that names the marker cannot even be considered.
 #[test]
 fn a_bundle_key_cannot_overwrite_the_marker() {
-    let over = [("memory_tier", "0"), ("memory_form", "json")];
+    let over = [("memory_leg", "1"), ("memory_form", "json")];
     let rows = serde_json::json!([
         leg_window_row(serde_json::json!([{"role": "user", "text": "and my editor?"}])),
         {"turn_id": "t1", "iter": 0, "role": "leg-memory", "fired": 0,
@@ -2196,31 +2191,26 @@ fn every_round_row_carries_its_write_time() {
 // fan-in a memory result joins like any other tool result.
 
 #[test]
-fn the_ambient_ask_names_no_window_and_says_so() {
+fn the_collector_sends_no_ambient_ask_any_more() {
     // The P15 finding was that the recall cell has understood
     // recall_window_from/_to for a long time and nobody ever DERIVES one. The
     // producer is the MODEL, and since GH #552 it names them to the memory hive
     // directly (`memory-hive/tool`), not to this cell. What is left here is the
-    // ambient leg, which asks no window at all -- and it still carries both keys,
-    // empty rather than absent, because a missing hop key makes the promoting CEL
-    // modifier fail and a failed modifier skips the edge.
+    // ambient leg -- and since GH #1658 the curator asks it (`own_ask`, both
+    // window keys empty rather than absent, pinned in
+    // `the_ask_carries_the_persons_words_and_its_own_keys`). The collector
+    // sends no ambient request at all, and so no correlation key either.
     let out = emit_with(
-        &[("memory_tier", "0")],
+        &[("memory_leg", "1")],
         lane_doc(
             "in_turn",
             serde_json::json!([{"origin": "user", "type": "text", "text": "hello"}]),
         ),
     );
-    let ask = out
-        .iter()
-        .find(|m| m["header"]["route"] == "recall")
-        .expect("the ambient request");
-    assert_eq!(ask["header"]["recall_window_from"], "");
-    assert_eq!(ask["header"]["recall_window_to"], "");
     assert!(
-        ask["header"]["memory_call_id"].is_null(),
-        "the port has ONE meaning again: no call asked for this, and no \
-         correlation key rides along to say a call might have: {ask:#?}"
+        out.iter()
+            .all(|m| m["header"]["route"] != "recall" && m["header"]["memory_call_id"].is_null()),
+        "no ambient request and no correlation key leave the collector: {out:#?}"
     );
 }
 
@@ -2685,10 +2675,13 @@ fn an_advice_event_is_assembled_like_a_turn_and_keeps_its_correlation() {
     assert_eq!(opened[0]["header"]["turn_id"], prov);
 }
 
+/// OR-w3.anstoss.1 (GH #1658): an advice round is keyed by the collector
+/// itself and was never opened at the curator -- it waits for no memory leg
+/// and asks none, even where the composite has the leg.
 #[test]
-fn an_advice_event_fires_the_memory_leg_like_any_other_turn() {
+fn an_advice_event_opens_its_round_without_the_memory_leg() {
     let out = emit_with(
-        &[("memory_tier", "1")],
+        &[("memory_leg", "1")],
         lane_with(
             "in_advice",
             serde_json::json!({}),
@@ -2701,20 +2694,19 @@ fn an_advice_event_fires_the_memory_leg_like_any_other_turn() {
         1,
         "stage A asks for the departure and nothing else"
     );
-    // GH #728: the leg leaves with the round, under the round's key -- which is
-    // only known once the departure came back.
+    // GH #728: the round's key is only known once the departure came back.
     let opened = emit_with(
-        &[("memory_tier", "1")],
+        &[("memory_leg", "1")],
         advice_looked(
             &out[0],
             serde_json::json!([{"turn_id": "chat#1", "deadline_ms": 9_999_999_999_999_i64}]),
         ),
     );
-    assert_eq!(opened.len(), 2, "the gate waits for the leg it configured");
-    assert_eq!(opened[1]["header"]["route"], "recall");
-    assert_eq!(
-        opened[1]["header"]["turn_id"], opened[0]["header"]["turn_id"],
-        "the leg parks on the round it belongs to"
+    assert_eq!(opened.len(), 1, "the round opens, nothing else: {opened:?}");
+    assert_eq!(opened[0]["header"]["phase"], "turn-open");
+    assert!(
+        opened.iter().all(|m| m["header"]["route"] != "recall"),
+        "no recall for an advice round: {opened:?}"
     );
 }
 

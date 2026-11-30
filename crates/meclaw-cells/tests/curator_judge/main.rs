@@ -7,6 +7,7 @@ pub mod curator_hive;
 pub mod curator_live;
 #[path = "../support/curator_target.rs"]
 pub mod curator_target;
+pub mod gh1657_a_topic_for_deciders_reaches_every_decider_view;
 pub mod gh_d58_judge_a_domain_fills_its_leaf_of_the_targets_section;
 pub mod gh_d58_judge_a_partial_turn_reads_across_sessions;
 pub mod gh_d58_judge_a_second_composition_orders_a_view_under_another_name;

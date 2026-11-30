@@ -9,6 +9,12 @@ pub mod curator_lead;
 pub mod curator_moveout;
 #[path = "../support/curator_target.rs"]
 pub mod curator_target;
+pub mod gh1671_a_code_target_gets_its_own_form;
+pub mod gh1671_a_reply_to_a_consult_stays_a_direct_call;
+pub mod gh1671_the_curator_builds_the_form;
+pub mod gh1671_the_policy_folds_what_the_collector_folded;
+pub mod gh1672_a_code_call_is_a_feed;
+pub mod gh1672_the_round_and_the_message_keep_their_bounds;
 pub mod gh_d54g_ack_lead;
 pub mod gh_d54s_bruecke_a_failed_bridge_tries_its_fallback;
 pub mod gh_d583_schnell_facts_land_on_top;

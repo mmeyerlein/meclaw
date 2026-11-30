@@ -55,8 +55,16 @@
           "because": "a `history_*` tool call of the model this hive serves (GH #893), in the dispatcher's shape: one `tool_call` turn with the arguments as its text, `hop.tool_call_id`, `hop.tool_name`, and the round's context (`session_id`, `turn_id`). Answered by exactly one `tool_result` out of this hive's own ledger. The round's `context.audience_set` is required (GH #925): without it the answer is the refusal `missing_audience` and nothing is read; with it the tools see only rows whose audience holds the round (or names `*`), and a row that does not pass leaves no hit, id, count or gap"
         },
         {
-          "route": "in_recall_ask",
-          "because": "the collector's per-turn memory ask (its route `recall`, GH #895): the hop keys `phase`, `turn_id`, `session_id`, `iter`, `recall_query`, `memory_tier`, `recall_window_from`, `recall_window_to` and the person's words as `messages[]`. Answered by exactly one `recall` with the same keys and a question built from the wall; with `recall_push` \"0\" the ask as it came. It is never held back: the collector's fan-in waits for its bundle"
+          "route": "in_code_call",
+          "because": "GH #1670 (R-78-3): the model's `code` call, for `./policy`, drawn by the parent from its dispatcher on `hop.tool_name` `code`, in the dispatcher's shape: one `tool_call` turn with the arguments as its text, `hop.tool_call_id` the call's id, `hop.tool_name` `code`, the round's context (`session_id`, `turn_id`, `audience_set`). Its inner calls leave on `tool`, marked with this id; its answer is one `tool_result` under the call id. The script itself runs only when `./policy` takes the lane"
+        },
+        {
+          "route": "in_code_result",
+          "because": "GH #1670: the result of one inner call of a `code` call, back by its mark (`context.code_mark`, the id of the `code` call) for `./policy`, never to the collector: an inner `history_*` call's from `./history`, every other's through the parent's edge from the composite's tools (`in_tool` with the mark), `hop.tool_call_id`, `hop.tool_name` and `hop.error_code` as delivered"
+        },
+        {
+          "route": "in_round_open",
+          "because": "GH #1658 (R-39-5, A4): a round opens -- the turn the collector is given, drawn beside the edge that gives it (in talky out of `./session-keeper`): hop `session_id`, `turn_id`, the turn's `messages[]`. `./policy` hands it to `./push` (route `push_open`) with the wall's three values and `recall_held_since` (since when the window it built last holds the session raw; empty without one), and `./push` builds the ask's keys itself and asks the memory on `recall` -- with its knob `memory_tier` set; \"\" asks nothing and answers the round at once with an empty leg on `bundle`. Every round this lane opens gets exactly one leg. Runs beside the route's verdict, never waits for it"
         },
         {
           "route": "in_gap_bundle",
@@ -133,6 +141,14 @@
         {
           "route": "in_delegation_cancel",
           "because": "d54s (GH #1587): a delegation of a running session was superseded (the voice's `delegation_cancel`), for `./policy`: `hop.delegation_id` the superseded one, `hop.superseded_by`, `hop.operation_id`; `hop.live` or `context.live` the handle of the session (the composition sets it), else `hop.session_id`. The parked row of that delegation gets `cancelled {superseded_by, operation_id, at}` by compare-and-set and the mark `delegation_cancelled`; a round of it from iteration 1 on sends no call and no fact (mark `turn_parked` with `reason` \"cancelled\"), and its wall gets one `outcome` row `superseded` naming the tools that already ran. Without such a row nothing happens. A call already at the provider still delivers its tool calls"
+        },
+        {
+          "route": "in_export",
+          "because": "write this curator's ledger OUT as a seed set (GH #1659): `hop.export_to` names the run's directory, relative to the fence `./ledger` declares in `params.transfer.base_path`. The ledger writes `<dir>/<parent>/<curator>/seed/<table>.jsonl` for every table of the walk and `export_final.json` last, and the hive says `export_done`. No turn: no model, no window, no row on the wall about it"
+        },
+        {
+          "route": "in_import",
+          "because": "take such a seed set back IN (GH #1659): `hop.import_from` names the run's directory; every part is parsed before the first row lands and the whole walk is applied in ONE transaction, `seq`, hashes and times as they came, the full-text index of `blocks` kept by the ledger's triggers. Answered on `dump`, a refusal on `reject`. Only into an EMPTY wall: a wall that already holds rows refuses with `hop.reject_reason` `wall_not_empty` and writes nothing, so the same document sent twice changes nothing. `audience_set` travels as data, and a round reads its imported past by the subset rule it reads its own by"
         }
       ],
       "emits": [
@@ -178,11 +194,19 @@
         },
         {
           "route": "tool_result",
-          "because": "the answer to one `in_history_call`: one `tool_result` turn under the call id, its text a JSON object, `hop.tool_call_id`, `hop.tool_name` and `hop.error_code` (empty, or the refusal the text names too). The context of the call rides on, so the parent's edge hands it to its collector's `in_tool` like any tool result. A call whose round declares no audience is answered with `hop.error_code` `missing_audience` (GH #925)"
+          "because": "the answer to one `in_history_call` or (GH #1670) one `in_code_call`: one `tool_result` turn under the call id, its text a JSON object, `hop.tool_call_id`, `hop.tool_name` and `hop.error_code` (empty, or the refusal the text names too). The context of the call rides on, so the parent's edge hands it to its collector's `in_tool` like any tool result. A call whose round declares no audience is answered with `hop.error_code` `missing_audience` (GH #925)"
+        },
+        {
+          "route": "tool",
+          "because": "GH #1670 (R-78-3): one inner call of a `code` call, in the dispatcher's shape (one `tool_call` turn, the arguments as JSON text), `hop.tool_name` the flat name of the operation (nothing unfolds it), `hop.tool_call_id` its own id, `hop.code_mark` the id of the `code` call. The parent's edge moves the mark into `context.code_mark` and hands the call to its tools like a dispatcher's, so the composite stamps it as itself; the round's context (`session_id`, `turn_id`, `audience_set`) rides on. An inner `history_*` call stays in this hive (`./policy -> ./history`)"
         },
         {
           "route": "recall",
-          "because": "a memory ask: the collector's, with its hop keys unchanged and the question built here, or a gap's own, with the same keys, the gap as its question and `gap_ask`, which the parent's edge lifts into context so the answer comes back on `in_gap_bundle`"
+          "because": "a memory ask: the one of a round that opens (`in_round_open`, GH #1658), its keys and its question built here, or a gap's own, with the same keys, the gap as its question and `gap_ask`, which the parent's edge lifts into context so the answer comes back on `in_gap_bundle`"
+        },
+        {
+          "route": "bundle",
+          "because": "GH #1658 (R-39-5): the leg of a round this curator does not ask the memory for (`push.memory_tier` \"\"), at once: hop `turn_id` (the round keyed as the collector keys it) and `session_id`, an empty body. The parent's edge hands it to its collector's `in_bundle`, so a fan-in that gathers the memory leg never waits for a recall nobody asked"
         },
         {
           "route": "stats",
@@ -210,7 +234,7 @@
         },
         {
           "route": "reject",
-          "because": "one item of a checked section that failed (GH #1079): `hop.reject_reason` `quote_missing` (the field is absent or holds no words) or `quote_not_in_source`, `hop.section`, `hop.field` (the first that failed), `hop.session_id`, `hop.turn_id`, `hop.episode_turn_id`, `messages: []` -- never the item's words, so a drain counts refusals by class and files no claim. A talky hands it to its `error` drain"
+          "because": "one item of a checked section that failed (GH #1079): `hop.reject_reason` `quote_missing` (the field is absent or holds no words) or `quote_not_in_source`, `hop.section`, `hop.field` (the first that failed), `hop.session_id`, `hop.turn_id`, `hop.episode_turn_id`, `messages: []` -- never the item's words, so a drain counts refusals by class and files no claim. A talky hands it to its `error` drain. Since GH #1659 also a transfer `./ledger` refused, from `./porter`: `hop.reject_reason` `export_write_failed`, `import_failed` or `wall_not_empty`, `hop.export_hive` the curator's path, `hop.port_run` beside it (the mark a composite tells this refusal by and hands it straight to its `error` exit, never through its errors cell), the store's own code on `hop.store_error` and the refused op on `hop.store_operation`; nothing was written."
         },
         {
           "route": "view",
@@ -251,6 +275,14 @@
         {
           "route": "params_refused",
           "because": "the cell named by `hop.subscriber` of an `in_params` update refused it whole: `hop.refused_subscriber` is its path, `hop.error_code` the code and the body the detail (GH #1353)"
+        },
+        {
+          "route": "export_done",
+          "because": "the ledger has written itself out completely (GH #1659): `hop.export_hive` names the curator (its path under the level that holds it), `hop.seed_dir` the directory relative to the fence, `hop.export_of` the tables and `hop.rows_written` the rows"
+        },
+        {
+          "route": "dump",
+          "because": "the receipt of one applied import (GH #1659): `hop.export_of` the tables, `hop.rows_written` the rows that were NEW, `hop.export_final` '1'. Drain it with a plain `hop.route == 'dump'` edge"
         }
       ]
     },
@@ -280,6 +312,124 @@
           "from": ".",
           "to": "./history",
           "condition": "has(hop.route) && (hop.route == 'in_history_call' || hop.route == 'in_view_ask' || hop.route == 'in_part' || hop.route == 'in_seed_ask' || hop.route == 'in_seed_line' || hop.route == 'in_live_end')"
+        },
+        {
+          "from": ".",
+          "to": "./policy",
+          "condition": "has(hop.route) && (hop.route == 'in_code_call' || hop.route == 'in_code_result')"
+        },
+        {
+          "from": "./policy",
+          "to": "./history",
+          "condition": "has(hop.route) && hop.route == 'tool' && has(hop.code_mark) && hop.code_mark != '' && has(hop.tool_name) && hop.tool_name.startsWith('history_')",
+          "modifier": {
+            "set_hop": {
+              "route": "'in_history_call'"
+            },
+            "set_context": {
+              "code_mark": "hop.code_mark"
+            },
+            "delete_hop": [
+              "code_mark"
+            ]
+          }
+        },
+        {
+          "from": "./history",
+          "to": "./policy",
+          "condition": "has(hop.route) && hop.route == 'tool_result' && has(context.code_mark) && context.code_mark != ''",
+          "modifier": {
+            "set_hop": {
+              "route": "'in_code_result'"
+            }
+          }
+        },
+        {
+          "from": "./policy",
+          "to": "./intake",
+          "condition": "has(hop.route) && hop.route == 'tool' && has(hop.code_mark) && hop.code_mark != ''",
+          "modifier": {
+            "set_hop": {
+              "route": "'in_inner'"
+            }
+          }
+        },
+        {
+          "from": "./policy",
+          "to": "./policy",
+          "condition": "has(hop.route) && hop.route == 'code_more' && has(hop.code_mark) && hop.code_mark != ''"
+        },
+        {
+          "from": "./policy",
+          "to": "./intake",
+          "condition": "has(hop.route) && hop.route == 'inner_row' && has(hop.code_mark) && hop.code_mark != ''",
+          "modifier": {
+            "set_hop": {
+              "route": "'in_inner'"
+            }
+          }
+        },
+        {
+          "from": "./history",
+          "to": "./intake",
+          "condition": "has(hop.route) && hop.route == 'tool_result' && has(context.code_mark) && context.code_mark != ''",
+          "modifier": {
+            "set_hop": {
+              "route": "'in_inner'"
+            }
+          }
+        },
+        {
+          "from": ".",
+          "to": "./intake",
+          "condition": "has(hop.route) && hop.route == 'in_code_result' && has(context.code_mark) && context.code_mark != ''",
+          "modifier": {
+            "set_hop": {
+              "route": "'in_inner'"
+            }
+          }
+        },
+        {
+          "from": "./policy",
+          "to": ".",
+          "condition": "has(hop.route) && hop.route == 'tool' && !(has(hop.tool_name) && hop.tool_name.startsWith('history_'))",
+          "modifier": {
+            "delete_context": [
+              "cur_origin",
+              "cur_phase",
+              "cur_call",
+              "cur_reason",
+              "cur_close",
+              "curator_call",
+              "call_kind",
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
+            ]
+          }
+        },
+        {
+          "from": "./policy",
+          "to": ".",
+          "condition": "has(hop.route) && hop.route == 'tool_result'",
+          "modifier": {
+            "delete_context": [
+              "cur_origin",
+              "cur_phase",
+              "cur_call",
+              "cur_reason",
+              "cur_close",
+              "curator_call",
+              "call_kind",
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
+            ]
+          }
         },
         {
           "from": "./intake",
@@ -420,7 +570,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -437,7 +591,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -454,14 +612,18 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
         {
           "from": "./history",
           "to": ".",
-          "condition": "has(hop.route) && (hop.route == 'tool_result' || hop.route == 'view')",
+          "condition": "has(hop.route) && (hop.route == 'tool_result' || hop.route == 'view') && !(hop.route == 'tool_result' && has(context.code_mark) && context.code_mark != '')",
           "modifier": {
             "delete_context": [
               "cur_origin",
@@ -471,7 +633,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -491,7 +657,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -508,7 +678,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -525,7 +699,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -545,14 +723,18 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
         {
           "from": ".",
           "to": "./policy",
-          "condition": "has(hop.route) && (hop.route == 'in_recall_ask' || (hop.route == 'in_section' && has(hop.section) && hop.section == 'gap'))"
+          "condition": "has(hop.route) && (hop.route == 'in_round_open' || (hop.route == 'in_section' && has(hop.section) && hop.section == 'gap'))"
         },
         {
           "from": ".",
@@ -562,7 +744,7 @@
         {
           "from": "./policy",
           "to": "./push",
-          "condition": "has(hop.route) && (hop.route == 'push_ask' || hop.route == 'push_gap')",
+          "condition": "has(hop.route) && (hop.route == 'push_open' || hop.route == 'push_gap')",
           "modifier": {
             "delete_context": [
               "cur_origin",
@@ -604,7 +786,7 @@
         {
           "from": "./push",
           "to": ".",
-          "condition": "has(hop.route) && (hop.route == 'recall' || hop.route == 'sidecar')",
+          "condition": "has(hop.route) && (hop.route == 'recall' || hop.route == 'bundle' || hop.route == 'sidecar')",
           "modifier": {
             "delete_context": [
               "cur_origin",
@@ -614,7 +796,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -697,7 +883,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -717,7 +907,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -767,7 +961,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -784,7 +982,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -824,7 +1026,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -841,7 +1047,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -861,7 +1071,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -881,7 +1095,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -911,7 +1129,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -928,7 +1150,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -945,7 +1171,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -967,7 +1197,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -984,7 +1218,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -1001,7 +1239,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -1051,7 +1293,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -1071,7 +1317,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -1091,7 +1341,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -1111,7 +1365,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -1131,7 +1389,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -1151,7 +1413,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -1171,7 +1437,11 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
             ]
           }
         },
@@ -1191,7 +1461,72 @@
               "cur_close",
               "curator_call",
               "call_kind",
-              "interim"
+              "interim",
+              "code_mark",
+              "port_from",
+              "port_phase",
+              "port_run"
+            ]
+          }
+        },
+        {
+          "from": ".",
+          "to": "./porter",
+          "condition": "has(hop.route) && hop.route == 'in_export'",
+          "modifier": {
+            "set_context": {
+              "port_phase": "'export'"
+            }
+          }
+        },
+        {
+          "from": ".",
+          "to": "./porter",
+          "condition": "has(hop.route) && hop.route == 'in_import'",
+          "modifier": {
+            "set_context": {
+              "port_phase": "'import'"
+            }
+          }
+        },
+        {
+          "from": "./porter",
+          "to": "./ledger",
+          "condition": "has(hop.route) && hop.route == 'pstore'"
+        },
+        {
+          "from": "./porter",
+          "to": "./ledger",
+          "condition": "has(hop.route) && hop.route == 'pprobe'",
+          "modifier": {
+            "set_context": {
+              "cur_origin": "'curator-porter'",
+              "port_phase": "hop.phase",
+              "port_from": "hop.import_from",
+              "port_run": "hop.port_run"
+            }
+          }
+        },
+        {
+          "from": "./ledger",
+          "to": "./porter",
+          "condition": "has(context.cur_origin) && context.cur_origin == 'curator-porter'"
+        },
+        {
+          "from": "./porter",
+          "to": ".",
+          "condition": "has(hop.route) && (hop.route == 'export_done' || hop.route == 'dump' || hop.route == 'reject')",
+          "modifier": {
+            "delete_context": [
+              "port_phase",
+              "port_run",
+              "port_from",
+              "cur_origin",
+              "cur_call",
+              "cur_close",
+              "cur_phase",
+              "cur_reason",
+              "code_mark"
             ]
           }
         }
@@ -1201,8 +1536,8 @@
   "description": {
     "purpose": "Scope marker of the curator hive: the window of ONE model and the ledger of every call it got, by the policy of the model's role. THE HIVE IS THE ADDRESS -- everything from outside is sent to the hive path and the hive hands it on.",
     "use_when": "One per model whose window has to be owned: in front of a conversation brain, wired between the context collector and the `llm` cell. Nothing in the contract assumes a conversation -- any `llm` cell can sit behind it.",
-    "not_in_scope": "No retrieval of its own (memory answers; `./push` only builds the question) and no tool fan-out -- the one tool family it serves is its own wall (`history_*`, GH #893) -- no persona of its own. It keeps what the model saw and decides what it sees next; what is worth remembering is the memory's business.",
-    "contract_in": "Thirty lanes on `hop.route`: in_curate, in_slots, in_llm, in_pack, in_close, in_model, in_section, in_answer_check, in_pin, in_schemas, in_history_call, in_recall_ask, in_gap_bundle, in_renewed, in_stats, in_catalog, in_limits_row, in_candidate, in_note, in_read, in_sealed, in_view_ask, in_part, in_seed_ask, in_seed_line, in_live_end, in_delta_stamp, in_lead, in_feed, in_delegation_cancel.",
-    "contract_out": "Twenty-six routes on `hop.route`, leaving through the hive path: model_call, errand, turn_write, write, closed, pack_ack, model_refused, sidecar, answer_check, tool_schemas, tool_result, recall, stats, candidate_ack, thing_seen, read, credential_request, reject, view, seed, note_receipt, live_facts, live_feed, propose, lead_ask, lead_note."
+    "not_in_scope": "No retrieval of its own (memory answers; `./push` only builds the question) and no tool fan-out -- the tool families it serves are its own wall (`history_*`, GH #893) and `code` (GH #1670), whose inner calls leave marked to the parent's tools -- no persona of its own. It keeps what the model saw and decides what it sees next; what is worth remembering is the memory's business.",
+    "contract_in": "Thirty-four lanes on `hop.route`: in_curate, in_slots, in_llm, in_pack, in_close, in_model, in_section, in_answer_check, in_pin, in_schemas, in_history_call, in_code_call, in_code_result, in_round_open, in_gap_bundle, in_renewed, in_stats, in_catalog, in_limits_row, in_candidate, in_note, in_read, in_sealed, in_view_ask, in_part, in_seed_ask, in_seed_line, in_live_end, in_delta_stamp, in_lead, in_feed, in_delegation_cancel, in_export, in_import.",
+    "contract_out": "Twenty-eight routes on `hop.route`, leaving through the hive path: model_call, errand, turn_write, write, closed, pack_ack, model_refused, sidecar, answer_check, tool_schemas, tool_result, tool, recall, bundle, stats, candidate_ack, thing_seen, read, credential_request, reject, view, seed, note_receipt, live_facts, live_feed, propose, lead_ask, lead_note."
   }
 }

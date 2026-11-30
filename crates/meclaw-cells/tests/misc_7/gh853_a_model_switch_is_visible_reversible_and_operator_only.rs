@@ -123,6 +123,7 @@ async fn overlay_keys(db: &mut DbConn) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_params_only_switch_reaches_the_second_endpoint_and_reset_brings_back_the_first() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let one = MockOpenAI::start(vec![
         canned_chat_completion("from one", "stop"),
         canned_chat_completion("from one again", "stop"),
@@ -241,6 +242,7 @@ async fn an_overlay_survives_a_respawn_until_it_is_reset() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_turn_carrying_params_model_changes_nothing() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let mock = MockOpenAI::start(vec![
         canned_chat_completion("a", "stop"),
         canned_chat_completion("b", "stop"),
@@ -417,10 +419,11 @@ async fn wire_dialect_switches_at_run_time() {
 
 #[test]
 fn the_package_keys_are_the_contract() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     // L2a pushes against exactly these names (plans: R-SN-7). A change here is
     // a change of that contract, not a refactoring.
     assert_eq!(
-        MODEL_PACKAGE_KEYS,
+        &MODEL_PACKAGE_KEYS[..],
         &[
             "model",
             "base_url",
@@ -473,6 +476,9 @@ fn the_package_keys_are_the_contract() {
             // GH #1558: the decider's calibration curves travel with the
             // model -- a contract change, made on purpose.
             "decision_calibration",
+            // GH #1665: the form the model writes its tool calls in -- a
+            // contract change, made on purpose.
+            "tool_form",
         ]
     );
     // Every package key is a known, run-time-mutable param.

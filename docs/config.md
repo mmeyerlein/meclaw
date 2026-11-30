@@ -383,6 +383,18 @@ Since GH #612 `ports` seals delivery too, not only wiring: a message from outsid
 
 A port is the name of a lane and never the address of a cell (`meclaw-overview.md` § The hive boundary). `ports: []` and a `contract` are the two halves of one target shape, and every hive is meant to arrive there: the address is the hive path, the lane is the port, and the inside is nobody's business. Which shipped hives are already there, which are mid-migration and which have not started is listed in `meclaw-overview.md` § Current state and migration. A hive with no `ports` key has not started, which is the unsealed state and no exemption from the rule.
 
+### Schema file of the model package
+
+Which `params` of an `llm` cell belong to the model package, and which keys its package line carries, is not stated in Rust but in a schema file of the registry that pushes the packages: `templates/llm-registry/package-schema.json` (GH #1678). Its format is a JSON object with exactly three keys:
+
+| Key | Meaning |
+|---|---|
+| `schema` | the format tag, today `"llm-package-keys/1"` |
+| `model_package_keys` | the package keys (`MODEL_PACKAGE_KEYS`): they take effect only from a params-only message, a turn that names or resets one is not applied (`docs/cell-types.md` § `llm`) |
+| `package_line_keys` | the keys of the package line's `package` slot (`PACKAGE_LINE_KEYS`), in the form the line always had; a key the line knows no form of its own for carries the param's value as the params serialize it (`null` when unset) |
+
+The core reads the file once at start from the colony's template tree (`--templates`, without the flag `<root>/templates`), under `llm-registry/package-schema.json`; a new field therefore needs no new build. A file it does not take is a hard start error with the code `llm_package_schema_invalid` that names the file, in a colony without an `llm` cell too. When the file is missing, a colony without an `llm` cell starts as before; a colony with one does not start: every `llm` cell is refused with `llm_package_schema_missing` and the path looked for, at boot, in `--validate`, and for an `llm` cell a mutation grows later. A start has no empty or built-in list as a silent stand-in. Taken is only: an object with exactly the three keys, the named format tag, every list non-empty and without duplicates, every entry a param the `llm` cell knows and a params-only message may set, and every list with the keys the core reads itself: `model_package_keys` at least `model`, `provider`, `credential_ref` and `tool_form`, `package_line_keys` at least `model`, `provider` and `tool_form`; when one is missing, the error names the list and the key. An unknown param or an immutable one (`api_key`, the credential and gate keys) is refused. The run-time boundary therefore stays as strict as before: an update naming an unknown key is refused with the same message (`params update rejected: unknown param '<key>'`) and the same `error_code`. A new field of the package is a line in this file, not Rust; a param the cell does not know yet still needs its place in the params.
+
 ### `contract`
 
 The `contract` keys are organized by enforcement level. Not all of them are substrate-enforced today.

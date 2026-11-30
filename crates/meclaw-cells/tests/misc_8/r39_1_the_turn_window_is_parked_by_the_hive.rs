@@ -578,19 +578,17 @@ fn crossed(
 const ROUND: &str = "chat_raw_1790731886237";
 const RAW: &str = "chat~raw~1790731886237";
 
-fn both_halves_meet_through(config: &str, asker: &str) {
+fn both_halves_meet_through(config: &str, asker: &str, ask_extra: serde_json::Value) {
     let edges = shipped_edges(config);
     let round_ctx = serde_json::json!({"session_id": SESSION, "turn_id": RAW,
                                        "channel": CHANNEL, "audience_set": AUDIENCE});
     // The ask: the collector's `recall` head carries the round on the hop.
-    let ask = crossed(
-        &edges,
-        asker,
-        "./memory-hive",
-        &round_ctx,
-        &serde_json::json!({"route": "recall", "turn_id": ROUND, "memory_tier": "1",
-                            "recall_query": "what about my daughter?"}),
-    );
+    let mut ask_hop = serde_json::json!({"route": "recall", "turn_id": ROUND, "memory_tier": "1",
+                                         "recall_query": "what about my daughter?"});
+    for (k, v) in obj(&ask_extra) {
+        ask_hop[k.as_str()] = v;
+    }
+    let ask = crossed(&edges, asker, "./memory-hive", &round_ctx, &ask_hop);
     // The answer's `memory` section: the splitter stamps the round on its hop.
     let block = crossed(
         &edges,
@@ -635,10 +633,20 @@ fn both_halves_meet_through(config: &str, asker: &str) {
 
 #[test]
 fn the_member_edges_key_ask_and_block_of_one_turn_alike() {
-    both_halves_meet_through("../../templates/member/config.json", "./assistants");
+    both_halves_meet_through(
+        "../../templates/member/config.json",
+        "./assistants",
+        serde_json::json!({}),
+    );
 }
 
 #[test]
 fn the_simple_agent_edges_key_ask_and_block_of_one_turn_alike() {
-    both_halves_meet_through("../../templates/simple-agent/config.json", "./curator");
+    // GH #1658: simple-agent's round recall went with the collector's ask; the
+    // one recall its curator still sends is the gap's (`hop.gap_ask`).
+    both_halves_meet_through(
+        "../../templates/simple-agent/config.json",
+        "./curator",
+        serde_json::json!({"gap_ask": "gap-1"}),
+    );
 }

@@ -1377,7 +1377,8 @@ fn folding_composites() -> Vec<String> {
 
 /// The templates under `root` that fold their menu: any `config.json` in a
 /// template's tree carrying a `fold_tools` knob (in `params` or in an
-/// `override_params` entry) whose value reads the way the collector's
+/// `override_params` entry) whose value reads the way the policy's (since
+/// GH #1671; a pinned collector that still folds reads it the same way)
 /// `assemble` reads it -- the knob as text, trimmed, equal to `"1"`; a missing
 /// knob is the shipped default `"0"`. Not only `<t>/collector/config.json`
 /// with the literal string `"1"` (review S M1): a fold set in another config of
@@ -1408,7 +1409,7 @@ fn folding_composites_in(root: &std::path::Path) -> Vec<String> {
                         Value::Null => String::new(),
                         other => other.to_string(),
                     };
-                    text.trim() == "1"
+                    matches!(text.trim().to_lowercase().as_str(), "1" | "true" | "on")
                 } else {
                     folds(inner)
                 }
@@ -1444,7 +1445,7 @@ fn folding_composites_in(root: &std::path::Path) -> Vec<String> {
 }
 
 #[test]
-fn the_folding_discovery_reads_the_knob_the_way_the_collector_does() {
+fn the_folding_discovery_reads_the_knob_the_way_the_policy_does() {
     // Review S M1: the discovery read only `<t>/collector/config.json` and
     // only the string "1". A tree that folds elsewhere or with the number 1
     // folds all the same; "0", a blank and the shipped default do not.
@@ -1454,39 +1455,44 @@ fn the_folding_discovery_reads_the_knob_the_way_the_collector_does() {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, doc.to_string()).unwrap();
     };
+    // GH #1671: the knob is the curator's (`./policy`), read as its switch.
     write(
-        "a/collector/config.json",
-        json!({"override_params": {"assemble": {"fold_tools": "1"}}}),
+        "a/curator/config.json",
+        json!({"override_params": {"policy": {"fold_tools": "1"}}}),
     );
     write(
         "b/inner/config.json",
-        json!({"override_params": {"assemble": {"fold_tools": 1}}}),
+        json!({"override_params": {"policy": {"fold_tools": 1}}}),
     );
     write(
-        "c/collector/assemble/config.json",
+        "c/curator/policy/config.json",
         json!({"params": {"fold_tools": " 1 "}}),
     );
     write(
-        "d/collector/config.json",
-        json!({"override_params": {"assemble": {"fold_tools": "0"}}}),
+        "d/curator/config.json",
+        json!({"override_params": {"policy": {"fold_tools": "0"}}}),
     );
     write(
-        "e/collector/config.json",
+        "e/curator/config.json",
         json!({"params": {"fold_tools": null}}),
+    );
+    write(
+        "i/curator/config.json",
+        json!({"override_params": {"policy": {"fold_tools": true}}}),
     );
     write("f/config.json", json!({"params": {}}));
     // Review U2 M2: an environment default folds as its default does -- the
     // colony binds `${VAR:-1}` to "1" when the variable is unset or empty, the
     // collector reads that value, not the token.
     write(
-        "g/collector/config.json",
-        json!({"override_params": {"assemble": {"fold_tools": "${FOLD_TOOLS:-1}"}}}),
+        "g/curator/config.json",
+        json!({"override_params": {"policy": {"fold_tools": "${FOLD_TOOLS:-1}"}}}),
     );
     write(
-        "h/collector/config.json",
+        "h/curator/config.json",
         json!({"params": {"fold_tools": "${FOLD_TOOLS:-0}"}}),
     );
-    assert_eq!(folding_composites_in(td.path()), ["a", "b", "c", "g"]);
+    assert_eq!(folding_composites_in(td.path()), ["a", "b", "c", "g", "i"]);
 }
 
 /// GH #1260: every composite that folds its menu lifts the
@@ -1512,21 +1518,40 @@ fn every_folding_composite_lifts_the_folded_families_into_the_context() {
         let raw = std::fs::read_to_string(&path).expect("composite config");
         let cfg: Value = meclaw_core::serde_json::from_str(&raw).expect("config json");
         let edges = cfg["params"]["graph"]["edges"].as_array().expect("edges");
-        let edge = edges
+        // GH #1671: the policy stamps the families on the call, and every
+        // edge a model call takes lifts them into the context. A composite on
+        // a pinned collector that still folds (simple-agent, collector@7.0.1)
+        // lifts them off its curate edge, as before.
+        let curator_folds =
+            std::fs::read_to_string(format!("../../templates/{t}/curator/config.json"))
+                .ok()
+                .and_then(|r| meclaw_core::serde_json::from_str::<Value>(&r).ok())
+                .is_some_and(|c| c["override_params"]["policy"]["fold_tools"] == "1");
+        let calls: Vec<&Value> = edges
             .iter()
-            .find(|e| {
-                e["from"] == "./collector"
-                    && e["to"] == "./curator"
-                    && e["condition"]
-                        .as_str()
-                        .is_some_and(|c| c.contains("'curate'"))
+            .filter(|e| {
+                if curator_folds {
+                    e["from"] == "./curator"
+                        && e["condition"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("'model_call'"))
+                } else {
+                    e["from"] == "./collector"
+                        && e["to"] == "./curator"
+                        && e["condition"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("'curate'"))
+                }
             })
-            .unwrap_or_else(|| panic!("{t}: no curate edge"));
-        assert_eq!(
-            edge["modifier"]["set_context"]["tools_folded"],
-            "has(hop.tools_folded) ? hop.tools_folded : ''",
-            "{t}: {edge}"
-        );
+            .collect();
+        assert!(!calls.is_empty(), "{t}: no model-call edge");
+        for edge in calls {
+            assert_eq!(
+                edge["modifier"]["set_context"]["tools_folded"],
+                "has(hop.tools_folded) ? hop.tools_folded : ''",
+                "{t}: {edge}"
+            );
+        }
         let deletes = |e: &Value| {
             e["modifier"]["delete_context"]
                 .as_array()

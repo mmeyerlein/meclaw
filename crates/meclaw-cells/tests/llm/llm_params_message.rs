@@ -57,6 +57,7 @@ fn mk_sink() -> (OutputSink, mpsc::Receiver<CellEmission>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn combined_params_and_messages_apply_the_header_this_call_but_never_the_model() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let mock = MockOpenAI::start(vec![
         canned_chat_completion("hi back", "stop"),
         canned_chat_completion("again", "stop"),

@@ -73,7 +73,7 @@
 //!
 //! Free of a real provider by construction: every `llm` cell of the booted tree is
 //! pointed at a local stub. The member's memory and brief legs are switched off on the
-//! surfaces (`memory_tier` and `brief_slots` empty) -- no member stands around this
+//! surfaces (`memory_leg`, the curator's `push.memory_tier` and `brief_slots` empty) -- no member stands around this
 //! assistant, and the recall road is GH #895's lock, not this one. The tool hive is a
 //! silent stand-in: nothing in this road calls a tool of it.
 //!
@@ -585,9 +585,18 @@ fn the_core_opens_a_round_for_every_errand_and_the_voices_do_not() {
         core["override_params"]["assemble"]["defer_turns"], "0",
         "a core defers no errand behind another: {core:#?}"
     );
+    // GH #1671 (R-78-4): the form of the menu is the curator's -- the core's
+    // curator folds it, its collector folds nothing.
+    assert!(
+        core["override_params"]["assemble"]
+            .get("fold_tools")
+            .is_none(),
+        "the collector folds nothing: {core:#?}"
+    );
     assert_eq!(
-        core["override_params"]["assemble"]["fold_tools"], "1",
-        "T5-10: the core folds its menu: {core:#?}"
+        shipped_json("templates/cogny/curator/config.json")["override_params"]["policy"]["fold_tools"],
+        "1",
+        "T5-10: the core folds its menu"
     );
     let shipped_default =
         shipped_json("templates/collector/assemble/config.json")["params"]["defer_turns"].clone();
@@ -608,10 +617,11 @@ fn the_core_opens_a_round_for_every_errand_and_the_voices_do_not() {
             );
         }
     }
-    // T5-11 (GH #1248): the voices fold too -- once, on talky's collector ref;
-    // the assistant's talky and talky-chat inherit it and set nothing.
+    // T5-11 (GH #1248): the voices fold too -- once, on talky's curator ref
+    // (GH #1671: the form is the curator's); the assistant's talky and
+    // talky-chat inherit it and set nothing.
     assert_eq!(
-        shipped_json("templates/talky/collector/config.json")["override_params"]["assemble"]["fold_tools"],
+        shipped_json("templates/talky/curator/config.json")["override_params"]["policy"]["fold_tools"],
         "1",
         "T5-11: talky folds its menu"
     );
@@ -620,10 +630,10 @@ fn the_core_opens_a_round_for_every_errand_and_the_voices_do_not() {
         "templates/assistant/talky-chat/config.json",
     ] {
         let v = shipped_json(rel);
-        for key in ["assemble", "collector/assemble"] {
+        for key in ["assemble", "collector/assemble", "policy", "curator/policy"] {
             assert!(
                 v["override_params"][key].get("fold_tools").is_none(),
-                "{rel}: the fold comes from talky's collector, not from the level: {v:#?}"
+                "{rel}: the fold comes from talky's curator, not from the level: {v:#?}"
             );
         }
     }
@@ -1598,7 +1608,13 @@ fn build_with_tools(
     for node in ["talky", "talky-chat"] {
         override_params_on_disk(
             &main.join(format!("assistant/{node}/collector/assemble")),
-            &json!({"memory_tier": "", "brief_slots": [], "late_after_ms": LATE_AFTER_MS}),
+            &json!({"memory_leg": "", "brief_slots": [], "late_after_ms": LATE_AFTER_MS}),
+        );
+        // GH #1658: the ambient ask moved to the curator; its tier is the
+        // curator's `push.memory_tier`, off here as the collector's leg is.
+        override_params_on_disk(
+            &main.join(format!("assistant/{node}/curator/push")),
+            &json!({"memory_tier": ""}),
         );
     }
     let edges = drains("./assistant", &every_emit());

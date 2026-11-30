@@ -14,6 +14,7 @@
 //!   a model answer or dead-letter it as `no_route` (OR-SN.L2.1); with it on,
 //!   [`package_line`] is the one emission (GH #1449).
 
+use crate::llm::package_schema::SchemaKeys;
 use crate::llm::params::{
     CacheMode, LlmParams, MODEL_PACKAGE_KEYS, PACKAGE_LINE_TRIGGER_KEYS, WireDialect,
 };
@@ -26,6 +27,11 @@ pub(crate) const PARAMS_LOG_TARGET: &str = "meclaw::llm::params";
 
 /// True iff `update` sets a package key or resets one.
 pub(crate) fn touches_package(update: &Map<String, Value>) -> bool {
+    touches_package_in(&MODEL_PACKAGE_KEYS, update)
+}
+
+/// GH #1678: [`touches_package`] against the package keys of a schema.
+pub(crate) fn touches_package_in(keys: &[&str], update: &Map<String, Value>) -> bool {
     update.iter().any(|(key, value)| {
         if key == RESET_KEY {
             // A malformed `$reset` counts as touching: on a turn it is not
@@ -33,10 +39,10 @@ pub(crate) fn touches_package(update: &Map<String, Value>) -> bool {
             return value.as_array().is_none_or(|names| {
                 names
                     .iter()
-                    .any(|n| n.as_str().is_none_or(|n| MODEL_PACKAGE_KEYS.contains(&n)))
+                    .any(|n| n.as_str().is_none_or(|n| keys.contains(&n)))
             });
         }
-        MODEL_PACKAGE_KEYS.contains(&key.as_str())
+        keys.contains(&key.as_str())
     })
 }
 
@@ -54,22 +60,16 @@ pub const PACKAGE_HOP_KEYS: &[(&str, &str)] = &[("route", "string"), ("package_o
 /// `max_output`, `price_tiers`, `cache_mode`, `cache_ttl_s`, `wire_dialect`,
 /// `supported_params`, `chars_per_token`, and since GH #1532
 /// `tokens_per_image`, the row's image cost the curator and its producers
-/// weigh an inline image with). Each key is always present; one the package
+/// weigh an inline image with, and since GH #1665 `tool_form`, whether the
+/// model writes its tool calls as code, and since GH #1665 (R-34-3) `provider`,
+/// the provider of the catalogue row, so a reader learns from the row and not
+/// from a name which target is a decider). Each key is always present; one the package
 /// does not state is `null`, so the reader falls back exactly where it did
-/// before the line existed.
-pub const PACKAGE_LINE_KEYS: &[&str] = &[
-    "model",
-    "input_soft",
-    "input_hard",
-    "max_output",
-    "price_tiers",
-    "cache_mode",
-    "cache_ttl_s",
-    "wire_dialect",
-    "supported_params",
-    "chars_per_token",
-    "tokens_per_image",
-];
+/// before the line existed. GH #1678 (R-W3-4): the list is the
+/// `package_line_keys` of `templates/llm-registry/package-schema.json`; a key
+/// the code below does not know carries the param's value as the params
+/// serialize it (`null` when unset).
+pub static PACKAGE_LINE_KEYS: SchemaKeys = SchemaKeys::new(|s| s.package_line_keys.as_slice());
 
 /// D58 target (GH #1483): true iff `update` sets or resets a key the line
 /// carries beside the package ([`PACKAGE_LINE_TRIGGER_KEYS`]).
@@ -100,6 +100,41 @@ pub(crate) fn wants_package_line(params: &LlmParams, update: &Map<String, Value>
 /// path the substrate stamps on its sink, never a value from the message).
 /// The price ladder is the one the tap stamps as `hop.price_tiers`.
 pub(crate) fn package_line(own: &str, params: &LlmParams) -> Value {
+    package_line_in(&PACKAGE_LINE_KEYS, own, params)
+}
+
+/// GH #1678: [`package_line`] with the line keys of a schema.
+pub(crate) fn package_line_in(keys: &[&str], own: &str, params: &LlmParams) -> Value {
+    let full = line_values(params);
+    let mut serialized: Option<Value> = None;
+    let mut package = Map::new();
+    for key in keys {
+        let value = match full.get(*key) {
+            Some(v) => v.clone(),
+            None => serialized
+                .get_or_insert_with(|| {
+                    meclaw_core::serde_json::to_value(params).unwrap_or(Value::Null)
+                })
+                .get(*key)
+                .cloned()
+                .unwrap_or(Value::Null),
+        };
+        package.insert((*key).to_string(), value);
+    }
+    // D58 target (GH #1483, OR-d58-2.target.2): the profile and the order of
+    // the system part travel in slots of their own beside `package`, whose
+    // keys stay the registry's.
+    meclaw_core::serde_json::json!({
+        "header": {"route": PACKAGE_ROUTE, "package_of": own},
+        "messages": [],
+        "package": Value::Object(package),
+        "window_profile": params.window_profile.clone(),
+        "system_order": params.system_order.clone(),
+    })
+}
+
+/// The line value of every key the line always knew, in its own form.
+fn line_values(params: &LlmParams) -> Map<String, Value> {
     let stated_u = |n: u64| {
         if n > 0 { Value::from(n) } else { Value::Null }
     };
@@ -149,16 +184,31 @@ pub(crate) fn package_line(own: &str, params: &LlmParams) -> Value {
             Value::Null
         },
     );
-    // D58 target (GH #1483, OR-d58-2.target.2): the profile and the order of
-    // the system part travel in slots of their own beside `package`, whose
-    // keys stay the registry's.
-    meclaw_core::serde_json::json!({
-        "header": {"route": PACKAGE_ROUTE, "package_of": own},
-        "messages": [],
-        "package": Value::Object(package),
-        "window_profile": params.window_profile.clone(),
-        "system_order": params.system_order.clone(),
-    })
+    // GH #1665 (R-78-4): the form the model writes its tool calls in; null is
+    // the classic form, so a curator that reads no form reads the old line.
+    package.insert(
+        "tool_form".into(),
+        match params.tool_form {
+            Some(crate::llm::params::ToolForm::Code) => Value::from("code"),
+            None => Value::Null,
+        },
+    );
+    // GH #1665 (R-34-3, review I1 of strand rang): the provider of the row,
+    // so a reader learns from the row, never from a name, which target is a
+    // decider (`decisions`). Always set, also while `model` is still empty.
+    package.insert("provider".into(), Value::from(params.provider.clone()));
+    // Review M2 (Fix-Runde 4): a file may name `base_url` as a line key; its
+    // form here drops any userinfo, as `params_line` does, so the
+    // serialized fallback below never carries a credential onto the line.
+    package.insert(
+        "base_url".into(),
+        params
+            .base_url
+            .as_deref()
+            .map(|u| Value::from(without_userinfo(u)))
+            .unwrap_or(Value::Null),
+    );
+    package
 }
 
 /// The package keys a slot names, in the constant's order — for the line
@@ -188,7 +238,7 @@ pub(crate) fn params_line(path: &str, params: &LlmParams, overlay: &Map<String, 
         }
     };
     let mut parts: Vec<String> = Vec::new();
-    for key in MODEL_PACKAGE_KEYS {
+    for key in MODEL_PACKAGE_KEYS.iter() {
         let value = match *key {
             "model" => Some(params.model.clone()),
             "base_url" => params.base_url.as_deref().map(without_userinfo),
@@ -294,6 +344,9 @@ pub(crate) fn params_line(path: &str, params: &LlmParams, overlay: &Map<String, 
                 .decision_calibration
                 .as_ref()
                 .map(|c| format!("sha:{}", c.sha12())),
+            // GH #1665: shown only when stated, so the line of a classic
+            // model stays the line it always was.
+            "tool_form" => params.tool_form.map(|_| "code".to_string()),
             _ => None,
         };
         if let Some(v) = value {
@@ -396,8 +449,93 @@ mod tests {
         v.as_object().cloned().unwrap_or_default()
     }
 
+    /// GH #1678 pin (b): a key the schema file names is a package key and a
+    /// key of the line, with no line of Rust that knows it -- `http_referer`
+    /// stands in for a new field (a param, no package key in the shipped
+    /// file). Review I4 (Fix-Runde 4): the pin installs the shipped file and
+    /// reads the changed one from a template root of its own, so both halves
+    /// compare against real lists.
+    #[test]
+    fn a_new_key_is_taken_from_the_schema_file_alone() {
+        meclaw_testing::install_repo_package_schema(crate::llm::package_schema::install_from);
+        use crate::llm::package_schema::{load_package_schema, schema_path};
+        assert!(
+            MODEL_PACKAGE_KEYS.contains(&"model") && PACKAGE_LINE_KEYS.contains(&"provider"),
+            "the shipped file is installed"
+        );
+        let update = obj(json!({"http_referer": "https://example.com"}));
+        assert!(
+            !touches_package(&update),
+            "the shipped file does not name it"
+        );
+        let repo = meclaw_testing::package_schema::repo_templates();
+        let mut changed: Value = meclaw_core::serde_json::from_str(
+            &std::fs::read_to_string(schema_path(&repo)).unwrap(),
+        )
+        .unwrap();
+        for list in ["model_package_keys", "package_line_keys"] {
+            changed[list]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("http_referer"));
+        }
+        let td = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(td.path().join("llm-registry")).unwrap();
+        std::fs::write(schema_path(td.path()), changed.to_string()).unwrap();
+        let schema = load_package_schema(td.path())
+            .expect("the changed file is taken")
+            .expect("the changed file is there");
+        assert!(touches_package_in(&schema.model_package_keys, &update));
+        let p = LlmParams::parse(&json!({
+            "provider": "openai", "model": "m", "api_key": "k",
+            "http_referer": "https://example.com", "package_line": true,
+        }))
+        .unwrap();
+        let sorted_keys = |line: &Value| {
+            let mut keys: Vec<String> = line["package"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        let line = package_line_in(&schema.package_line_keys, "/a", &p);
+        let mut want: Vec<String> = PACKAGE_LINE_KEYS.iter().map(|k| k.to_string()).collect();
+        want.push("http_referer".into());
+        want.sort_unstable();
+        assert_eq!(sorted_keys(&line), want, "{line}");
+        assert_eq!(
+            line["package"]["http_referer"], "https://example.com",
+            "{line}"
+        );
+        // The shipped file keeps the line it always carried.
+        let shipped = package_line("/a", &p);
+        let mut want: Vec<String> = PACKAGE_LINE_KEYS.iter().map(|k| k.to_string()).collect();
+        want.sort_unstable();
+        assert_eq!(sorted_keys(&shipped), want, "{shipped}");
+        assert_eq!(shipped["package"]["provider"], "openai", "{shipped}");
+    }
+
+    /// Review M2 (Fix-Runde 4): a line key named by a file but without a
+    /// form of its own never carries a `base_url` userinfo onto the line.
+    #[test]
+    fn a_line_base_url_carries_no_userinfo() {
+        let p = LlmParams::parse(&json!({
+            "provider": "openai", "model": "m", "api_key": "k",
+            "base_url": "https://user:secret@example.com/v1",
+        }))
+        .unwrap();
+        let line = package_line_in(&["model", "base_url"], "/a", &p);
+        let url = line["package"]["base_url"].as_str().unwrap_or_default();
+        assert!(url.contains("example.com"), "{line}");
+        assert!(!url.contains("secret") && !url.contains("user"), "{line}");
+    }
+
     #[test]
     fn a_package_key_or_its_reset_touches_the_package() {
+        meclaw_testing::install_repo_package_schema(crate::llm::package_schema::install_from);
         assert!(touches_package(&obj(json!({"model": "m"}))));
         assert!(touches_package(&obj(json!({"$reset": ["base_url"]}))));
         assert!(touches_package(&obj(json!({"$reset": "model"}))));
@@ -409,6 +547,7 @@ mod tests {
 
     #[test]
     fn the_line_hides_secrets_and_names_sources() {
+        meclaw_testing::install_repo_package_schema(crate::llm::package_schema::install_from);
         let p = LlmParams::parse(&json!({
             "provider": "openai", "model": "m", "api_key": "sk-secret",
             "base_url": "http://user:pw@127.0.0.1:1/v1",
@@ -470,6 +609,7 @@ mod tests {
     /// that sets none of them writes the line it always wrote.
     #[test]
     fn the_line_names_the_cache_keys_only_when_set() {
+        meclaw_testing::install_repo_package_schema(crate::llm::package_schema::install_from);
         let bare =
             LlmParams::parse(&json!({"provider": "openai", "model": "m", "api_key": "k"})).unwrap();
         let line = params_line("/a", &bare, &Map::new());
@@ -491,6 +631,7 @@ mod tests {
     /// carries as derived, and the model's limit when a package stated one.
     #[test]
     fn gh1037_the_line_names_the_budget_and_its_source() {
+        meclaw_testing::install_repo_package_schema(crate::llm::package_schema::install_from);
         let bare =
             LlmParams::parse(&json!({"provider": "openai", "model": "m", "api_key": "k"})).unwrap();
         let line = params_line("/a", &bare, &Map::new());
@@ -560,6 +701,7 @@ mod tests {
     /// leaves the key `null` (the reader keeps its fallback of 1024).
     #[test]
     fn gh_d583_raten_the_package_line_carries_the_rows_image_cost() {
+        meclaw_testing::install_repo_package_schema(crate::llm::package_schema::install_from);
         let with = LlmParams::parse(&json!({
             "provider": "openai", "model": "m", "api_key": "k", "tokens_per_image": 1600,
         }))

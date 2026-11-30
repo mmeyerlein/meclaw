@@ -1,4 +1,4 @@
-# `simple-agent@2.4.8`
+# `simple-agent@2.4.9`
 
 Version 1 was a sealed agent with its own affinity, its own access and fixed grants; that
 line is frozen as the max-agent (`simple-agent@1.1.4`, its own directory beside this one).
@@ -23,7 +23,7 @@ role is this agent plus the role's own code around it.
 |---|---|---|
 | `door` | `code`, resident | the turn door (contract below): the queue, the affinity tool's writes, the client calls and their watchdogs, the usage of a turn: the only Python of this template |
 | `door_store` | `store` | the door's durable state: the queue, the open turn, the answered turn ids, the start-memory mark, the open client calls |
-| `collector` | ref | [`collector`](../collector/): `max_iter` 16, `fold_tools` on, `round_idle_ms` 120000, `brief_slots` `["peer", "channel"]`, the tool names spelled out (no `*`: that would bring the build pair) |
+| `collector` | ref | [`collector`](../collector/): `max_iter` 16, `fold_tools` on, `round_idle_ms` 120000, `brief_slots` `["peer", "channel"]`, the tool names spelled out (no `*`: that would bring the build pair). Pinned to the frozen collector without the clock (GH #1564), which gathers no memory leg: since [#1658](https://github.com/mmeyerlein/meclaw/issues/1658) the curator decides whether a round is asked, and this composite opens no round at it and draws no road for a round's recall. The curator's knob `push.memory_tier` has no effect here, and the frozen collector's own `memory_tier` stays empty |
 | `watch` | `timer` | one one-shot schedule per round that sent a client call (below) |
 | `curator` | ref | [`curator`](../curator/), the value set of the former role `talky` in the `window_profile` of `brain` and `strong` alone, none as its knobs (D58 target; both hold their tree, so each call's own target gives the wall's values) |
 | `brain` | `llm` | the thinking cell of a turn: `${ctx.model}`, `reasoning_effort` `medium` |

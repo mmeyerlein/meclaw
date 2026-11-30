@@ -22,12 +22,15 @@ use meclaw_cells::browser::{
 use meclaw_colony::SurfaceRegistry;
 use meclaw_core::Path;
 use meclaw_core::serde_json::json;
+use meclaw_testing::deadline;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// The failure-marker window (30 s convention), never a budget.
-const MARKER: Duration = Duration::from_secs(30);
+/// The failure-marker window: the scaled hang mark (DR § 11), never a budget.
+fn marker() -> Duration {
+    deadline::scaled(deadline::HANG)
+}
 
 /// A page that stands still, because a ceiling is not about motion.
 const STILL: &str = "data:text/html,<title>still</title><body style='margin:0'>still</body>";
@@ -90,7 +93,7 @@ async fn open(commands: &mpsc::Sender<BrowserCommand>, page: &str) -> String {
         })
         .await
         .expect("the half takes the verb");
-    match tokio::time::timeout(MARKER, opened)
+    match tokio::time::timeout(marker(), opened)
         .await
         .expect("within the failure-marker window")
         .expect("the half answers")
@@ -98,6 +101,32 @@ async fn open(commands: &mpsc::Sender<BrowserCommand>, page: &str) -> String {
         Ok(_) => "opened".to_string(),
         Err(e) => e.error_code().to_string(),
     }
+}
+
+/// Read this cell's reports until `page` says it is `suspended`, under the hang
+/// mark, keeping every `closed` read on the way.
+///
+/// The order of the two sleeping pages is made by the cell's own reports, never
+/// by a sleep of the test (DR § 11): a page opened only after the one before it
+/// reported `suspended` falls asleep after it, however slow the lane is.
+async fn asleep(events: &mut mpsc::Receiver<BrowserEvent>, page: &str, closed: &mut Vec<String>) {
+    deadline::hang(&format!("{page} to report `suspended`"), async {
+        loop {
+            match events.recv().await {
+                Some(BrowserEvent::Page(report))
+                    if report.state == PageState::Suspended && report.row.page == page =>
+                {
+                    return;
+                }
+                Some(BrowserEvent::Page(report)) if report.state == PageState::Closed => {
+                    closed.push(report.row.page.clone());
+                }
+                Some(_) => {}
+                None => panic!("the half ended before {page} fell asleep"),
+            }
+        }
+    })
+    .await;
 }
 
 /// Every page this cell said `closed` about, from its first event to its last.
@@ -115,7 +144,7 @@ async fn closed_by_the_end(
     half: &mut tokio::task::JoinHandle<()>,
 ) -> Vec<String> {
     drop(commands);
-    let deadline = tokio::time::Instant::now() + MARKER;
+    let deadline = tokio::time::Instant::now() + marker();
     let mut seen = Vec::new();
     loop {
         let event = tokio::time::timeout_at(deadline, events.recv())
@@ -132,7 +161,7 @@ async fn closed_by_the_end(
             None => break,
         }
     }
-    tokio::time::timeout(MARKER, half)
+    tokio::time::timeout(marker(), half)
         .await
         .expect("the half ends when the handler goes")
         .expect("and it ends without panicking");
@@ -226,20 +255,21 @@ async fn the_oldest_sleeping_page_is_the_one_that_makes_room() {
         commands_rx,
     ));
 
-    // A second between the two, so that "the oldest" has a meaning no tie can
-    // take away: nobody watches either, so card-1 falls asleep a second before
-    // card-2 does.
+    // "The oldest" by the cell's own reports, never by a sleep: card-2 opens only
+    // once card-1 said `suspended`, so card-1 falls asleep first -- no tie, on any
+    // lane. Nobody watches either page.
+    let mut closed = Vec::new();
     assert_eq!(open(&commands_tx, "card-1").await, "opened");
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    asleep(&mut events_rx, "card-1", &mut closed).await;
     assert_eq!(open(&commands_tx, "card-2").await, "opened");
-    tokio::time::sleep(Duration::from_millis(3000)).await;
+    asleep(&mut events_rx, "card-2", &mut closed).await;
 
     assert_eq!(
         open(&commands_tx, "card-3").await,
         "opened",
         "B-G21: with two sleeping pages there IS room, and the third page takes it"
     );
-    let closed = closed_by_the_end(commands_tx, &mut events_rx, &mut half).await;
+    closed.extend(closed_by_the_end(commands_tx, &mut events_rx, &mut half).await);
     assert_eq!(
         closed,
         vec!["card-1".to_string()],

@@ -77,7 +77,7 @@ fn answers(path_p: f64) -> Value {
 
 fn seam_knob() -> Vec<(&'static str, Value)> {
     vec![
-        ("memory_tier", json!("1")),
+        ("memory_leg", json!("1")),
         ("route_wait_ms", json!(150)),
         ("needs_no_recall", json!("1")),
     ]

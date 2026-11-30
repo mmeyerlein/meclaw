@@ -1,4 +1,4 @@
-# `llm-registry@2.16.2`
+# `llm-registry@2.17.0`
 
 The one way to operate models in a colony -- as one hive of existing cell types. No new cell
 type, no Rust, and **no model in any resolution**: a registry that needed a model to pick a
@@ -122,10 +122,12 @@ it is born with.
 | `chars_per_token`, `tokens_per_image` | `package` -- the rates the brain's window estimate counts a prompt with against `input_hard` and `context_window`: bytes of text a token (fractions allowed) and tokens an inline image. Every shipped row states them and its note names the source; a row without them leaves the brain its cautious defaults, three bytes and 1024 tokens (GH #1085) |
 | `output_tps` | the column of the same name -- the model's measured slow output rate in tokens per second; a row without a measurement brings the rate of the slowest measured row, at most 42 tokens a second (`UNMEASURED_OUTPUT_TPS`, the slowest rate ever measured on a catalogue row, GH #1525), a catalogue without any sends none. A brain that opts in (`external_timeout_from_chain`, `talky/quick` as shipped) derives its operation timeout from it after a push, by the timeout chain of `docs/cell-types.md`; every other brain only shows it in its params line (GH #1350) |
 | `tool_choice_required` | `package` -- whether the model's host takes a forced tool call; absent = it does. `false` on a row whose pinned host refuses `tool_choice: "required"` (`openai/gpt-oss-120b` on its pinned host: HTTP 404, the gateway's tool compatibility filter drops the only endpoint): a call whose `tool_scope` requires a tool then goes out on `auto`, and the brain says so once per package and waking (`require_degraded`, GH #1260) |
+| `tool_form` | `package` -- the form the model writes its tool calls in; absent = the classic form, one call object per tool. The one value is `code`: the model writes its tool calls as code. `model_upsert` refuses any other value (`invalid_model_field`, field `package.tool_form`). The brain never sends it to the provider; its package line carries it to the curator, which builds the window by it. The core seed sets it on no row; a colony's set does (GH #1665) |
 | `reasoning_effort`, `reasoning_wire`, `reasoning`, `thinking_budget`, `max_tokens`, `temperature`, `external_timeout_ms`, `provider_extra` | `package`, a json object; any other key in it is dropped and never reaches a cell |
 
-The key list is the llm cell's own (`MODEL_PACKAGE_KEYS`, GH #853), and a template test holds
-the hand's copy against it. The registry names model **and** provider (GH #1273): the package
+The key list is the llm cell's own (`MODEL_PACKAGE_KEYS`, GH #853), read at start from this
+template's `package-schema.json` in the colony's template tree (`--templates`) (GH #1678, `docs/config.md` § Schema file of the model package),
+and a template test holds the hand's copy against it. The registry names model **and** provider (GH #1273): the package
 carries the wire the cell speaks (`provider`) and the NAME of the credential (`credential_ref`),
 never a key. The cell's grant (`credential_grant_id`, immutable) is only its channel to the
 member's vault; the access hive delivers the named credential when its catalogue lists it in the

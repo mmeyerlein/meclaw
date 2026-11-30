@@ -260,7 +260,11 @@ if grow == "turns":
         out.append({{
             "header": {{"route": "turn_write", "phase": "", "iter": "1",
                         "session_id": "{SESSION}", "turn_id": "{SESSION}#%d" % i,
-                        "turn_index": str(i), "happened_at": "{HAPPENED_AT}"}},
+                        "turn_index": str(i), "happened_at": "{HAPPENED_AT}",
+                        # GH #1664: the curator's writer names the wall row of
+                        # every episode; the per-turn lane refuses one without.
+                        "wall_ref": {{"curator": "./{PROBE}", "seq": i,
+                                     "hash": "h261-%d" % i, "nth": 0}}}},
             "messages": [{{"origin": "user", "type": "text",
                            "text": "turn number %d of a memory that grew" % i}}]}})
 else:
@@ -431,7 +435,7 @@ fn members_manifest(fence: &std::path::Path) -> Value {
                 json!({"transfer": {"base_path": fence.to_str().unwrap()}}),
             );
         }
-        nodes.push(json!({"name": name, "template": "member@2.11.2",
+        nodes.push(json!({"name": name, "template": "member@2.12.0",
                           "override_params": Value::Object(over)}));
         // The two members get the lane each of them needs and no more: one run
         // directory is named per export, and two members exporting into it at

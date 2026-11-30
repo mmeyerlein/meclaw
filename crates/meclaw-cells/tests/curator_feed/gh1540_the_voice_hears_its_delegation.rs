@@ -15,7 +15,9 @@
 //!   on, sends ONE tool fact to that voice with the round's
 //!   `context.delegation_id` -- the voice counts it as the delegation's one
 //!   answer (`settle_delegation`) -- also when the round closes twice;
-//! * (c) both knobs off: neither, the round as before;
+//! * (c) both knobs off: neither reaches the voice, the feed as before (the
+//!   lead is still told of the round, `lead_note` `round`, GH #1661 -- with
+//!   `horizon_feed` off it books nothing);
 //! * (d) an event round without a delegation, both knobs on: no tool fact,
 //!   and no advise of a delegation -- the round is not routed, so the lead
 //!   leads it as a turn's own round (its `must_call` advise, as before).

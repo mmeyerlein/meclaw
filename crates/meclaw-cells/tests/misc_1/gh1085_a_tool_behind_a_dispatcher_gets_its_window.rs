@@ -482,10 +482,14 @@ fn the_brains_window_leaves_by_the_tool_exit_alone() {
         let cfg = shipped(&format!("templates/{composite}/config.json"));
         let mut exits = 0;
         for e in cfg["params"]["graph"]["edges"].as_array().unwrap() {
-            let tool_exit = e["from"] == "./dispatcher"
-                && e["condition"]
-                    .as_str()
-                    .is_some_and(|c| c.contains("hop.route == 'tool'"));
+            // GH #1670 (D78 code mode): a script's inner call leaves the
+            // curator on its own tool exit (`./curator -> .` with the mark) and
+            // carries the window a tool sizes its answer by, as the
+            // dispatcher's exit does.
+            let cond = e["condition"].as_str().unwrap_or("");
+            let tool_exit = cond.contains("hop.route == 'tool'")
+                && (e["from"] == "./dispatcher"
+                    || (e["from"] == "./curator" && cond.contains("has(hop.code_mark)")));
             if e["to"] != "." || tool_exit {
                 continue;
             }

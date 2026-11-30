@@ -342,6 +342,7 @@ fn chain() -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_a_model_change_the_timeout_is_the_served_models() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let line = after_push(
         chain(),
         1_366_000,
@@ -359,6 +360,7 @@ async fn after_a_model_change_the_timeout_is_the_served_models() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slower_row_is_held_under_the_backstop_and_the_change_stands() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let line = after_push(
         chain(),
         1_366_000,
@@ -376,6 +378,7 @@ async fn a_slower_row_is_held_under_the_backstop_and_the_change_stands() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_push_without_a_rate_keeps_the_timeout_of_birth() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let line = after_push(
         chain(),
         1_366_000,
@@ -395,6 +398,7 @@ async fn a_push_without_a_rate_keeps_the_timeout_of_birth() {
 /// cap with a WARN on every push.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deadline_cell_keeps_its_deadline_and_says_nothing() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let log = log_recorder::global();
     let line = after_push(
         json!({"external_timeout_ms": 3_000}),
@@ -413,6 +417,7 @@ async fn a_deadline_cell_keeps_its_deadline_and_says_nothing() {
 /// `override_params`, no opt-in) stays after a push with a rate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_timeout_of_its_own_stays_after_a_push_with_a_rate() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let line = after_push(
         json!({"external_timeout_ms": 300_000}),
         1_366_000,

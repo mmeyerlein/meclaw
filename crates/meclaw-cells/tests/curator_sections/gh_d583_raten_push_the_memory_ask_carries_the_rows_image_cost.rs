@@ -38,13 +38,11 @@ fn answer_round(h: &mut Hive, turn: &str, usage: Value) {
 /// (hop first, then context: the map that carries the window).
 fn recall_head(h: &mut Hive, turn: &str) -> Map<String, Value> {
     h.out.clear();
-    h.lane(
-        "in_recall_ask",
+    h.open_round(
         json!({"session_id": "s1", "channel": "test", "audience_set": ROUND_E}),
-        json!({"phase": "recall", "turn_id": turn, "session_id": "s1", "iter": "0",
-               "recall_query": "And what does he do?", "memory_tier": "1",
-               "recall_window_from": "", "recall_window_to": ""}),
-        json!({"messages": [user("And what does he do?")]}),
+        "s1",
+        turn,
+        "And what does he do?",
     );
     let asks = h.routed("recall");
     assert_eq!(asks.len(), 1, "{:?} {:?}", h.out, h.stderr);

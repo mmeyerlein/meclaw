@@ -341,6 +341,18 @@ fn the_mark_still_opens_the_dock_after_the_channel_said_no() {
         "1",
         "and it switches exactly once: {line}"
     );
+    // GH #1700: the tap is TAP_MS long on the ENGINE's clock -- the two events'
+    // own `timeStamp`, the clock the hook tells a tap from a hold by (GH #969)
+    // -- and not 80 ms plus whatever the driver's host took between its two
+    // calls. That sum was 82 to 99 ms on an idle host and past the 250 ms
+    // threshold on a loaded one, where this tap read as a hold (gate 58a43a2:
+    // `tap=0 refused=2`). The number is the driver's own stamp read back, not
+    // a stopwatch: it is exact or the driver did not say when the finger moved.
+    assert_eq!(
+        field(line, "tapms="),
+        "80",
+        "the tap is as long as the driver says, on the clock the hook reads: {line}"
+    );
     assert_eq!(
         field(line, "hold="),
         "1",
@@ -403,5 +415,11 @@ fn the_mark_still_opens_the_dock_after_the_channel_said_no() {
         field(line, "nosocket="),
         "1",
         "the dock opens even where there is no socket to speak on: {line}"
+    );
+    // The same tap on the bare page (gate dec89a6: `nosocket=0`, GH #1700).
+    assert_eq!(
+        field(line, "nosocket_tapms="),
+        "80",
+        "and that tap, too, is as long as the driver says: {line}"
     );
 }

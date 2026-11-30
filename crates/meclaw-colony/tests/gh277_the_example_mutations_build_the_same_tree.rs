@@ -548,7 +548,10 @@ const TEMPLATE_REFERENCES_IN_THE_FIVE: usize = 12;
 /// Moved 115 -> 113 with d54s (GH #1584, the early answer is gone): every
 /// `talky` lost the cell `quick_spec` (2 x 1). Measured in the strand's
 /// full run (113 against 115).
-const TEMPLATE_BORN_ROWS: usize = 113;
+/// Moved 113 -> 116 with w3 wandtraeger (GH #1659, the wall travels): every
+/// curator gained the cell `porter` (3 x 1: the curators of both `talky`s
+/// and of `cogny`). Measured in the strand's run (116 against 113).
+const TEMPLATE_BORN_ROWS: usize = 116;
 
 /// Distinct `registry.template` values across those rows. Fewer than the
 /// eleven references above, because three scopes instantiate the same
@@ -1116,7 +1119,60 @@ const REFERENCED_SUB_UNITS: [&str; 5] = [
 /// sealed level one door edge per overlay cell and inner seal and the way back
 /// of their answers -- every `talky` 26 (144 -> 170). Measured in
 /// the strand's run (889 against 737).
-const EDGES: usize = 889;
+///
+/// Moved 889 -> 892 with w3 anstoss (GH #1658, the curator asks the memory
+/// when a round opens): every `talky` one edge more (the keeper's turn
+/// `./session-keeper -> ./curator` on `in_round_open`; the leg's way back
+/// `./curator -> ./collector` on `bundle` replaced `./collector -> ./curator`
+/// on `recall` one for one, talky 170 -> 171; 2 x 1), the `cogny` one more
+/// (its entrance `. -> ./curator` and the way back `./curator -> ./collector`
+/// in, `./collector -> ./curator` on `recall` out): +3. Measured in the
+/// strand's run (892 against 889).
+///
+/// Moved 892 -> 894 with w3's heard turn (GH #1555) stacked on anstoss: every
+/// `talky` carries one more edge, `./splitter -> ./curator` on `in_section`
+/// for the silent call's stamp (stack 2: +2 against 889 -> 891), the example
+/// holds two `talky`s; anstoss brought +3 (889 -> 892). Measured after the
+/// merge of 177bc68cd: 894.
+/// Moved 892 -> 916 with GH #1670 (the `code` tool's lanes):
+/// every `talky` three edges more (`./dispatcher -> ./curator` on
+/// `in_code_call`, the inner call `./curator -> .` and its result
+/// `. -> ./curator` on `in_code_result`, talky 171 -> 174; 2 x 3), the
+/// `cogny` the same three (60 -> 63), and every `curator` five (the door
+/// `. -> ./policy` on both code lanes, `./policy -> ./history` and back for
+/// an inner `history_*` call, `./policy -> .` on `tool` and on
+/// `tool_result`, 84 -> 89; 3 x 5): +24. Measured in the strand's run (916
+/// against 892).
+/// Both stacked (GH #1672 after master e3bdee31b, the heard turn GH #1555 and
+/// GH #1670): GH #1670's +24 on top of the heard turn's 894. Measured after the
+/// merge: 918.
+///
+/// Moved 916 -> 925 with GH #1673 (the inner rows on the
+/// wall): every `curator` three edges more, each a copy of an inner call or
+/// result for `./intake` on `in_inner` (`./policy -> ./intake` on `tool`,
+/// `./history -> ./intake` and `. -> ./intake` on a marked result), 89 -> 92;
+/// 3 x 3: +9. Measured in the strand's run (925 against 916).
+/// Stacked with GH #1672 (918) and GH #1673 (+9): 927, measured.
+///
+/// Moved 927 -> 930 with GH #1672 fix round 1 (review A I4 b): every
+/// `curator` one edge more, `./policy -> ./intake` on `inner_row` (the answer
+/// of `window_rows()` as an inner pair on the wall); 3 x 1: +3. Measured in
+/// the strand's run (930 against 927).
+///
+/// Moved 894 -> 927 with w3 wandtraeger (GH #1659, the wall travels): each
+/// `curator` draws six more edges (its lanes `in_export`/`in_import` to
+/// `./porter` and `./ledger` and their answers out; 84 -> 90, 3 x 6), each
+/// `talky` five (the curator's two doors and its exits `export_done`,
+/// `dump` and the refusal as `error`; 171 -> 176, 2 x 5) and `cogny` five
+/// (60 -> 65): +33. Measured in the strand's run (925 against 892); on top
+/// of the heard turn 927 (MEASURED after the rebase onto e3bdee31b).
+/// Both stacked (GH #1673 after master af0dd7750): the w3 strands'
+/// +36 (930 against 894) and wandtraeger's +33 on the heard turn's 894: 963.
+///
+/// Moved 963 -> 966 with GH #1673 (review A I2, rest): every `curator`
+/// one edge more, `./policy -> ./policy` on `code_more` (a script goes on in
+/// the next message); 3 x 1: +3. Measured in the strand's run (966).
+const EDGES: usize = 966;
 
 /// Cells that were on disk before the first declaration — the three seeds' own
 /// cells (`hard-shell`'s `probe`, `never-forgets`'s `replay`,

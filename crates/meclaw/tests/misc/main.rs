@@ -4,6 +4,7 @@
 pub mod cli;
 pub mod gh121_root_lease;
 pub mod gh1310_simple_agent_block_validates_strict;
+pub mod gh1678_a_start_needs_the_package_schema_of_its_llm_cells;
 pub mod gh423_apply_one_shot;
 pub mod gh424_validate_lists_growths;
 pub mod gh440_apply_registers_a_template;

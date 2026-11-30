@@ -83,7 +83,7 @@ jobs:
           root="$(mktemp -d)"
           cp -r examples/hello/. "$root/"
           printf 'OPENROUTER_API_KEY=dummy\n' > "$root/.env"
-          ./target/$TARGET/release/meclaw --validate --root "$root" --env "$root/.env"
+          ./target/$TARGET/release/meclaw --validate --root "$root" --env "$root/.env" --templates templates
 
       # The smoke test above runs on the builder, which has AVX2; the asset has
       # to run on the floor too. Under qemu as a Nehalem (x86-64-v2: SSE4.2 and

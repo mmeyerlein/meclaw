@@ -239,6 +239,10 @@ fn the_run_marker_sits_under_the_leash_with_room() {
     );
     let colony_leash = leash("710_the_colony_holds_in_both_engines_browser");
     let sheet_leash = leash("710_the_sheet_holds_in_both_engines_browser");
+    // w3 flakes2 (GH #1699, review I1): gh1209 runs its driver under the sheet marker
+    // too, so it carries the sheet's leash -- without it the binary inherits the
+    // profile's 240 s and a hang dies there without its `HANG:` line.
+    let timer_leash = leash(TIMER);
     assert!(
         colony_leash >= colony + 180,
         "the colony kill {colony_leash} s leaves under 180 s over the marker {colony} s \
@@ -303,6 +307,7 @@ fn the_run_marker_sits_under_the_leash_with_room() {
     for (binary, end) in [
         ("710_the_colony_holds_in_both_engines_browser", colony_end),
         ("710_the_sheet_holds_in_both_engines_browser", sheet_end),
+        (TIMER, sheet_end),
     ] {
         let want =
             meclaw_testing::deadline::scaled_by(end, meclaw_testing::deadline::QUOTA_TIME_FACTOR);
@@ -326,7 +331,16 @@ fn the_run_marker_sits_under_the_leash_with_room() {
          ({} s: page parts, run, outside, SIGTERM, survivors, streams, spare)",
         sheet_end.as_secs()
     );
+    assert!(
+        timer_leash >= sheet_end.as_secs(),
+        "the {TIMER} kill {timer_leash} s comes before the Rust sheet marker has ended the \
+         child ({} s: page parts, run, outside, SIGTERM, survivors, streams, spare)",
+        sheet_end.as_secs()
+    );
 }
+
+/// The gh1209 binary, the third test that runs its driver under `browser_run::sheet_run()`.
+const TIMER: &str = "gh1209_the_timer_warms_as_the_colour_did_browser";
 
 /// re-check tv-bn-layout B fix2, M2 (TV-Z3; no blocking sync I/O in async): the sheet's
 /// `compose.py` runs under the child marker too, never under a bare `.output()` -- the
@@ -361,18 +375,26 @@ fn both_browser_tests_run_their_driver_under_the_child_marker() {
     let driving = driver_span(&fixture, "impl Driving {", "\n}\n");
     let driving_marks =
         driving.contains("browser_run::run_marked(&mut self.0, what, run, outside)");
-    for (file, run) in [
+    for (file, from, run) in [
         (
             "crates/meclaw-cells/tests/710_the_colony_holds_in_both_engines_browser.rs",
+            "fn drive(",
             "browser_run::colony_run()",
         ),
         (
             "crates/meclaw-cells/tests/710_the_sheet_holds_in_both_engines_browser.rs",
+            "fn drive(",
+            "browser_run::sheet_run()",
+        ),
+        // w3 flakes2 (GH #1699, review M1): the timer proof's driver, under the sheet marker.
+        (
+            "crates/meclaw-cells/tests/gh1209_the_timer_warms_as_the_colour_did_browser.rs",
+            "async fn the_timer_warms_as_the_colour_did_in(",
             "browser_run::sheet_run()",
         ),
     ] {
         let src = read(file);
-        let span = driver_span(&src, "fn drive(", "\n}\n");
+        let span = driver_span(&src, from, "\n}\n");
         // Since M7b13 the colony line's driver is the fixture's child (`Colony::drive`,
         // re-check tv-bn M7b12 A-M3): the test calls `Driving::run_marked`, which must
         // hand the child to the same marker -- nothing else counts as marked.

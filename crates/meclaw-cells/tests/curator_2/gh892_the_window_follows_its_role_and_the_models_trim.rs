@@ -82,6 +82,7 @@ fn consult() -> Message {
 /// that becomes one line after the cache went cold -- never before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gh892_the_window_follows_its_role_and_the_models_trim() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !shipped() {
         eprintln!("a template of this road did not travel into this tree -- skipped (GH #49)");
         return;
@@ -233,6 +234,7 @@ async fn gh892_the_window_follows_its_role_and_the_models_trim() {
 /// block's sections stay in the core.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gh892_cogny_cuts_its_block_and_keeps_its_sections() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !shipped() {
         return;
     }

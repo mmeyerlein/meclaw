@@ -227,9 +227,10 @@ fn walk(table: &EdgeTable, from: &str, headers: Headers) -> (Vec<String>, Header
     panic!("the walk did not settle in 24 hops: {trace:?}");
 }
 
-/// The request an asker inside the generation raises — the shape
-/// `collector/assemble`'s `recall_ask` builds, every key present and empty
-/// rather than absent.
+/// The request an asker inside the generation raises: the shape the
+/// curator's `./push` builds when a round opens (`own_ask`, GH #1658 -- the
+/// collector asks no recall any more), every key present and empty rather
+/// than absent.
 fn recall_request() -> Headers {
     headers(
         &[
@@ -241,11 +242,15 @@ fn recall_request() -> Headers {
         ],
         &[
             ("route", "recall"),
+            ("phase", "recall"),
+            ("turn_id", "S-42#7"),
+            ("session_id", "S-42"),
+            ("iter", "0"),
             ("recall_query", "what did we decide"),
             ("memory_tier", "1"),
             ("recall_window_from", ""),
             ("recall_window_to", ""),
-            ("turn_id", "S-42#7"),
+            ("recall_held_since", ""),
         ],
     )
 }

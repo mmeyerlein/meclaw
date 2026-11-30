@@ -1035,6 +1035,11 @@ def build_plan(repo_root, mode, base, files=None, *, pipeline_dir=None, python=N
     }
     if only:
         doc["only"] = list(only)
+    # w3 slotclaim (#1677): the pool the lab stations draw their fixed slots from;
+    # the admission holds it per lane and repository, so a second pass of this
+    # satellite waits instead of booting on the same slots (`schedule._fit`).
+    if any(s["name"] in taken and s.get("run") is not False for s in stations):
+        doc["lab_slots"] = list(pool)
     if unresolved:
         doc.setdefault("notes", []).append(_plan.unclear_base_note(unresolved))
     if density_note:

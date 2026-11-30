@@ -787,9 +787,21 @@ fn no_lookup_lane_survives_in_the_shipped_mechanism() {
         "and the declared list is what reaches the memory's `schemas` cell: {collector:?}"
     );
     // T5-10 (GH #1246): the core folds its menu into families; the voices stay flat.
+    // GH #1671 (R-78-4): the fold is the curator's form, its collector folds nothing.
+    assert!(
+        collector["override_params"]["assemble"]
+            .get("fold_tools")
+            .is_none(),
+        "the collector folds nothing: {collector:?}"
+    );
+    let curator: meclaw_core::serde_json::Value = meclaw_core::serde_json::from_str(
+        &std::fs::read_to_string("../../templates/cogny/curator/config.json")
+            .expect("cogny's curator ref"),
+    )
+    .expect("json");
     assert_eq!(
-        collector["override_params"]["assemble"]["fold_tools"], "1",
-        "the core sees one tool per family: {collector:?}"
+        curator["override_params"]["policy"]["fold_tools"], "1",
+        "the core sees one tool per family: {curator:?}"
     );
 }
 

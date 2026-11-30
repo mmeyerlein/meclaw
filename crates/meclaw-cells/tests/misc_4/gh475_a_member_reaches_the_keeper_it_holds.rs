@@ -581,7 +581,7 @@ fn member_manifest() -> Value {
         // member is named bare, and the path it lands at is unchanged.
         "scope": "/members",
         "diff": {
-            "add_nodes": [{"name": MEMBER, "template": "member@2.11.2",
+            "add_nodes": [{"name": MEMBER, "template": "member@2.12.0",
                            "override_params": over}],
             "add_edges": container_edges(),
         }
@@ -671,7 +671,7 @@ fn assistant_manifest(name: &str) -> Value {
         "ctx": {"model": "double/no-network", "model_fast": "double/no-network",
                 "model_surface": "double/no-network"},
         "diff": {
-            "add_nodes": [{"name": format!("assistants/{name}"), "template": "assistant@4.1.2"}],
+            "add_nodes": [{"name": format!("assistants/{name}"), "template": "assistant@4.1.3"}],
             "add_edges": add_edges,
         }
     }]})
@@ -967,14 +967,17 @@ async fn an_export_that_names_a_generation_reaches_that_generations_session_keep
     // Since `session-keeper@2.2.2` (GH #712) each keeper of the generation files
     // under its own path, and the export reaches both: the spoken keeper, which
     // holds the session the turn opened, and the typed one, which holds none.
+    // Since GH #1659 it reaches the generation's three curators as well, each
+    // under its own path (`talky/curator`, `talky-chat/curator`,
+    // `cogny/curator`).
     // The export walks the three member holders AGAIN, into the very
-    // directories step 2 left behind -- so the copy below waits for all FIVE
+    // directories step 2 left behind -- so the copy below waits for all EIGHT
     // receipts of this export, not for files that already stood (GH #1257).
     let walked = wait_walks(
         &flags,
-        3 + 5,
-        5,
-        "the five walks of the export that names `scribe`",
+        3 + 8,
+        8,
+        "the eight walks of the export that names `scribe`",
         &h,
     )
     .await;
@@ -982,13 +985,16 @@ async fn an_export_that_names_a_generation_reaches_that_generations_session_keep
         walked,
         vec![
             "affinity",
+            "cogny/curator",
             "firewall",
             "memory-hive",
+            "talky-chat/curator",
             "talky-chat/session-keeper",
+            "talky/curator",
             "talky/session-keeper"
         ],
         "an export that names a generation walks the three holders of the \
-         member and both keepers of that generation, each once"
+         member, both keepers and the three curators of that generation, each once"
     );
     h.quiesce().await;
     for talky in ["talky", "talky-chat"] {

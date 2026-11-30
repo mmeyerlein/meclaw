@@ -99,7 +99,13 @@ fn gh_d583_treue_recall_does_not_return_a_withdrawn_turn() {
         block_of(&script, "def muted"),
         block_of(&script, "def names_word"),
         block_of(&script, "def asked_for"),
-        block_of(&script, "def visible_row"),
+        // A5 (w3 fenster): `visible_row` also drops what the window holds.
+        [
+            block_of(&script, "HELD = set()"),
+            block_of(&script, "def held(row)"),
+            block_of(&script, "def visible_row"),
+        ]
+        .join("\n"),
         serde_json::to_string(
             &json!([
                 {"closure_source": "withdrawn:s-1#ab12cd34-3", "sender": "assistant"},

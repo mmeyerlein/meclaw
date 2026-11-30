@@ -516,6 +516,7 @@ async fn sa2_unanswered_client_tool_times_out_named() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sa2_in_note_reaches_the_window_before_the_newest_turn() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !shipped() {
         return;
     }

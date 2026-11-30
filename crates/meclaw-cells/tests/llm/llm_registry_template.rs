@@ -884,6 +884,9 @@ const PACKAGE_KEYS: &[&str] = &[
     "output_tps",
     // GH #1558: the decider's calibration curves, a key of the row's package.
     "decision_calibration",
+    // GH #1665: the form the model writes its tool calls in, a key of the
+    // row's package.
+    "tool_form",
 ];
 
 // ═══════════════════════════════════════════════════════════════════════ pins

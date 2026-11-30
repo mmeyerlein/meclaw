@@ -509,14 +509,18 @@ fn ledger_tools(root: &std::path::Path) -> Vec<String> {
     names
 }
 
-/// Waits until the folded family `web` stands in the talky's menu: the tools
-/// hive answered the boot receipt's menu question. The hang mark is the abort,
+/// Waits until the web cells stand in the talky's menu: the tools hive
+/// answered the boot receipt's menu question. GH #1671: the ledger holds them
+/// whole (the collector folds nothing); `web` is the policy's form per call. The hang mark is the abort,
 /// never a verdict.
 async fn await_menu(h: &ColonyHandle, root: &std::path::Path) {
     wait::until_some_with(
-        "talky: the tools hive's web cells stand in the menu as the family `web`",
+        "talky: the tools hive's web cells stand in the menu",
         || {
-            let ready = ledger_tools(root).iter().any(|n| n == "web");
+            let names = ledger_tools(root);
+            let ready = ["web_search", "web_fetch"]
+                .iter()
+                .all(|t| names.iter().any(|n| n == t));
             async move { ready.then_some(()) }
         },
         || async move {

@@ -582,6 +582,7 @@ fn wire_of(req: &mock_openai::OpenAiRequestSnapshot) -> String {
 /// arrives on `in_advice` and a FRESH talky round says it out loud.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_consult_answers_the_channel_at_once_and_the_advice_follows_later() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let mock = MockOpenAI::start(vec![
         canned_content_and_tool_calls(
             "one moment, i am asking",

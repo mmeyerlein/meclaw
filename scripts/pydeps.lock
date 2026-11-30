@@ -1,0 +1,69 @@
+{
+  "about": "The one set of Python packages a code cell may import beyond the standard library (OR-W3-P-17). scripts/pydeps.py checks and installs exactly these wheels; nothing else is fetched.",
+  "set": "pydantic-monty 1.7.0",
+  "wheels": [
+    {
+      "name": "pydantic-monty",
+      "version": "1.7.0",
+      "file": "pydantic_monty-1.7.0-py3-none-any.whl",
+      "sha256": "e74fb9dc4f0b28dc600816ffc39a5aae5e67275b5b71152cb9e21a1dfd6e0665",
+      "size": 7680,
+      "url": "https://files.pythonhosted.org/packages/d4/e0/ea1893a71b26d9056051d6b43fc163ceefd4ed7906caa9b6e3ae526ad1ad/pydantic_monty-1.7.0-py3-none-any.whl"
+    },
+    {
+      "name": "pydantic-monty-client",
+      "version": "1.7.0",
+      "python": "cp311",
+      "file": "pydantic_monty_client-1.7.0-cp311-cp311-manylinux_2_28_x86_64.whl",
+      "sha256": "8ab0818167f2068f8ea483da6de9d2865076eff4c5b38643a972f5855b7408ad",
+      "size": 4823428,
+      "url": "https://files.pythonhosted.org/packages/59/b3/8d1255a64cd4c1b03224cf61236f26b2714af2e269995f26814471dce7e7/pydantic_monty_client-1.7.0-cp311-cp311-manylinux_2_28_x86_64.whl"
+    },
+    {
+      "name": "pydantic-monty-client",
+      "version": "1.7.0",
+      "python": "cp312",
+      "file": "pydantic_monty_client-1.7.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+      "sha256": "74e62e316ce48dbf433411b6f499442743532741dde443881f136565ea481a6e",
+      "size": 4824959,
+      "url": "https://files.pythonhosted.org/packages/a5/a7/2a7929b9421fa9a4a9088dbde83ea84353d04e8bf3321106af2441c00d2a/pydantic_monty_client-1.7.0-cp312-cp312-manylinux_2_28_x86_64.whl"
+    },
+    {
+      "name": "pydantic-monty-client",
+      "version": "1.7.0",
+      "python": "cp313",
+      "file": "pydantic_monty_client-1.7.0-cp313-cp313-manylinux_2_28_x86_64.whl",
+      "sha256": "e625bb7d8c9f76081806d46cb4bd0de05a312d9ff703031887d698c0ab1a51b2",
+      "size": 4831256,
+      "url": "https://files.pythonhosted.org/packages/fb/de/e871f314f15f27e2abc4a2e3803fa4c3ad5440c8d87d32ec20b9779778ed/pydantic_monty_client-1.7.0-cp313-cp313-manylinux_2_28_x86_64.whl"
+    },
+    {
+      "name": "pydantic-monty-client",
+      "version": "1.7.0",
+      "python": "cp314",
+      "file": "pydantic_monty_client-1.7.0-cp314-cp314-manylinux_2_28_x86_64.whl",
+      "sha256": "c50f30f292bbbb8370f5a511b89c8661d9a2956ad258ba7702ae33fd32e235fe",
+      "size": 4832967,
+      "url": "https://files.pythonhosted.org/packages/2b/f3/2cd853a92615b09f855d652c1c0cc3f9dc9427f6cf60175c1bb9cfab8ba4/pydantic_monty_client-1.7.0-cp314-cp314-manylinux_2_28_x86_64.whl"
+    },
+    {
+      "name": "pydantic-monty-runtime",
+      "version": "1.7.0",
+      "bin": [
+        "monty"
+      ],
+      "file": "pydantic_monty_runtime-1.7.0-py3-none-manylinux_2_28_x86_64.whl",
+      "sha256": "e7636925b62abb56d411ca49c9be243858e2725c70658d8bd8bd87414901024a",
+      "size": 17120254,
+      "url": "https://files.pythonhosted.org/packages/fa/b7/220a5bdc710f76ada52396bcb04f75d92a53f8f1cf0d15bfae38ed67128f/pydantic_monty_runtime-1.7.0-py3-none-manylinux_2_28_x86_64.whl"
+    },
+    {
+      "name": "typing-extensions",
+      "version": "4.16.0",
+      "file": "typing_extensions-4.16.0-py3-none-any.whl",
+      "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+      "size": 45571,
+      "url": "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl"
+    }
+  ]
+}

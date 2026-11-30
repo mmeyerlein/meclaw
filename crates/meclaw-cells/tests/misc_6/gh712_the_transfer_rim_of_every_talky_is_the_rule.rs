@@ -48,10 +48,12 @@ const TRANSFER: [&str; 4] = ["in_export", "in_import", "export_done", "dump"];
 /// The `delete_context` every exit of the assistant level carries — the working
 /// keys of the level's own rounds, which must not leak one level up. The last three
 /// are the store round trip of `./followup` (GH #1479), cleared at every exit like
-/// any interior marker (GH #494).
-const EXIT_SCRUB: [&str; 7] = [
+/// any interior marker (GH #494); `consult_turn` is the asker's turn a consult
+/// round is keyed with (GH #1658, OR-w3.anstoss.4), scrubbed beside `consult_class`.
+const EXIT_SCRUB: [&str; 8] = [
     "col_phase",
     "consult_class",
+    "consult_turn",
     "consult_id",
     "tool_answerer",
     "cur_origin",

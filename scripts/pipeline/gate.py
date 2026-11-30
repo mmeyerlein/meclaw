@@ -1549,7 +1549,7 @@ def _run_local(o, repo, doc, metadata, db, out, err):
                 "budget": _local_budget(doc_r["stations"]),
                 "deadline_at": _deadline(doc_r["stations"]), "runner": "local",
                 "round": 1, "+env": plus_env,
-                "+cpu_overbook": schedule.CPU_OVERBOOK}
+                "+cpu_overbook": schedule.cpu_overbook(doc.get("repo") or "meclaw")}
     _flake_dispatch(p, db, dispatch, repo, o.mode, doc.get("base"))
     dispatch.update(_flags(o, os.environ.get("MECLAW_GATE_LOCK") or DEFAULT_LOCK, dispatch["stations"]))
     if egon:

@@ -253,7 +253,13 @@ fn recall_shows_nothing_marked_forgotten() {
         block_of(&script, "def muted"),
         block_of(&script, "def names_word"),
         block_of(&script, "def asked_for"),
-        block_of(&script, "def visible_row"),
+        // A5 (w3 fenster): `visible_row` also drops what the window holds.
+        [
+            block_of(&script, "HELD = set()"),
+            block_of(&script, "def held(row)"),
+            block_of(&script, "def visible_row"),
+        ]
+        .join("\n"),
         json!([
             {"closure_source": "forget_request:e2"},
             {"closure_source": "close:s-1"},

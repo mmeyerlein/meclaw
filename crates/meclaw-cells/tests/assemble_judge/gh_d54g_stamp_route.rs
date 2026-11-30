@@ -93,7 +93,7 @@ type Knob = (&'static str, Value);
 
 /// A collector that waits for the stamp (`route_wait_ms` above 0).
 fn waiting() -> Vec<Knob> {
-    vec![("memory_tier", json!("1")), ("route_wait_ms", json!(150))]
+    vec![("memory_leg", json!("1")), ("route_wait_ms", json!(150))]
 }
 
 /// One round row of the turn as the store hands it back.
@@ -480,7 +480,7 @@ fn gh_d54g_stamp_the_second_judge_gets_the_same_view() {
     assert_eq!(
         want,
         json!({"turns": 2, "target": "decide"}),
-        "check of the setup: the first verdict's request is today's"
+        "check of the setup: the first verdict's request is today's (GH #1657: the target alone, its line says what it is)"
     );
 
     let (asked, called) = sharpening(&over, first("simple", 0.7));

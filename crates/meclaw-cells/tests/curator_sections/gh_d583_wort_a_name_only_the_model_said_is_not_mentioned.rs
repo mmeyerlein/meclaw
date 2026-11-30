@@ -38,13 +38,11 @@ fn talky() -> Hive {
 
 fn ask(h: &mut Hive, session: &str, turn: &str, text: &str) -> Vec<Msg> {
     h.out.clear();
-    h.lane(
-        "in_recall_ask",
+    h.open_round(
         json!({"session_id": session, "channel": "test", "audience_set": ROUND_E}),
-        json!({"phase": "recall", "turn_id": turn, "session_id": session, "iter": "0",
-               "recall_query": text, "memory_tier": "1",
-               "recall_window_from": "", "recall_window_to": ""}),
-        json!({"messages": [user(text)]}),
+        session,
+        turn,
+        text,
     );
     h.routed("recall")
 }

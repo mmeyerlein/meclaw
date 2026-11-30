@@ -1474,3 +1474,44 @@ print(json.dumps({"last": s.bundles[-1], "writes": s.writes()}))
     assert_eq!(last[0]["operation"], "select", "{v}");
     assert_eq!(last[0]["table"], "scratch", "{v}");
 }
+
+/// Fix round 1 (review I2): which word windows of a page's claims are names is
+/// asked of the store in ONE select over all of them -- a claim of twelve words
+/// has twenty windows, and a read each put hundreds of selects into one bundle
+/// (the 15 s hop the night is paged against). Two hundred facts of five people
+/// with long claims, one backfill night: a bundle reads the facts table a few
+/// times, and the edges between the five are written.
+#[test]
+fn a_page_of_facts_asks_for_its_names_in_one_select() {
+    let v = sim(r#"
+rng = random.Random(7)
+people = ["Anna Alt", "Bert Berg", "Carla Cramm", "Dora Dehm", "Emil Eck"]
+words = ["garden", "fence", "market", "bakery", "river", "school", "concert", "train",
+         "doctor", "letter", "kitchen", "holiday", "neighbour", "bicycle", "window", "sister"]
+f = []
+for i in range(200):
+    n, m = people[i % 5], people[(i + 1) % 5]
+    w = rng.sample(words, 6)
+    f.append(fact("x%03d" % i, "ex%03d" % i, n,
+                  "%s told %s on Monday that the %s near the %s needs a new %s before the %s and the %s %s."
+                  % tuple([n, m] + w), "01-%02d" % (i % 28 + 1)))
+s = Store({"facts": f})
+night(s, "2025-02-01T00:00:00Z")
+per = [sum(1 for a in b if a.get("table") == "facts" and a.get("operation") == "select")
+       for b in s.bundles]
+print(json.dumps({"facts_selects_max": max(per), "hops": s.max_hops,
+                  "edges": len(s.rows("entity_edges"))}))
+"#);
+    assert!(
+        v["facts_selects_max"].as_u64().unwrap() <= 8,
+        "the names of a page in one select: {v}"
+    );
+    assert!(
+        v["edges"].as_u64().unwrap() >= 10,
+        "the five know each other: {v}"
+    );
+    assert!(
+        v["hops"].as_u64().unwrap() <= 40,
+        "within the TTL of 48: {v}"
+    );
+}

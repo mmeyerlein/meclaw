@@ -4574,6 +4574,7 @@ template versions, and HTTP/OpenAPI conventions for auth, retry and timeout.
 | File watcher | not in scope |
 | Process-group signals | `libc` 0.2, only `killpg`, `SIGTERM`, `SIGKILL` and `pid_t`, unix-only, one module (sanctioned 2026-08-08) |
 | Crypto (vault) | RustCrypto, one choice per job: `argon2` (argon2id, passphrase to key), `chacha20poly1305` (XChaCha20-Poly1305, AEAD at rest), `hmac` plus `sha2` (HMAC-SHA256, what `vault.use` does with a secret instead of handing it out), `getrandom` (nonces and salt), `subtle` (constant-time comparison). Sanctioned 2026-08-16 |
+| Python packages of `code` cells | Exactly one set beyond the standard library: `pydantic-monty` 1.7.0 (MIT) with `pydantic-monty-client` (MIT, module `pydantic_monty`), `pydantic-monty-runtime` (program `monty`; MIT AND Python-2.0.1 AND Apache-2.0) and `typing-extensions` (PSF-2.0). Wheels with version and SHA-256 in `scripts/pydeps.lock`; `scripts/pydeps.py install` verifies and unpacks them without pip and without a venv below `/usr/local` of the system Python, where a cell's default sandbox reads and executes; `check` names the set laid or what is missing (GH #1666) |
 | Key agreement | `x25519-dalek`, for the vault's sealed-box delivery (R3): the recipient names an ephemeral public key and the vault seals against it. Exactly one group, no curve choice at config level. The box key falls out of the row above via HMAC-SHA256; `hkdf` and `crypto_box` were deliberately left out. Sanctioned 2026-08-26 |
 
 ## Repo structure and tests

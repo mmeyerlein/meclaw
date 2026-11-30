@@ -11,6 +11,9 @@ pub mod factory;
 pub(crate) mod latency;
 pub(crate) mod output;
 pub(crate) mod package;
+/// GH #1678 (R-W3-4): the key lists of the model package, read from the
+/// registry's schema file at start.
+pub mod package_schema;
 pub mod params;
 pub(crate) mod partial;
 pub(crate) mod sanitize;

@@ -49,7 +49,7 @@ use crate::curator_hive; // harness_fold: mod curator_hive;
 use crate::curator_profiles; // harness_fold: mod curator_profiles;
 
 use curator_hive::*;
-use meclaw_core::serde_json::{self as sj, Value, json};
+use meclaw_core::serde_json::{self as sj, Map, Value, json};
 
 const EA: &str = r#"["member:a","member:e"]"#;
 const EB: &str = r#"["member:b","member:e"]"#;
@@ -163,13 +163,11 @@ fn sow(
 /// declared); every `recall` that left the hive for it.
 fn ask_as(h: &mut Hive, round: &Value, session: &str, turn: &str, text: &str) -> Vec<Msg> {
     h.out.clear();
-    h.lane(
-        "in_recall_ask",
+    h.open_round(
         json!({"session_id": session, "channel": "test", "audience_set": round}),
-        json!({"phase": "recall", "turn_id": turn, "session_id": session, "iter": "0",
-               "recall_query": text, "memory_tier": "1",
-               "recall_window_from": "", "recall_window_to": ""}),
-        json!({"messages": [user(text)]}),
+        session,
+        turn,
+        text,
     );
     h.routed("recall")
 }
@@ -773,7 +771,7 @@ fn a_carried_candidate_leaves_the_question_alone() {
         } else {
             assert_eq!(parts, ["", ""], "no candidates, no pair");
         }
-        sent.push(json!({"hop": asks[0].hop, "body": asks[0].body}));
+        sent.push(json!({"hop": without_held_since(&asks[0].hop), "body": asks[0].body}));
     }
     assert_eq!(sent[1], sent[0], "byte for byte the ask without candidates");
 }
@@ -859,7 +857,10 @@ fn a_turn_without_candidates_leaves_as_before() {
         if track == "off" {
             assert_eq!(candidate_ops(&h), Vec::<Value>::new(), "off: no read");
         }
-        sent.push((track, json!({"hop": asks[0].hop, "body": asks[0].body})));
+        sent.push((
+            track,
+            json!({"hop": without_held_since(&asks[0].hop), "body": asks[0].body}),
+        ));
     }
     for (track, msg) in &sent[1..] {
         assert_eq!(
@@ -867,4 +868,17 @@ fn a_turn_without_candidates_leaves_as_before() {
             "{track}: byte for byte the empty table's ask"
         );
     }
+}
+
+/// GH #1658: the hop of an ask without `recall_held_since` -- the wall time
+/// of each hive's own oldest raw turn, two hives, two clocks -- after
+/// checking it is set. The rest is compared byte for byte.
+fn without_held_since(hop: &Map<String, Value>) -> Map<String, Value> {
+    let mut hop = hop.clone();
+    let held = hop.remove("recall_held_since").unwrap_or(Value::Null);
+    assert!(
+        held.as_str().is_some_and(|t| !t.is_empty()),
+        "the ask names since when the window holds the session: {held:?}"
+    );
+    hop
 }

@@ -377,6 +377,7 @@ async fn a_required_call_on_anthropic_without_thinking_asks_for_any_tool() {
 /// `$reset` of it -- back to the birth value, the forced call again.
 #[tokio::test]
 async fn a_package_that_cannot_force_the_call_degrades_to_auto_and_says_so_once() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let warns = Warns::default();
     let _guard = tracing::subscriber::set_default(warns.clone());
     let mock = MockOpenAI::start(

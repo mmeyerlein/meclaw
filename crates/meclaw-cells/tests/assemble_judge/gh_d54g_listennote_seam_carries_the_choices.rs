@@ -24,7 +24,7 @@ const FRESH: &str = "2999-01-01T00:00:00.000000Z";
 const TEXT: &str = "My knee has hurt since yesterday.";
 
 fn waiting() -> Vec<(&'static str, Value)> {
-    vec![("memory_tier", json!("1")), ("route_wait_ms", json!(150))]
+    vec![("memory_leg", json!("1")), ("route_wait_ms", json!(150))]
 }
 
 fn leg(role: &str, payload: Value) -> Value {

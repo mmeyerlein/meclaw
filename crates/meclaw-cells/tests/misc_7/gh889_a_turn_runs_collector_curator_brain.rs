@@ -1254,6 +1254,7 @@ async fn a_cogny_consult_runs_collector_curator_brain_and_writes_no_episode() {
 /// and from nowhere else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_briefed_peer_turn_reaches_the_provider_framed_and_in_the_legend() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !shipped() {
         eprintln!("a template of this road did not travel into this tree -- skipped (GH #49)");
         return;
@@ -1360,7 +1361,7 @@ fn the_talky_curator_renders_the_nothing_form_its_splitter_cuts() {
     assert!(!form.is_empty(), "talky's splitter speaks a sidecar");
     let curator = read_json(&repo("templates/talky/curator/config.json"));
     assert_eq!(
-        curator["cell"]["template"], "curator@4.1.0",
+        curator["cell"]["template"], "curator@4.2.0",
         "the ref this road boots: {curator}"
     );
     assert_eq!(
@@ -1373,12 +1374,21 @@ fn the_talky_curator_renders_the_nothing_form_its_splitter_cuts() {
             .as_object()
             .cloned()
             .unwrap_or_default();
+        // GH #1658: the level sets its curator's `push.memory_tier` (the tier
+        // moved from the collector to the curator); `push` holds no half of the
+        // nothing-form, so that one key is no override of it.
         assert!(
             !over
                 .keys()
-                .any(|k| k == "splitter" || k.starts_with("curator")),
+                .any(|k| k == "splitter" || (k.starts_with("curator") && k != "curator/push")),
             "{level} overrides neither half, so both stay equal: {over:?}"
         );
+        if let Some(push) = over.get("curator/push").and_then(Value::as_object) {
+            assert!(
+                push.keys().all(|k| k == "memory_tier"),
+                "{level} sets only the curator's tier at `push`: {push:?}"
+            );
+        }
     }
     // GH #892: cogny grew the talky's splitter, and its curator renders the
     // form that splitter cuts, byte for byte, the same way.

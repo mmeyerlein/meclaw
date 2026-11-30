@@ -319,8 +319,15 @@ fn without(v: &Value, drop: &[&str]) -> Value {
 
 /// The wall's own clock in an answer: `seq` is microseconds of the run that
 /// wrote the row, `at`/`first_at`/`last_at` its wall-clock stamps -- they
-/// differ between any two runs, hidden rows or not. Everything else stays.
-const RUN_CLOCK: [&str; 4] = ["seq", "at", "first_at", "last_at"];
+/// differ between any two runs, hidden rows or not; `next_before` is the
+/// `seq` of an outline page's oldest row (GH #1655), the same clock -- where
+/// the cursor stands on a wall of fixed seqs is held by
+/// `curator_history::a_page_is_the_same_beside_rows_the_round_may_not_see`;
+/// `next` of a search is the `seq` of its last shown hit (GH #1656), the same
+/// clock again -- on a fixed wall it is held by
+/// `curator_history::the_order_is_the_same_beside_rows_the_round_may_not_see`.
+/// Everything else stays.
+const RUN_CLOCK: [&str; 6] = ["seq", "at", "first_at", "last_at", "next_before", "next"];
 
 fn all_text(v: &Value) -> String {
     sj::to_string(v).unwrap_or_default()
@@ -544,22 +551,15 @@ fn a_history_page_of_a_round_is_the_same_beside_rows_it_may_not_see() {
 
 // ═══════════════════════════════════════════════════════════════ the push
 
-/// The hop of the collector's ask (collector `head` + `recall_ask`).
-fn ask_hop(session: &str, turn: &str, text: &str) -> Value {
-    json!({"phase": "recall", "turn_id": turn, "session_id": session, "iter": "0",
-           "recall_query": text, "memory_tier": "1",
-           "recall_window_from": "", "recall_window_to": ""})
-}
-
 /// The collector's ask of the probe turn in `round`; the one `recall` that
 /// left the hive for it.
 fn push_ask(h: &mut Hive, round: &str) -> Msg {
     h.out.clear();
-    h.lane(
-        "in_recall_ask",
+    h.open_round(
         json!({"session_id": SESSION, "channel": "test", "audience_set": round}),
-        ask_hop(SESSION, PROBE_TURN, PROBE_SAYS),
-        json!({"messages": [user(PROBE_SAYS)]}),
+        SESSION,
+        PROBE_TURN,
+        PROBE_SAYS,
     );
     let asks = h.routed("recall");
     assert_eq!(asks.len(), 1, "every ask leaves exactly once: {:?}", h.out);
@@ -578,8 +578,18 @@ fn the_push_window_of_a_round_is_the_same_beside_rows_it_may_not_see() {
     }
     let mut a = track(false);
     let mut b = track(true);
-    let qa = push_ask(&mut a, ROUND_EA);
-    let qb = push_ask(&mut b, ROUND_EA);
+    let mut qa = push_ask(&mut a, ROUND_EA);
+    let mut qb = push_ask(&mut b, ROUND_EA);
+    // GH #1658: `recall_held_since` is the wall time of each track's own
+    // oldest raw turn -- two hives, two clocks; it is compared apart: set in
+    // both, and the rest of the ask byte for byte.
+    for q in [&mut qa, &mut qb] {
+        let held = q.hop.remove("recall_held_since").unwrap_or(Value::Null);
+        assert!(
+            held.as_str().is_some_and(|t| !t.is_empty()),
+            "the ask names since when the window holds the session: {held:?}"
+        );
+    }
     let query = qa.hop["recall_query"].as_str().unwrap_or("").to_string();
     assert!(
         query.contains("Rossio") && query.ends_with(PROBE_SAYS),
@@ -952,11 +962,16 @@ fn turn_id_of(canon: &str, n: usize) -> String {
     format!("{SESSION}#{}-{n}", &sha256_hex(canon)[..8])
 }
 
-/// A `turn_write` without the episode's wall-clock stamp (`happened_at`),
-/// which differs between two runs whatever the ledger holds.
+/// A `turn_write` without the episode's wall-clock stamps (`happened_at`,
+/// and since GH #1660 the `seq` of its `wall_ref`, the wall's clock reading
+/// at ingest), which differ between two runs whatever the ledger holds; the
+/// reference's curator, hash and nth stay compared.
 fn episode(m: &Msg) -> (Value, Vec<Value>) {
     let mut hop = m.hop.clone();
     hop.remove("happened_at");
+    if let Some(r) = hop.get_mut("wall_ref").and_then(Value::as_object_mut) {
+        r.remove("seq");
+    }
     (Value::Object(hop), m.messages())
 }
 

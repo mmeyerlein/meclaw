@@ -489,6 +489,14 @@ slow-timeout = { period = "60s", terminate-after = 22 }
 filter = 'binary_id(=meclaw-cells::710_the_sheet_holds_in_both_engines_browser)'
 slow-timeout = { period = "60s", terminate-after = 9 }
 
+# w3 flakes2 (GH #1699, review I1): the timer proof of GH #1209 runs its driver
+# under the same sheet marker (`browser_run::sheet_run()` + `outside()`), so it
+# carries the sheet's leash; with the profile's 240 s a hang died before its
+# `HANG:` line. Same sum as the sheet: 520 s at factor 1, 9 x 60 s = 540 s.
+[[profile.default.overrides]]
+filter = 'binary_id(=meclaw-cells::gh1209_the_timer_warms_as_the_colour_did_browser)'
+slow-timeout = { period = "60s", terminate-after = 9 }
+
 # The same two leashes in the QUOTA profile (K8, OR-T17-15; Welle-Merge R<->N, NS;
 # OR-T18-7): there the marks run scaled by `MECLAW_TEST_TIME_FACTOR`, the leash above
 # knows no factor, and a profile's own overrides are read before the default ones. The
@@ -504,6 +512,12 @@ slow-timeout = { period = "60s", terminate-after = 64 }
 
 [[profile.quota.overrides]]
 filter = 'binary_id(=meclaw-cells::710_the_sheet_holds_in_both_engines_browser)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+# w3 flakes2 (GH #1699, review I1): the timer proof of GH #1209 under the sheet
+# marker, as the sheet: 520 s x 3 = 1560 s -> 26 x 60 s.
+[[profile.quota.overrides]]
+filter = 'binary_id(=meclaw-cells::gh1209_the_timer_warms_as_the_colour_did_browser)'
 slow-timeout = { period = "60s", terminate-after = 26 }
 
 # ---------------------------------------------------------------------------

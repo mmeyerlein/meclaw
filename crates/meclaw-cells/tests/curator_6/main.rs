@@ -3,12 +3,20 @@
 
 #[path = "../support/composite_colony.rs"]
 pub mod composite_colony;
+#[path = "../support/curator_feed.rs"]
+pub mod curator_feed;
 #[path = "../support/curator_hive.rs"]
 pub mod curator_hive;
+#[path = "../support/curator_moveout.rs"]
+pub mod curator_moveout;
 #[path = "../support/curator_profiles.rs"]
 pub mod curator_profiles;
 #[path = "../support/curator_target.rs"]
 pub mod curator_target;
+pub mod gh_d58_form_a_warm_call_only_appends;
+pub mod gh_d58_form_after_a_round_without_an_answer_the_rebuild_is_applied;
+pub mod gh_d58_form_an_older_recall_block_goes_only_in_a_rebuild;
+pub mod gh_d58_form_left_out_ends_where_the_summary_covers_the_pair;
 pub mod gh_d58_form_mutant_a_cut_per_call_trips_the_watch;
 pub mod gh_d58_form_mutant_a_dropped_answer_trips_window_lost;
 pub mod gh_d58_form_recall_in_wall_off_is_byte_identical;
@@ -60,3 +68,4 @@ pub mod gh_d58_v5_a_recall_of_a_multiline_answer_is_sent_once;
 pub mod mock_openai;
 #[path = "../support/note_once.rs"]
 pub mod note_once;
+pub mod or_w2_55_a_delegation_without_a_feed_entry_is_still_booked;

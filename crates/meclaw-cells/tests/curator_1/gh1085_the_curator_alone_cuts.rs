@@ -747,13 +747,11 @@ fn every_ask_carries_the_window() {
     let mut h = talky();
     let ask = |h: &mut Hive, turn: &str| {
         h.out.clear();
-        h.lane(
-            "in_recall_ask",
+        h.open_round(
             json!({"session_id": "s1", "channel": "test", "audience_set": ROUND_E}),
-            json!({"phase": "recall", "turn_id": turn, "session_id": "s1", "iter": "0",
-                   "recall_query": "Who is my son?", "memory_tier": "1",
-                   "recall_window_from": "", "recall_window_to": ""}),
-            json!({"messages": [user("Who is my son?")]}),
+            "s1",
+            turn,
+            "Who is my son?",
         );
         let asks = h.routed("recall");
         assert_eq!(asks.len(), 1, "{:?}", h.stderr);

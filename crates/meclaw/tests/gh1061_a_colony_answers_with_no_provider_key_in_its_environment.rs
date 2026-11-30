@@ -327,6 +327,8 @@ fn build_root(root: &Path, stubs: &Stubs) {
         &repo("templates/access"),
         &root.join("templates").join("access"),
     );
+    // GH #1678: the start reads the llm package schema from the template tree.
+    meclaw_testing::package_schema::copy_repo_package_schema(&root.join("templates"));
     std::fs::write(root.join(".env"), "GH1061_NOTE=nothing-secret-here\n").unwrap();
     let main = root.join("main");
 

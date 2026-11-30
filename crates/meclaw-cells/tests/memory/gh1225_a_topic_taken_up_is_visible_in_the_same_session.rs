@@ -395,6 +395,9 @@ fn gate(query: &str, rows: Value) -> String {
             "ASKED_WORDS",
             "def names_word",
             "def asked_for",
+            // A5 (w3 fenster): `visible_row` now also drops what the window holds.
+            "HELD = set()",
+            "def held(row)",
             "def visible_row",
         ]
         .iter()

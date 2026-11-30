@@ -683,122 +683,68 @@ fn merge_with(rows: &[Value], params: Value) -> Value {
     out[0].clone()
 }
 
-fn folded() -> Value {
-    merge_with(&fold_rows(), json!({"tools": ["*"], "fold_tools": "1"}))
-}
-
+/// GH #1671 (R-78-4): the collector folds nothing any more. The statements of
+/// the fold (families by name prefix, the op enum and signature lines, the
+/// first sentence, the one switch) moved to the policy that builds the form:
+/// `curator_lead/gh1671_the_policy_folds_what_the_collector_folded.rs`. What
+/// stays here is the collector's half: it writes the whole menu, every
+/// declaration as it came, whatever a config still says about a fold.
 #[test]
-fn a_folded_menu_groups_the_tools_by_their_name_prefix() {
-    let msg = folded();
+fn the_collector_writes_the_whole_menu_for_the_policy_to_fold() {
+    let msg = merge_with(&fold_rows(), json!({"tools": ["*"], "fold_tools": "1"}));
     assert_eq!(
         names(&msg),
-        want(&["bash", "file", "file_ws", MEM, "orga", "orga_change", "web"]),
-        "first name segment, the workspace its own family, op tools single, a family needs \
-         two members: {msg:#?}"
+        want(&[
+            "bash",
+            "file",
+            "file_read",
+            "file_write",
+            "file_ws_diff",
+            "file_ws_open",
+            MEM,
+            "orga_change",
+            "orga_find",
+            "orga_note",
+            "web_fetch",
+            "web_search"
+        ]),
+        "the collector gathers every tool; the grouping is the policy's form: {msg:#?}"
     );
-    assert_eq!(msg["header"]["menu_count"], "7");
-    assert_eq!(msg["header"]["menu_folded"], "file,file_ws,orga,web");
-    assert_eq!(
-        msg["header"]["menu_shadowed"], "file",
-        "the tools hive's `file` loses to the file family and says so: {msg:#?}"
-    );
+    assert_eq!(msg["header"]["menu_count"], "12");
+    assert!(msg["header"].get("menu_folded").is_none(), "{msg:#?}");
+    assert!(msg["header"].get("menu_shadowed").is_none(), "{msg:#?}");
     let file = leaf(&msg, "file");
+    let file = if file.get("function").is_some() {
+        file["function"].clone()
+    } else {
+        file
+    };
     assert_eq!(
-        file["function"]["parameters"]["properties"]["op"]["enum"],
-        json!(["read", "write", "help"]),
-        "the `file` leaf is the family, not the tools hive's tool: {file:#?}"
+        file["parameters"]["properties"]["op"],
+        json!({"type": "string"}),
+        "the `file` leaf is the tools hive's own tool, whole: {file:#?}"
     );
-}
-
-#[test]
-fn a_family_declares_an_op_enum_one_signature_line_per_op_and_free_args() {
-    let msg = folded();
-    let file = leaf(&msg, "file");
-    let params = &file["function"]["parameters"];
-    // orch-7 (K-DISPATCHER M-1): `args` is required too -- a call `F{op}`
-    // without it is not unfolded by the dispatcher and dead-letters as tool `F`.
-    assert_eq!(params["required"], json!(["op", "args"]));
-    assert_eq!(
-        params["properties"]["args"]["type"], "object",
-        "free args: {params:#?}"
-    );
-    assert!(
-        params["properties"]["args"]["description"]
-            .as_str()
-            .is_some_and(|d| d.contains("`{}`")),
-        "an op without parameters (help) passes `{{}}`: {params:#?}"
-    );
-    assert!(
-        params["properties"]["args"].get("properties").is_none(),
-        "no union of the ops' parameters: {params:#?}"
-    );
-    let text = file["function"]["description"]
-        .as_str()
-        .expect("description");
-    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("- ")).collect();
-    assert_eq!(
-        lines,
-        vec![
-            "- read(file, offset?): Describe a file -- path, kind, size.",
-            "- write(file, text): Write a file.",
-            "- help(op?, query?): the full schema of one op, or the op list.",
-        ],
-        "first sentence, no address phrase, `?` for the optional, sorted, help last: {text}"
-    );
-}
-
-/// OR-WG-4 (GH #1260): the hint level keeps the FIRST sentence of a
-/// description and nothing else (`tool_scope::first_sentence`). For a family
-/// that sentence was "2 operations on `web`." -- a count and no names, so a
-/// model at hint level could not know what to ask `help` about. The head's
-/// first sentence names the ops now.
-#[test]
-fn the_first_sentence_of_a_family_names_its_ops() {
-    let msg = folded();
-    for (family, ops) in [("file", "read, write"), ("web", "fetch, search")] {
-        let text = leaf(&msg, family)["function"]["description"]
-            .as_str()
-            .expect("description")
-            .to_string();
-        let first = text.lines().next().unwrap_or_default();
-        let end = first.find(". ").map_or(first.len(), |i| i + 1);
-        let sentence = &first[..end];
-        assert!(
-            sentence.contains(&format!("`{family}`: {ops}")) && sentence.contains("`help`"),
-            "the first sentence names the ops and the way to their arguments: {sentence:?}"
-        );
-    }
 }
 
 #[test]
 fn the_fold_ships_off_and_is_one_switch() {
     let flat = merge_with(&fold_rows(), json!({"tools": ["*"]}));
-    assert!(
-        names(&flat).contains("file_read") && names(&flat).contains("orga_find"),
-        "off writes the flat menu: {flat:#?}"
-    );
+    let knob = merge_with(&fold_rows(), json!({"tools": ["*"], "fold_tools": "1"}));
     assert_eq!(
-        flat["header"]["menu_folded"], "",
-        "present and empty: {flat:#?}"
-    );
-    assert_eq!(
-        flat["header"]["menu_shadowed"], "",
-        "present and empty: {flat:#?}"
-    );
-    assert_eq!(
-        folded()["system"]["tools"].to_string(),
-        folded()["system"]["tools"].to_string(),
-        "the same rows give the same bytes"
+        flat["system"]["tools"].to_string(),
+        knob["system"]["tools"].to_string(),
+        "the collector has no fold to switch: the same rows give the same bytes"
     );
     let cfg = shipped("collector/assemble/config.json").expect("the template");
-    assert_eq!(cfg["params"]["fold_tools"], "0");
-    assert_eq!(cfg["contract"]["settings"]["fold_tools"]["default"], "0");
+    assert!(
+        cfg["params"].get("fold_tools").is_none(),
+        "the switch is the policy's"
+    );
+    assert!(cfg["contract"]["settings"].get("fold_tools").is_none());
+    // The family rule stays: `help` answers out of the menu store by it.
     assert_eq!(cfg["params"]["fold_families"], json!(["file_ws"]));
     let src = cfg["params"]["script_inline"].as_str().expect("script");
-    assert!(
-        src.contains("_str(\"fold_tools\", \"0\")"),
-        "the script's fallback"
-    );
+    assert!(!src.contains("\"fold_tools\""), "no read of the old switch");
     assert!(
         src.contains("_list(\"fold_families\", [\"file_ws\"])"),
         "the script's fallback"

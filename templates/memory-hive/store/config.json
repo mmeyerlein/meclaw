@@ -23,7 +23,15 @@
         "muted_at": "text",
         "mute_source": "text",
         "mute_words": "text",
-        "unmuted_at": "text"
+        "unmuted_at": "text",
+        "wall_ref": {
+          "type": "text",
+          "default": ""
+        },
+        "wall_unresolved": {
+          "type": "text",
+          "default": ""
+        }
       },
       "topics": {
         "id": "text",

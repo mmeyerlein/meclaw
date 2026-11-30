@@ -48,6 +48,7 @@ async fn send(cell: &mut LlmCell, db: &mut DbConn, body: Value) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gh_d58_target_an_llm_cell_carries_its_window_profile_in_the_package_line() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     let profile = json!({"keep_recent": 6, "window": "turn", "speaks": true,
                          "instructions": {"slot": "voice_rules", "text": "Be short."}});
     let params = LlmParams::parse(&json!({

@@ -1656,6 +1656,16 @@ class Gate(unittest.TestCase):
         # GH #1199 R1.2), and the merge module loads half the package
         shutil.copytree(SCRIPTS / "pipeline", os.path.join(self.main, "scripts", "pipeline"),
                         dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+        # GH #1708: ... but never the real hygiene.py -- pre's check `hygiene`
+        # would measure the host's own disk (build04, 54.8 G < 60 G reserve:
+        # four tests red); a fake with exit 0 that logs its words, as LaneVerb's
+        # `_fake_hygiene`
+        self.hygiene_log = os.path.join(base, "hygiene.log")
+        write(self.main, "scripts/pipeline/hygiene.py",
+              "import sys\n"
+              "with open(%r, 'a') as fh:\n"
+              "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+              "sys.exit(0)\n" % self.hygiene_log)
         # ... whose lazy imports (`metrics`) leave byte code after the stamp;
         # the real tree ignores it (.gitignore), so does this one
         write(self.main, ".gitignore", "__pycache__/\n")
@@ -1766,6 +1776,19 @@ class Gate(unittest.TestCase):
                 self.assertEqual(2, res.returncode, res.stdout + res.stderr)
                 self.assertIn("run strand.sh pre first (tree changed since", res.stderr)
                 self.assertIn(rel, res.stderr)
+
+    def test_pre_never_measures_the_real_disk(self):
+        # GH #1708: the copytree above brought the REAL hygiene.py, so pre's
+        # check `hygiene` measured the lane's own disk -- on build04 (54.8 G
+        # free < 60 G reserve) four Gate tests went red. A reserve above any
+        # real disk proves the check stays a fake here.
+        self.env["MECLAW_GATE_LANE_MIN_FREE_G"] = "999999999"
+        self.commit_in_wt("docs/a.md", "# a\n\nnew\n")
+        res = self.strand("pre", "--no-lane")
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertRegex(res.stdout, r"PRE hygiene \S+ GREEN")
+        with open(self.hygiene_log, encoding="utf-8") as fh:
+            self.assertIn("check --local", fh.read())
 
     def test_gate_no_pre_requires_reason_and_records_it(self):
         res = self.strand("gate", "--wave", "w-2026-01-01", "--no-pre")

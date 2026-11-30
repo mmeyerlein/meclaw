@@ -310,10 +310,14 @@ fn every_edge_around_the_one_talky_has_a_twin_around_the_other() {
     // `. -> ./talky-chat`, `. -> ./cogny`), and a refusal comes back out of each rim
     // on `model_refused` (`./talky -> .` and its twins): one pair per keeper, one
     // around the core.
+    // GH #1659 (wandtraeger): one hundred and fifty-six -- the core's curator
+    // carries its wall across a rebirth too: `in_export` and `in_import` into
+    // `./cogny`, `export_done` and `dump` out of it. The keepers had their four
+    // transfer edges each already (GH #712), so nothing new stands around a keeper.
     assert_eq!(
         hp.graph.edges.len(),
-        152,
-        "one hundred and fifty-two edges, sixty-one around each keeper. The number is asserted \
+        156,
+        "one hundred and fifty-six edges, sixty-one around each keeper. The number is asserted \
          so that an edge added on one side and forgotten on the other is loud"
     );
 }

@@ -21,7 +21,7 @@
         {
           "route": "in_bundle",
           "context": [],
-          "because": "a memory bundle, coming back from whatever keeps this agent's memory -- the AMBIENT leg of a turn, and the only meaning this lane has since GH #552. `memory_tier` stays empty here (a problem solver asks on purpose), so nothing in the shipped core fires it; a tree that switches the ambient leg on gets its bundle here. The DELIBERATE lookup went the other way: `memory_recall` is an ordinary tool name since cogny@5.0.0, the member's own memory hive declares and answers it, and its result arrives on `in_tool` under the id the round is waiting on. Until then this lane carried both, told apart by a `hop.memory_call_id` the request carried out ([#528](https://github.com/mmeyerlein/meclaw/issues/528), [#552](https://github.com/mmeyerlein/meclaw/issues/552)). Since GH #895 the ask leaves through `./curator`, which builds its question, and a bundle carrying `context.gap_ask` -- the curator's own lookup of a gap -- goes back to `./curator` and never to the collector"
+          "because": "a memory bundle, coming back from whatever keeps this agent's memory -- the AMBIENT leg of a turn, and the only meaning this lane has since GH #552. Since GH #1658 the curator alone decides whether a round is asked (`curator/push.memory_tier`, empty here: a problem solver asks on purpose), so nothing in the shipped core asks; a tree that sets it gets its bundle here, and without it the curator hands the collector an empty leg at once (`./curator -> ./collector` on `bundle`). The DELIBERATE lookup went the other way: `memory_recall` is an ordinary tool name since cogny@5.0.0, the member's own memory hive declares and answers it, and its result arrives on `in_tool` under the id the round is waiting on. Until then this lane carried both, told apart by a `hop.memory_call_id` the request carried out ([#528](https://github.com/mmeyerlein/meclaw/issues/528), [#552](https://github.com/mmeyerlein/meclaw/issues/552)). Since GH #895 the ask leaves through `./curator`, which builds its question, and a bundle carrying `context.gap_ask` -- the curator's own lookup of a gap -- goes back to `./curator` and never to the collector"
         },
         {
           "route": "in_pack",
@@ -76,6 +76,16 @@
         {
           "route": "in_stats",
           "because": "a question an observer asks about this brain's window (GH #926): the hop keys of the curator's own `in_stats` (`stats_tag`, `stats_from`, `stats_to`, `stats_kinds`, `stats_samples`), handed unchanged to `./curator`, which counts its ledger and answers on `stats`"
+        },
+        {
+          "route": "in_export",
+          "because": "a demand that this core hand out the one store it owns that a member cannot recompute: the wall of `./curator` (GH #1659). The lane crosses this level unchanged; the curator files its wall under its own path (`cogny/curator`) and says `export_done`. No turn",
+          "context": []
+        },
+        {
+          "route": "in_import",
+          "because": "one such wall, for a core that is already running (GH #1659). It crosses to `./curator` unchanged; only an empty wall takes it, and the receipt rides `dump`. No turn",
+          "context": []
         }
       ],
       "emits": [
@@ -97,7 +107,7 @@
         },
         {
           "route": "recall",
-          "because": "a memory read the brain ASKED for -- the AMBIENT leg of a turn, and the only meaning this lane has since GH #552. `memory_tier` is empty here on purpose, so the shipped core fires it never; a tree that switches the ambient leg on gets a request carrying `hop.recall_query` and the two window keys, and the answer comes back on `in_bundle`. From 4.4.0 to 4.6.1 the lane carried a TOOL call as well, with `hop.memory_call_id` naming the call it belonged to; the member's own memory hive declares and answers `memory_recall` now, the call leaves on the ordinary `tool` lane, and the result comes back on `in_tool` ([#528](https://github.com/mmeyerlein/meclaw/issues/528), [#552](https://github.com/mmeyerlein/meclaw/issues/552))"
+          "because": "a memory read the brain ASKED for -- the AMBIENT leg of a turn, and the only meaning this lane has since GH #552. `curator/push.memory_tier` is empty here on purpose (since GH #1658 the curator asks when the round opens, the collector no longer does), so the shipped core fires it never; a tree that sets it gets a request carrying `hop.recall_query` and the two window keys, and the answer comes back on `in_bundle`. From 4.4.0 to 4.6.1 the lane carried a TOOL call as well, with `hop.memory_call_id` naming the call it belonged to; the member's own memory hive declares and answers `memory_recall` now, the call leaves on the ordinary `tool` lane, and the result comes back on `in_tool` ([#528](https://github.com/mmeyerlein/meclaw/issues/528), [#552](https://github.com/mmeyerlein/meclaw/issues/552))"
         },
         {
           "route": "error",
@@ -133,6 +143,14 @@
           "because": "the curator's answer to one `in_stats`, unchanged: `stats: {from, to, counts, samples, truncated}` with `hop.stats_tag` echoed, `hop.error_code` and `hop.detail` (`templates/curator/README.md`). One answer per question; the asker matches it by its tag"
         },
         {
+          "route": "export_done",
+          "because": "`./curator` has written its wall out completely (GH #1659): `hop.export_hive` names it by its path, `hop.seed_dir` the directory relative to its fence"
+        },
+        {
+          "route": "dump",
+          "because": "the receipt of one applied wall, raised by `./curator` (GH #1659). Drain it with a PLAIN `hop.route == 'dump'` edge"
+        },
+        {
           "route": "thing_seen",
           "because": "the things the model named in the section `things` of an answer (GH #949), which the objects hive offers and checks: `./curator` hands the section on as this composition registered it (`sections`, lane `thing_seen`, `cap_share` 0.1, GH #1473) -- the splitter's `{messages: [], section, payload: {items: [{name, kind?, note?}]}}`, `hop.turn_id` the turn it answered, the round in `context.audience_set`. The section itself never leaves on `sidecar`: the splitter hands `things` to the curator like `window`, `gap` and `memory`, so one answer yields one `thing_seen` and no copy of it"
         },
@@ -163,12 +181,28 @@
         {
           "from": ".",
           "to": "./collector",
-          "condition": "has(hop.route) && hop.route == 'in_turn'"
+          "condition": "has(hop.route) && hop.route == 'in_turn'",
+          "modifier": {
+            "set_hop": {
+              "turn_id": "has(hop.turn_id) && hop.turn_id != '' ? hop.turn_id : (has(context.turn_id) && context.turn_id != '' ? context.turn_id : (has(hop.tool_call_id) && hop.tool_call_id != '' ? (has(context.consult_turn) && context.consult_turn != '' ? context.consult_turn + ':' + hop.tool_call_id : hop.tool_call_id) : (has(hop.consult_id) ? hop.consult_id : '')))"
+            }
+          }
+        },
+        {
+          "from": ".",
+          "to": "./curator",
+          "condition": "has(hop.route) && hop.route == 'in_turn'",
+          "modifier": {
+            "set_hop": {
+              "route": "'in_round_open'",
+              "turn_id": "has(hop.turn_id) && hop.turn_id != '' ? hop.turn_id : (has(context.turn_id) && context.turn_id != '' ? context.turn_id : (has(hop.tool_call_id) && hop.tool_call_id != '' ? (has(context.consult_turn) && context.consult_turn != '' ? context.consult_turn + ':' + hop.tool_call_id : hop.tool_call_id) : (has(hop.consult_id) ? hop.consult_id : '')))"
+            }
+          }
         },
         {
           "from": ".",
           "to": "./collector",
-          "condition": "has(hop.route) && (hop.route == 'in_tool' || hop.route == 'in_bundle' || hop.route == 'in_menu') && !(hop.route == 'in_bundle' && has(context.gap_ask) && context.gap_ask != '')"
+          "condition": "has(hop.route) && (hop.route == 'in_tool' || hop.route == 'in_bundle' || hop.route == 'in_menu') && !(hop.route == 'in_bundle' && has(context.gap_ask) && context.gap_ask != '') && !(hop.route == 'in_tool' && has(context.code_mark) && context.code_mark != '')"
         },
         {
           "from": ".",
@@ -235,9 +269,7 @@
               "target": "'brain'"
             },
             "restore_ttl": true,
-            "set_context": {
-              "tools_folded": "has(hop.tools_folded) ? hop.tools_folded : ''"
-            }
+            "set_context": {}
           }
         },
         {
@@ -254,7 +286,8 @@
               "chars_per_token": "has(hop.chars_per_token) ? hop.chars_per_token : ''",
               "tokens_per_image": "has(hop.tokens_per_image) ? hop.tokens_per_image : ''",
               "curator_target": "has(hop.target) ? hop.target : ''",
-              "call_kind": "has(hop.call_kind) ? hop.call_kind : ''"
+              "call_kind": "has(hop.call_kind) ? hop.call_kind : ''",
+              "tools_folded": "has(hop.tools_folded) ? hop.tools_folded : ''"
             },
             "restore_ttl": true
           }
@@ -276,6 +309,19 @@
           "modifier": {
             "set_hop": {
               "route": "'in_schemas'"
+            }
+          }
+        },
+        {
+          "from": "./curator",
+          "to": "./collector",
+          "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'bundle'",
+          "modifier": {
+            "set_hop": {
+              "route": "'in_bundle'"
+            },
+            "set_context": {
+              "turn_id": "hop.turn_id"
             }
           }
         },
@@ -427,16 +473,6 @@
               "recall_input_soft",
               "tools_folded"
             ]
-          }
-        },
-        {
-          "from": "./collector",
-          "to": "./curator",
-          "condition": "has(hop.route) && hop.route == 'recall'",
-          "modifier": {
-            "set_hop": {
-              "route": "'in_recall_ask'"
-            }
           }
         },
         {
@@ -609,6 +645,52 @@
           }
         },
         {
+          "from": "./dispatcher",
+          "to": "./curator",
+          "condition": "has(hop.route) && hop.route == 'tool' && has(hop.tool_name) && hop.tool_name == 'code'",
+          "modifier": {
+            "set_hop": {
+              "route": "'in_code_call'"
+            }
+          }
+        },
+        {
+          "from": "./curator",
+          "to": ".",
+          "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'tool' && has(hop.code_mark) && hop.code_mark != ''",
+          "modifier": {
+            "set_hop": {
+              "recall_input_soft": "has(hop.tool_name) && hop.tool_name == 'memory_recall' && has(context.recall_input_soft) ? context.recall_input_soft : ''"
+            },
+            "set_context": {
+              "input_soft": "has(hop.input_soft) ? hop.input_soft : ''",
+              "code_mark": "hop.code_mark"
+            },
+            "delete_context": [
+              "col_phase",
+              "curator_call",
+              "call_kind",
+              "curator_target",
+              "tool_answerer",
+              "recall_input_soft",
+              "tools_folded"
+            ],
+            "delete_hop": [
+              "code_mark"
+            ]
+          }
+        },
+        {
+          "from": ".",
+          "to": "./curator",
+          "condition": "has(hop.route) && hop.route == 'in_tool' && has(context.code_mark) && context.code_mark != ''",
+          "modifier": {
+            "set_hop": {
+              "route": "'in_code_result'"
+            }
+          }
+        },
+        {
           "from": "./curator",
           "to": "./collector",
           "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'tool_result'",
@@ -670,10 +752,74 @@
           "condition": "has(hop.route) && hop.route == 'in_stats'"
         },
         {
+          "from": ".",
+          "to": "./curator",
+          "condition": "has(hop.route) && hop.route == 'in_export'"
+        },
+        {
+          "from": ".",
+          "to": "./curator",
+          "condition": "has(hop.route) && hop.route == 'in_import'"
+        },
+        {
           "from": "./curator",
           "to": ".",
           "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'stats'",
           "modifier": {
+            "delete_context": [
+              "col_phase",
+              "curator_call",
+              "call_kind",
+              "curator_target",
+              "tool_answerer",
+              "recall_input_soft",
+              "input_soft",
+              "tools_folded"
+            ]
+          }
+        },
+        {
+          "from": "./curator",
+          "to": ".",
+          "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'export_done'",
+          "modifier": {
+            "delete_context": [
+              "col_phase",
+              "curator_call",
+              "call_kind",
+              "curator_target",
+              "tool_answerer",
+              "recall_input_soft",
+              "input_soft",
+              "tools_folded"
+            ]
+          }
+        },
+        {
+          "from": "./curator",
+          "to": ".",
+          "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'dump'",
+          "modifier": {
+            "delete_context": [
+              "col_phase",
+              "curator_call",
+              "call_kind",
+              "curator_target",
+              "tool_answerer",
+              "recall_input_soft",
+              "input_soft",
+              "tools_folded"
+            ]
+          }
+        },
+        {
+          "from": "./curator",
+          "to": ".",
+          "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'reject' && has(hop.port_run)",
+          "modifier": {
+            "set_hop": {
+              "route": "'error'"
+            },
             "delete_context": [
               "col_phase",
               "curator_call",
@@ -848,6 +994,16 @@
         "accepts": "in_schemas",
         "emits": "tool_schemas",
         "because": "a caller that asks this core what it serves and does not subscribe to the answer offers its model a menu without `consult_cogny` in it -- and the round then looks like a model that chose not to consult, which is the one failure nobody can see from the outside. The two edges are one decision, exactly as the tools hive's own `in_schemas`/`tool_schemas` pair is"
+      },
+      {
+        "accepts": "in_export",
+        "emits": "export_done",
+        "because": "the export IS this lane -- wired without it, the curator's ledger writes its seed set and nobody is ever told where, or that it finished (GH #1659)"
+      },
+      {
+        "accepts": "in_import",
+        "emits": "dump",
+        "because": "the receipt of an applied wall is the only positive signal an import has (GH #1659)"
       }
     ]
   },

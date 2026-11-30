@@ -26,8 +26,10 @@ fn push_shipped() -> bool {
     repo("templates/curator/push/config.json").is_file()
 }
 
+/// A talky's curator in an assistant: it asks the memory when a round opens
+/// (`push.memory_tier` "1", GH #1658).
 fn talky(over: &[(&str, &str, Value)]) -> Hive {
-    let mut all = Vec::<(&str, &str, Value)>::new();
+    let mut all = vec![("push", "memory_tier", json!("1"))];
     all.extend(over.iter().cloned());
     Hive::with(&all).reporting_composite("talky")
 }
@@ -59,11 +61,9 @@ fn things(h: &mut Hive, turn: &str, names: &[&str]) {
 
 fn ask_lane(session: &str, turn: &str, text: &str) -> (&'static str, Value, Value, Value) {
     (
-        "in_recall_ask",
+        "in_round_open",
         json!({"session_id": session, "channel": "test", "audience_set": ROUND_E}),
-        json!({"phase": "recall", "turn_id": turn, "session_id": session, "iter": "0",
-               "recall_query": text, "memory_tier": "1",
-               "recall_window_from": "", "recall_window_to": ""}),
+        round_open_hop(session, turn),
         json!({"messages": [user(text)]}),
     )
 }

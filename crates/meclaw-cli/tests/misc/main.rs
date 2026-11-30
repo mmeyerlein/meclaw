@@ -3,6 +3,7 @@
 
 pub mod gh1063_a_cold_deposit_is_refused_while_a_colony_holds_the_lease;
 pub mod gh1326_validate_replays_apply_params;
+pub mod gh1678_the_package_keys_come_from_the_template_tree;
 pub mod gh17_timer_trigger_http;
 pub mod gh325_the_registry_spawns_what_the_catalogue_lists;
 pub mod gh423_apply_flag_surface;

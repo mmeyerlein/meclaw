@@ -103,13 +103,13 @@ use tokio::sync::mpsc;
 const CLOSED_PORT: &str = "http://127.0.0.1:9/v1";
 const BRAIN_MODEL: &str = "brain-stub";
 
-/// What a composite's menu shows of the history tools. cogny folds its menu
-/// since T5-10 (GH #1246), talky since T5-11 (GH #1248): a brain sees the one
-/// family `history` and calls it as `history{op, args}`, which the dispatcher
+/// What the curator's ledger holds of the history tools as the collector's
+/// menu. GH #1671: the collector folds nothing, the ledger holds every tool
+/// whole; the family is the policy's form per call (cogny since T5-10,
+/// GH #1246, talky since T5-11, GH #1248): a brain sees the one family
+/// `history` and calls it as `history{op, args}`, which the dispatcher
 /// unfolds to `history_<op>` before the edge to the curator reads the name.
-fn history_menu(_composite: &str) -> &'static [&'static str] {
-    &["history"]
-}
+const HISTORY_LEDGER: [&str; 3] = ["history_search", "history_read", "history_outline"];
 
 /// One call of the folded family: `{op, args}` with the op's own arguments.
 fn fold(op: &str, args: &str) -> String {
@@ -690,9 +690,7 @@ async fn await_menu(h: &ColonyHandle, root: &std::path::Path, composite: &str) {
         &desc,
         || {
             let names = ledger_tools(root, composite);
-            let ready = history_menu(composite)
-                .iter()
-                .all(|t| names.iter().any(|n| n == t));
+            let ready = HISTORY_LEDGER.iter().all(|t| names.iter().any(|n| n == t));
             async move { ready.then_some(()) }
         },
         || async move {
@@ -1276,10 +1274,9 @@ async fn a_round_reads_back_only_what_it_was_present_for() {
         "the outline of {{e,a,b,c}} names its own session and no other (not session one, \
          not session two, not `{OLD_SESSION}`): {text}"
     );
-    assert_eq!(
-        outline["omitted_sessions"].as_u64(),
-        Some(0),
-        "a hidden session is no omitted one either: {text}"
+    assert!(
+        outline["next_before"].is_null(),
+        "a hidden session is no next page either: {text}"
     );
     for r in of_session[2].iter() {
         let w = wire(r);
@@ -1471,7 +1468,8 @@ async fn the_cores_marks_carry_the_round_they_were_made_in() {
     // and `at` is the curator's clock (RFC 3339) at a moment of this run.
     // The `tool_error` names the tool as the model called it and as its menu
     // holds it (OR-BD-6: only a menu name enters the value) -- cogny's menu is
-    // folded (T5-10, GH #1246), so that is the family `history`.
+    // folded (T5-10, GH #1246), so that is the family `history`; since GH #1671
+    // the ledger holds its tools whole and the family is the head of their names.
     let round = canonical(CORE_ROUND);
     let mut turns: BTreeMap<&str, String> = BTreeMap::new();
     for (kind, value) in [
@@ -1677,6 +1675,7 @@ async fn a_pin_without_a_round_is_refused_and_with_one_kept_under_it() {
 /// keeps quiet; `curator_policy.rs` locks that road.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pin_reaches_only_the_rounds_its_audience_holds() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !shipped() {
         eprintln!("a template of this road did not travel into this tree -- skipped (GH #49)");
         return;

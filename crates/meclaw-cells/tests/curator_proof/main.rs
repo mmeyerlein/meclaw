@@ -7,4 +7,7 @@ pub mod curator_hive;
 pub mod curator_lead;
 #[path = "../support/curator_target.rs"]
 pub mod curator_target;
+pub mod gh1659_a_curator_wall_travels;
+pub mod gh1659_each_curator_of_a_member_travels;
+pub mod gh1659_the_readme_names_the_walk_of_the_wall;
 pub mod gh_d58_proof_a_fifth_model_cell_needs_no_change_in_the_curator;

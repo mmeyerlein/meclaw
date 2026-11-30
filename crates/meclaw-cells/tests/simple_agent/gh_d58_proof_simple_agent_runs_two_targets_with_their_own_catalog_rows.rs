@@ -184,6 +184,7 @@ fn state(db: &rusqlite::Connection, key: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gh_d58_proof_simple_agent_runs_two_targets_with_their_own_catalog_rows() {
+    meclaw_testing::install_repo_package_schema(meclaw_cells::llm::package_schema::install_from);
     if !shipped() {
         return;
     }

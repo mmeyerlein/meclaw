@@ -821,7 +821,12 @@ fn curator_template_shape() {
             "in_pin",
             "in_schemas",
             "in_history_call",
-            "in_recall_ask",
+            // GH #1670 (R-78-3): the model's `code` call for `./policy`, and
+            // the result of one of its inner calls, back by its mark.
+            "in_code_call",
+            "in_code_result",
+            // GH #1658 (R-39-5): a round opens; the curator asks the memory.
+            "in_round_open",
             "in_gap_bundle",
             "in_renewed",
             "in_stats",
@@ -858,7 +863,11 @@ fn curator_template_shape() {
             "in_feed",
             // GH #1587 (d54s abbruch): the voice's cancel of a superseded
             // delegation, taken by `./policy` (it marks the parked row).
-            "in_delegation_cancel"
+            "in_delegation_cancel",
+            // GH #1659 (wandtraeger): the wall's transfer across a rebirth,
+            // taken by `./porter` (out to a seed set, in from one).
+            "in_export",
+            "in_import"
         ]
     );
     assert_eq!(
@@ -880,7 +889,12 @@ fn curator_template_shape() {
             "answer_check",
             "tool_schemas",
             "tool_result",
+            // GH #1670: an inner call of a `code` call, marked, out through the
+            // rim to the composite's tools.
+            "tool",
             "recall",
+            // GH #1658: the empty leg of a round the curator does not ask.
+            "bundle",
             "stats",
             "candidate_ack",
             "thing_seen",
@@ -906,9 +920,29 @@ fn curator_template_shape() {
             "lead_note",
             // GH #1353: the answer of the cell an `in_params` update named.
             "params_applied",
-            "params_refused"
+            "params_refused",
+            // GH #1659 (wandtraeger): the porter's receipts of an export and
+            // of an import (a refused transfer leaves on `reject`).
+            "export_done",
+            "dump"
         ]
     );
+    // GH #1670: `./policy` declares what the code lanes make it send -- the
+    // inner call (`tool`) with its mark and the answer of the `code` call
+    // (`tool_result`).
+    let policy = cell_config("policy");
+    let policy_hop = &policy["contract"]["emits"]["hop"];
+    for r in ["tool", "tool_result"] {
+        assert!(
+            policy_hop["route"]["values"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|x| x == r)),
+            "policy declares `{r}`"
+        );
+    }
+    for k in ["code_mark", "tool_name", "tool_call_id", "error_code"] {
+        assert!(policy_hop[k].is_object(), "policy declares hop.{k}");
+    }
     let types: Vec<(&str, &str)> = vec![
         ("intake", "code"),
         ("policy", "code"),
@@ -922,6 +956,7 @@ fn curator_template_shape() {
         ("handover", "code"),
         ("stats", "code"),
         ("reader", "code"),
+        ("porter", "code"),
     ];
     for (cell, ty) in &types {
         let cfg = cell_config(cell);
@@ -2395,7 +2430,9 @@ fn each_participant_turn_writes_one_episode() {
             "route",
             "session_id",
             "turn_id",
-            "turn_index"
+            "turn_index",
+            // GH #1660: the episode's wall row.
+            "wall_ref"
         ],
         "the collector's per-turn contract"
     );
@@ -2469,7 +2506,8 @@ fn close_batches_the_session_in_the_collector_contract() {
     );
     let mut body: Vec<&str> = w[0].body.keys().map(String::as_str).collect();
     body.sort();
-    assert_eq!(body, ["messages", "rounds"]);
+    // GH #1660: `wall_refs`, one wall reference per message.
+    assert_eq!(body, ["messages", "rounds", "wall_refs"]);
     assert_eq!(w[0].hop["turn_id"], "close-s1");
     assert_eq!(w[0].hop["turn_count"], "2");
     assert_eq!(w[0].hop["round_count"], "2");

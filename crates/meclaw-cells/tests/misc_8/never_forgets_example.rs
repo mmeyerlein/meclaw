@@ -128,7 +128,10 @@ const GROWN_FROM: [(&str, &str); 3] = [
 /// forty-one in all. MEASURED (41 against 40 in the strand's gate).
 /// GH #1584: the speculation's cell (`quick_spec`) leaves talky --
 /// thirty-five from `talky`, forty in all.
-const CELLS_AFTER_GROW: usize = 40;
+/// GH #1659 (wandtraeger): the curator's porter (`curator/porter`), the
+/// transfer of its wall across a rebirth -- thirty-six from `talky`,
+/// forty-one in all. MEASURED (41 against 40 in the strand's gate).
+const CELLS_AFTER_GROW: usize = 41;
 
 /// GH #277: `talky` REFERENCES its sub-units instead of carrying copies of
 /// them, so the library the colony scans has to hold them next to it. They are
