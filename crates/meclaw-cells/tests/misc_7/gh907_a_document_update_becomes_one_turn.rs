@@ -296,57 +296,105 @@ async fn a_fetched_document_is_one_turn_with_the_caption_and_a_blob_reference() 
 /// document of up to `max_document_bytes` (20 MiB) is CPU work. Run inline in
 /// `store_document` it holds the one worker of a current-thread runtime for as
 /// long as the hash takes -- every timer and every other task on it waits.
-/// Measured against the same hash run inline on this thread: while the proxy
-/// stores the document, the longest silence of a 1 ms ticker stays under half
-/// of that.
+///
+/// Proven by events, never by the clock (development-rules § 11; GH #1731: the
+/// former form compared a 1 ms ticker's longest silence with an inline hash and
+/// went red under the CI runner's load). The test drives `store_document` by
+/// hand and holds every thread of the blocking pool (tokio's default of
+/// [`BLOCKING_POOL`]) with gates of its own: 511 for the whole run, and the
+/// last one whenever the store is polled, so a poll can spawn a blocking job but
+/// never see it finish, and the job runs only between two polls. Once the blob
+/// store has committed the document (its sidecar `.meta.json` is there), the
+/// next poll finds the write finished and the pool full: a hash handed to the
+/// pool waits and the store is pending, a hash run inline would finish on the
+/// worker and the store would be ready.
 #[tokio::test(flavor = "current_thread")]
 async fn hashing_a_twenty_mib_document_leaves_the_worker_free() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Instant;
+    use meclaw_testing::deadline;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::Poll;
+
+    fn poll_once<F: Future + Unpin>(fut: &mut F) -> impl Future<Output = Poll<F::Output>> + '_ {
+        std::future::poll_fn(move |cx| Poll::Ready(Pin::new(&mut *fut).poll(cx)))
+    }
+    fn committed(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".meta.json")
+        })
+    }
+    async fn hold_a_blocking_thread(what: &str) -> std::sync::mpsc::Sender<()> {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        deadline::hang(what, started_rx).await.unwrap();
+        release_tx
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let store = DiskBlobStore::new(dir.path()).unwrap();
     let len = u32::try_from(DEFAULT_MAX_DOCUMENT_BYTES).unwrap();
     let bytes: Vec<u8> = (0..len)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
         .collect();
-    let started = Instant::now();
     let want = sha256_hex(&bytes);
-    let inline = started.elapsed();
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let ticker = {
-        let stop = Arc::clone(&stop);
-        tokio::spawn(async move {
-            let mut last = Instant::now();
-            let mut worst = Duration::ZERO;
-            while !stop.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-                let now = Instant::now();
-                worst = worst.max(now - last);
-                last = now;
-            }
-            worst
-        })
-    };
-    tokio::task::yield_now().await;
-    let blob = store_document(
+    let mut held = Vec::with_capacity(BLOCKING_POOL - 1);
+    for _ in 1..BLOCKING_POOL {
+        held.push(hold_a_blocking_thread("a gate holds a thread of the blocking pool").await);
+    }
+    let mut storing = Box::pin(store_document(
         Some(&store),
-        bytes.clone(),
+        bytes,
         "application/pdf",
         "big.pdf",
         Duration::from_secs(120),
-    )
-    .await
-    .expect("stored");
-    stop.store(true, Ordering::Relaxed);
-    let worst = ticker.await.unwrap();
-    assert_eq!(blob.sha256.as_deref(), Some(want.as_str()));
+    ));
+    let mut polls = 0usize;
+    let verdict = deadline::hang("the blob store commits the document", async {
+        // the last thread is ours while the store is polled: a blocking job the poll
+        // spawns waits in the queue and cannot finish inside the poll
+        let mut last = hold_a_blocking_thread("the last thread of the pool").await;
+        loop {
+            if committed(dir.path()) {
+                // nothing of the store is in flight and no poll has seen the commit yet
+                let verdict = poll_once(&mut storing).await;
+                drop(last);
+                break verdict;
+            }
+            polls += 1;
+            assert!(
+                poll_once(&mut storing).await.is_pending(),
+                "the store finished before its document was committed (poll {polls})"
+            );
+            // the job of this poll runs, then the last thread is ours again
+            drop(last);
+            last = hold_a_blocking_thread("the last thread is free after the store's job").await;
+        }
+    })
+    .await;
     assert!(
-        worst < inline / 2,
-        "the worker went silent for {worst:?} while the document was stored; the hash \
-         alone takes {inline:?} inline"
+        verdict.is_pending(),
+        "the hash ran on the worker: with every blocking thread held, the store finished \
+         right after the commit of the document (after {polls} polls)"
     );
+
+    drop(held);
+    let blob = deadline::hang("the hash leaves the blocking pool", storing)
+        .await
+        .expect("stored");
+    assert_eq!(blob.sha256.as_deref(), Some(want.as_str()));
 }
+
+/// The size of tokio's blocking pool (`Builder::max_blocking_threads`, default
+/// 512); the test above holds every thread of it.
+const BLOCKING_POOL: usize = 512;
 
 #[test]
 fn a_document_without_bytes_still_reaches_the_turn_as_a_sentence() {
@@ -416,15 +464,11 @@ async fn the_io_loop_moves_past_a_photo_and_fetches_a_document() {
         other => panic!("expected the fetched Document, got {other:?}"),
     }
     // The next poll asks past both updates.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        if cap.lock().await.len() >= 4 {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "no fourth request");
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    meclaw_testing::wait::until("the fourth request", || {
+        let cap = Arc::clone(&cap);
+        async move { cap.lock().await.len() >= 4 }
+    })
+    .await;
     assert!(
         cap.lock().await[3].path.contains("offset=12"),
         "the offset moved past both"

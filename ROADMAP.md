@@ -101,6 +101,8 @@ worked examples listed in [`templates/README.md`](templates/README.md), where
 One line per release. Details in [CHANGELOG.md](CHANGELOG.md) and the
 [GitHub releases](https://github.com/mmeyerlein/meclaw/releases).
 
+- v0.92.1: 0.92.1 replaces 0.92.0: a test that judged the wall clock is now proven by events; no product change
+  since 0.92.0.
 - v0.92.0: 0.92.0 keeps what a colony knows about a person as one entry per fact, with a judge on the way in.
   affinity 4.0.0 replaces the person document with entries that carry their class, origin, consent, validity and a
   reference to the turn or the episode they were said in; only the judge decides a proposal, and the porter imports
