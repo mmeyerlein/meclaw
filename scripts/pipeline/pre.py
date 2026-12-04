@@ -18,15 +18,30 @@ LOCAL (this machine, no cargo, <= 15 s): every check of `scripts/precheck.py`
 GH #1173), `hygiene.py check --local` where it exists,
 `shellcheck` on touched `.sh`, and the merge's refusal `lifted_bans` as the
 check `lifted-bans` (`merge.lifted_problem` over the worktree, GH #1199 R1.2;
-`--lifted-check` runs it alone for `strand.sh report`). Beside it, in
+`--lifted-check` runs it alone for `strand.sh report`). Beside it, the
+gate's cheap stations (`gate_checks`, d82 prebreit): `claims` with the
+gate's argv, export-selftest's script-roots case on a scripts/ diff, R8 and
+R2b-R2d of the dry export audit over the diff's exported files when the gate
+plans `export-audit`, and the meta tests of gate-selftest on a scripts/
+diff (`gate_plan.SELFTEST_META`, one process per test module). Beside them a repo
+with a register of its own (`pipeline/stations.json`) gets its guards: the
+files its `pre_guards` names, each run from the repo root in the kit's Python,
+width 4 under one deadline, at most PRE_GUARDS_MAX (`guards_check`); and
+the one line of `pipeline.py tests longfirst --check` as a NOTE, never red
+(`longfirst_check`). The local arms stay under two minutes (`budget_s`).
+`--why` prints what the diff runs and what not, and why, and runs nothing.
+Beside it, in
 parallel, the unit tests of the
 CHANGED `scripts/tests/test_*.py` modules (only those -- `test_gate_sh` and
 `test_strand_sh` alone take minutes), through `selftest_shard.py` like
 gate-selftest: side by side, at most 4 shards next to the live egon, a heavy
 module split by TestCase class, RED unless every shard says OK (#1160).
 
-LANE (the held lane, warm, <= 100 s), only for a Rust diff: `cargo check
---tests -p <crates>` -- a compile error in a test in seconds -- and the test
+LANE (the held lane, warm, <= 100 s), only for a Rust diff: the gate
+station clippy's own argv (`lint_command`: `gate_plan.plan` asked, never a
+copy of its switches) in the lane's clippy target -- a compile error or a
+lint the gate would red in seconds (d82 prebreit: 7 of 24 red core runs were
+lints `cargo check` let through) -- and the test
 binaries of the changed test files with cargo targets `-p <crate> --test
 <stem>`, never a bare filterset (`nextest run -E` alone builds every test
 binary of the workspace). A harness (#1119) the diff names modules of runs
@@ -44,8 +59,9 @@ it. Without a lane the half is skipped with a NOTE and the stamp says
 
 THE STAMP
 =========
-`<git-dir>/pipeline-pre.ok` = `{tree_hash, at, verdict, lane_half, reasons}`
-and `pre.json` beside it. `tree_hash` = sha256 over HEAD and the overlay
+`<git-dir>/pipeline-pre.ok` = `{tree_hash, at, verdict, lane_half, reasons,
+secs}` (`secs`: every check's seconds) and `pre.json` beside it (its `why`:
+the selection, as `--why` prints it). `tree_hash` = sha256 over HEAD and the overlay
 (every tracked change against HEAD, every untracked file that is not
 ignored). `strand.sh gate` in mode strand from a strand worktree refuses
 without a GREEN stamp of the same tree younger than 24 h.
@@ -54,6 +70,7 @@ LINES
 =====
     PRE <check> <secs>s GREEN|RED|NOTE [reason]
     PRE-SUMMARY <tree_hash8> <green>/<total> <secs>s GREEN|RED
+    WHY <check> RUN|SKIP <reason>          (--why only)
 
 Every RED line names `path:line` (where the check has one) and the fix in
 one sentence. Exit 0 GREEN, 1 RED, 2 usage.
@@ -82,6 +99,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
@@ -271,6 +289,12 @@ def plan(paths, repo, base=None):
     except gate_plan.GatePlanError:
         crates = []
     lane_half = bool(classes & RUST_CLASSES)
+    lint, lint_error = [], ""
+    if lane_half:
+        try:
+            lint = lint_command(paths, repo)
+        except gate_plan.GatePlanError as exc:
+            lint_error = str(exc)
     unittests = []
     if "gate_infra" in classes or any(p.startswith("scripts/") for p in paths):
         for p in paths:
@@ -314,22 +338,35 @@ def plan(paths, repo, base=None):
     narrow = {"%s::%s" % t: sorted(m) for t, m in modules.items() if t not in whole}
     return {"classes": sorted(classes), "crates": crates, "lane_half": lane_half,
             "unittests": sorted(set(unittests)), "test_targets": sorted(targets),
-            "test_modules": narrow}
+            "test_modules": narrow, "lint": lint, "lint_error": lint_error}
+
+
+def lint_command(paths, repo):
+    """The argv of the gate station `clippy` for this diff in mode strand, from
+    the gate's own plan: its selector, `--all-targets`, the test-hook feature
+    and `-D warnings` live there once (d82 prebreit, one source of the
+    switches). [] when the gate plans no clippy for the diff."""
+    import gate_plan
+    for st in gate_plan.plan(paths, "strand", repo):
+        if st.name == "clippy":
+            return list(st.cmds[0])
+    return []
 
 
 def lane_commands(p, repo=None):
-    """The cargo argv lists of the lane half: one check, one run per changed test target.
+    """The cargo argv lists of the lane half: the gate's clippy, one run per changed test target.
 
-    With `repo`, each call carries the test-hook feature the gate's build
+    With `repo`, each test run carries the test-hook feature the gate's build
     station gives the same selection (GH #1208, `executor.test_features`):
-    without it `check --tests` skips the `#![cfg(feature = "test-hooks")]`
-    tests and the run builds a second variant of meclaw-colony. The rule is
+    without it the run skips the `#![cfg(feature = "test-hooks")]` tests and
+    builds a second variant of meclaw-colony; the lint carries the gate's
+    flags already (`lint_command`). The rule is
     `meclaw_test_features` of scripts/cargo-target.sh, asked here directly:
     pre runs without the executor module (its fixtures copy pre alone)."""
     cmds = _lane_commands(p)
     if repo is None:
         return cmds
-    return [c + _test_features(repo, c[1:]) for c in cmds]
+    return [c if c[1] == "clippy" else c + _test_features(repo, c[1:]) for c in cmds]
 
 
 def _test_features(repo, argv):
@@ -349,10 +386,8 @@ def _test_features(repo, argv):
 def _lane_commands(p):
     if not p["lane_half"]:
         return []
-    pkgs = []
-    for c in p["crates"]:
-        pkgs += ["-p", c]
-    cmds = [["cargo", "check", "--tests"] + (pkgs or ["--workspace"])]
+    # the lint first: a red lint stops the half before a test binary builds
+    cmds = [list(p["lint"])] if p.get("lint") else []
     by_crate = {}
     for crate, stem in p["test_targets"]:
         by_crate.setdefault(crate, []).append(stem)
@@ -463,6 +498,466 @@ def local_half(paths, repo, ctx):
                           "" if res.returncode == 0 else
                           (res.stdout.strip().splitlines() or ["exit %d" % res.returncode])[-1]))
     return out
+
+
+# --- the gate's cheap stations, here (d82 prebreit, Auftrag 2) ----------------
+#
+# 15 of 24 red core runs of the last waves were static and cheap, red on the
+# lane after 5-1 609 s: claims (halbduplex), export-selftest (slotclaim: a new
+# scripts/ file not in ROOT_FILES), the export audit's R8 German scan and R2b
+# template literal in a test (gehoert, tuerweg, namen, anstoss), the meta
+# tests of gate-selftest (montyprobe, pydeps: a new test module no station of
+# its own diff runs). pre runs them locally, from the gate's own plan, the
+# export's own functions and gate_plan.SELFTEST_META -- never a copy of a rule. The gate still runs every
+# station; it only no longer reds first on them.
+
+# the deadline of one gate check in pre: the budget of all local arms
+# (`PRE_BUDGET_S`; D82 close #1712 -- 300 s let a hung claims hold pre)
+GATE_CHECK_TIMEOUT_S = 120
+DRIFT_GATE = "plans/export-fixtures/test_drift_gate.py"
+MAKE_EXPORT = "plans/export-fixtures/make_export.py"
+
+# The script-roots case of the export self-test (test_drift_gate.py
+# `exported_scripts_cases`, its real-tree check) over the working tree: the
+# tracked scripts/ files plus the diff's untracked ones -- pre runs before the
+# commit. Its own functions, loaded from the tree; the synthetic fixture cases
+# and the mutation rounds stay in the gate (export-selftest measured 50 s +
+# 149 s here on 2026-11-27, the script-roots case alone 16 s).
+_EXPORT_ROOTS = r'''
+import os, subprocess, sys
+repo, extra = sys.argv[1], sys.argv[2:]
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(repo, "plans", "export-fixtures"))
+import test_drift_gate as dg
+mx = dg.mx
+out = subprocess.run(["git", "-C", repo, "ls-files", "-z", "scripts"],
+                     capture_output=True, text=True, check=True).stdout
+tracked = {p for p in out.split("\0") if p} | {p for p in extra if os.path.isfile(os.path.join(repo, p))}
+read = lambda rel: open(os.path.join(repo, rel), encoding="utf-8").read()
+gaps = dg.missing_script_roots(set(mx.ROOT_FILES), tracked, read, dg.ci_plan_scripts(tracked))
+for g in gaps:
+    print("GAP " + g)
+sys.exit(1 if gaps else 0)
+'''
+
+# R2b/R2c/R2d and R8 (dry) of the export audit over the diff's exported files:
+# make_export's own rules (`receipt_test_refs`, `receipt_r8_dry`) over an index
+# of those files alone. The export index of the whole tree costs 238-344 s
+# here (one update-index per file); the rules judge per file under
+# --diff-paths/--r8-paths, so the files of the diff are all they read.
+# Exit 3: the diff touches the rules themselves (whole tree) -- the gate's.
+_EXPORT_SCANS = r'''
+import os, subprocess, sys, tempfile
+repo, paths = sys.argv[1], sys.argv[2:]
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(repo, "plans", "export-fixtures"))
+import make_export as mx
+mx.KEEP_GOING = True
+tests = [p for p in paths if mx._is_exported_test(p)]
+r8 = [p for p in paths if mx.r8_scans(p)]
+mx.SCOPE, mx.R8_SCOPE = mx.audit_scope(tests), mx.r8_scope(r8)
+if mx.SCOPE is None or mx.R8_SCOPE is None:
+    print("the diff touches the export rules: the gate judges the whole tree")
+    sys.exit(3)
+judged = sorted({p for p in tests + r8 if p not in mx.BLOCKLIST and not mx.is_forbidden(p)
+                 and os.path.isfile(os.path.join(repo, p))})
+fd, index = tempfile.mkstemp(prefix="meclaw-pre-export-", suffix=".idx")
+os.close(fd)
+os.unlink(index)
+try:
+    mx.git("read-tree", "--empty", index=index)
+    for p in judged:
+        sha = subprocess.run(["git", "-C", repo, "hash-object", "-w", "--", p], capture_output=True,
+                             text=True, check=True).stdout.strip()
+        mx.git("update-index", "--add", "--cacheinfo", "100644,%s,%s" % (sha, p), index=index)
+    tree = mx.git("write-tree", index=index).strip()
+    report = []
+    mx.receipt_test_refs(tree, report)
+    mx.receipt_r8_dry(tree, judged, report)
+finally:
+    if os.path.exists(index):
+        os.unlink(index)
+for r in mx.REDS:
+    print("RED " + " | ".join(l.strip() for l in r.splitlines() if l.strip()))
+print("JUDGED %d" % len(judged))
+sys.exit(1 if mx.REDS else 0)
+'''
+
+
+def _py(repo, argv, timeout=GATE_CHECK_TIMEOUT_S):
+    """(exit, output) of a kit-Python start in `repo`; a timeout is exit 124."""
+    from pipeline import lane
+    try:
+        res = subprocess.run(lane.python_argv(*argv), cwd=repo, capture_output=True, text=True,
+                             timeout=timeout, env=gitenv.without_repo_env(os.environ))
+    except subprocess.TimeoutExpired:
+        return 124, "timed out after %d s" % timeout
+    return res.returncode, (res.stdout or "") + (res.stderr or "")
+
+
+def _last(text, needle=""):
+    """The last line of `text`; with `needle`, the first line holding it."""
+    lines = [l.strip() for l in text.splitlines() if l.strip() and needle in l]
+    return (lines or ["no output"])[-1 if not needle else 0][:300]
+
+
+def _gate_stations(paths, repo):
+    """{name: station} of the gate's strand plan for this diff; {} when the plan
+    refuses it (the lane half names that as `lint-plan`)."""
+    import gate_plan
+    try:
+        return {st.name: st for st in gate_plan.plan(paths, "strand", repo)}
+    except gate_plan.GatePlanError:
+        return {}
+
+
+def claims_check(stations, repo):
+    """The gate station `claims` as the gate plans it (halbduplex: a rewritten
+    claims.tsv anchor, red after 5 s on the lane)."""
+    st = stations.get("claims")
+    if st is None or not os.path.isfile(os.path.join(repo, "scripts", "check_claims.py")):
+        return []
+    t0, rc, out = time.monotonic(), 0, ""
+    for cmd in st.cmds:
+        rc, out = _py(repo, cmd[1:] if cmd[0].startswith("python") else cmd)
+        if rc:
+            break
+    return [Result("claims", time.monotonic() - t0, "GREEN" if rc == 0 else "RED",
+                   "" if rc == 0 else "%s -- run `python3 scripts/check_claims.py`"
+                   % (_last(out, "claims.tsv:") if "claims.tsv:" in out else _last(out)))]
+
+
+def export_roots_check(paths, repo):
+    """export-selftest's script-roots case (slotclaim: a new scripts/ file the
+    export does not carry), when the diff touches scripts/."""
+    scripts = [p for p in paths if p.startswith("scripts/")]
+    if not scripts or not os.path.isfile(os.path.join(repo, DRIFT_GATE)):
+        return []
+    t0 = time.monotonic()
+    rc, out = _py(repo, ["-c", _EXPORT_ROOTS, repo] + scripts)
+    text = "" if rc == 0 else ("%s -- add it to ROOT_FILES (or BLOCKLIST) in %s"
+                               % (_last(out, "GAP ")[4:] if "\nGAP " in "\n" + out else _last(out),
+                                  MAKE_EXPORT))
+    return [Result("export-selftest", time.monotonic() - t0, "GREEN" if rc == 0 else "RED", text)]
+
+
+def export_scans_check(stations, paths, repo):
+    """R8 (German text) and R2b-R2d (template and private paths in tests) of the
+    dry export audit over the diff, when the gate plans `export-audit`."""
+    if "export-audit" not in stations or not os.path.isfile(os.path.join(repo, MAKE_EXPORT)):
+        return []
+    t0 = time.monotonic()
+    rc, out = _py(repo, ["-c", _EXPORT_SCANS, repo] + list(paths))
+    secs = time.monotonic() - t0
+    if rc == 3:
+        return [Result("export-scans", secs, "NOTE", _last(out))]
+    text = "" if rc == 0 else ("%s -- translate it, or declare it in german_scan.py / "
+                               "ALLOWED_HITS of %s" % (_last(out, "RED ")[4:] if "\nRED " in "\n" + out
+                                                       else _last(out), MAKE_EXPORT))
+    return [Result("export-scans", secs, "GREEN" if rc == 0 else "RED", text)]
+
+
+def _selftest_meta(repo):
+    """The meta tests of gate-selftest (`gate_plan.SELFTEST_META`, the one
+    source), () when one of their modules is not in this tree."""
+    import gate_plan
+    meta = tuple(gate_plan.SELFTEST_META)
+    if not all(os.path.isfile(os.path.join(repo, *t.split(".")[:3]) + ".py") for t in meta):
+        return ()
+    return meta
+
+
+# what _meta_run returns for pre's own deadline: no exit code of the runner
+# (its exit 124 is a verdict of its tests; d82 closefix review Minor 1)
+META_TIMED_OUT = None
+
+
+def _meta_run(repo, ids):
+    """(exit, output) of the kit's shard runner over `ids` in `repo`, at
+    pre's unit-test width (`unittest_width`): the gate's runner, so a
+    module-wide meta test spreads over its classes."""
+    from pipeline import lane, plan as shard_plan, selftest_shard
+    env = gitenv.without_repo_env(os.environ)
+    env.update({shard_plan.SELFTEST_SHARDS_ENV: str(unittest_width()),
+                selftest_shard.LOG_DIR_ENV: unittest_logs(repo)})
+    try:
+        res = subprocess.run(lane.python_argv(os.path.join(_HERE, "selftest_shard.py"), "unittest")
+                             + list(ids), cwd=repo, capture_output=True, text=True, env=env,
+                             timeout=GATE_CHECK_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return META_TIMED_OUT, "timed out after %d s" % GATE_CHECK_TIMEOUT_S
+    return res.returncode, (res.stdout or "") + "\n" + (res.stderr or "")
+
+
+def _meta_units(repo, meta):
+    """The meta tests as the runner's units: a module-wide one as its TestCase
+    classes (`selftest_shard.discover`), so its classes spread over the shards
+    -- the runner weighs the method ids of the list, unknown to its table, at
+    the median of the module-wide ones and would keep test_lane_engstelle
+    whole on one shard (49 s here). Kept whole where the runner's class mode
+    keeps a module whole (no discovery, `load_tests`, < 2 classes, a count
+    that does not add up)."""
+    from pipeline import selftest_shard
+
+    def units(t):
+        if t.count(".") != 2:
+            return [t]
+        info = selftest_shard.discover(t, repo)
+        classes = (info or {}).get("classes") or {}
+        if (not info or info.get("fixture") or len(classes) < 2
+                or sum(classes.values()) != info.get("total")):
+            return [t]
+        return ["%s.%s" % (t, c) for c in sorted(classes)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(meta)) as pool:
+        return [u for us in pool.map(units, meta) for u in us]
+
+
+def selftest_meta_check(paths, repo):
+    """The meta tests of gate-selftest (`gate_plan.SELFTEST_META`, all of
+    them), when the diff touches scripts/: pre's unit-test half runs only the
+    changed modules."""
+    if not any(p.startswith("scripts/") for p in paths):
+        return []
+    meta = _selftest_meta(repo)
+    if not meta:
+        return []
+    from pipeline import flakes, selftest_shard
+    t0 = time.monotonic()
+    rc, out = _meta_run(repo, _meta_units(repo, meta))
+    if rc is META_TIMED_OUT:
+        # a timeout judges no test (d82 closefix, #1712): the gate's station runs them
+        return [Result("selftest-meta", time.monotonic() - t0, "NOTE",
+                       "%s -- past pre's budget; the gate's gate-selftest runs the meta tests"
+                       % out)]
+    verdict, _ran, _failed, reason = selftest_shard.judge(rc, out)
+    fails = sorted(flakes.parse_unittest_output(out)["failed"]) if verdict != "GREEN" else []
+    text = "" if verdict == "GREEN" else ("%s -- %s" % (", ".join(fails) or reason or _last(out),
+                                                        "a meta test of gate-selftest is red: "
+                                                        "the gate's selftest reds the same"))
+    return [Result("selftest-meta", time.monotonic() - t0,
+                   "GREEN" if verdict == "GREEN" else "RED", text)]
+
+
+def gate_checks(paths, repo, stations=None):
+    """The gate's cheap stations, side by side (each a process of its own)."""
+    if stations is None:
+        stations = cheap_stations(paths, repo)
+    jobs = [lambda: claims_check(stations, repo), lambda: export_roots_check(paths, repo),
+            lambda: export_scans_check(stations, paths, repo),
+            lambda: selftest_meta_check(paths, repo)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        futures = [pool.submit(j) for j in jobs]
+        return [r for f in futures for r in f.result()]
+
+
+# --- the satellites' guards, the long-first hint, --why, the budget ----------
+# (d82 prebreit, Auftrag 3)
+#
+# Ten red soul2me runs were guards -- tree scanners that start no colony --
+# red only at the end of station unit after 547-2 100 s (leser-gatezeit
+# section 2). A repo with a register of its own names them as `pre_guards`
+# in `pipeline/stations.json` (the list is the repo's, its station `guards`
+# runs the same files); pre runs each as a file from the repo root in the kit's
+# Python (`_GUARD_BOOT`), the repo on its path. No list, no guard.
+#
+# The budget: pre stays under two minutes locally. Its local arms run side by
+# side -- the local half (<= 15 s), the gate's cheap stations (each a process,
+# the slowest claims 5-9 s), the guards (width 4 under one deadline; a guard
+# past it is a NOTE, the gate's station still runs it) and the long-first
+# hint. At most PRE_GUARDS_MAX guards: the rest are the gate's, `--why` names
+# them. soul2me's 11 guards took 78.5 s one by one, 39.6 s at width 4 here
+# (2026-11-27, under load; the slowest, test_lab_inputs, 44 s).
+PRE_BUDGET_S = 120
+PRE_GUARDS_MAX = 12
+GUARD_WIDTH = 4
+PRE_GUARDS_DEADLINE_S = 90
+LONGFIRST_TIMEOUT_S = 20
+# the declared bound of each local arm (measured once, Auftrag 2 and 3);
+# selftest-meta: the seven meta tests of gate_plan.SELFTEST_META at width 4,
+# 39-42 s wall at load 25-33 on 8 cores (2026-11-27), its floor one test
+# (KitShellClass.test_every_exclusion_binds_its_level_and_its_text, 27 s there;
+# the class weighs 17.3 s in the duration table). The eighth, KitImports
+# (d82 vorlauf, Fund K), adds 0.6-1.2 s wall (13.9-15.4 s without, 15.1-16.0 s
+# with, load 11-14, 2026-12-01): the bound stands.
+# The graph pre-build's wait (its rev's lock, a build of about 45 s): past it
+# pre goes on and the gate builds the graph (D82 close #1712).
+GRAPH_PREBUILD_DEADLINE_S = 60
+CHECK_BOUND_S = {"local": 15, "claims": 10, "export-selftest": 10, "export-scans": 1,
+                 "selftest-meta": 45}
+GATE_CHECK_NAMES = ("claims", "export-selftest", "export-scans", "selftest-meta")
+
+
+def pre_guards(repo):
+    """The `pre_guards` a repo's register names (repo-relative files), [] without one."""
+    from pipeline import register
+    try:
+        with open(os.path.join(repo, register.REGISTER_PATH), encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    names = doc.get("pre_guards") if isinstance(doc, dict) else None
+    return [n for n in names if isinstance(n, str) and n] if isinstance(names, list) else []
+
+
+# A guard in the kit's Python (`lane.PYTHON`, isolated: it reads no PYTHONPATH):
+# the bootstrap puts back what `python3 <file>` gives a guard -- the file's
+# directory first, then the repo (the PYTHONPATH contract of the guards; the
+# environment keeps it for the guard's own children) -- and runs the file as
+# __main__ with its own argv.
+_GUARD_BOOT = r'''
+import os, runpy, sys
+repo, rel = sys.argv[1], sys.argv[2]
+sys.argv = [rel]
+sys.path[:0] = [os.path.dirname(os.path.abspath(rel)), repo]
+runpy.run_path(rel, run_name="__main__")
+'''
+
+
+def _guard(repo, rel, deadline):
+    t0 = time.monotonic()
+    left = deadline - t0
+    late = "%s -- past pre's budget (%s s); the gate's guards station runs it" % (
+        rel, PRE_GUARDS_DEADLINE_S)
+    if left <= 0:
+        return Result("guards", 0, "NOTE", late)
+    if not os.path.isfile(os.path.join(repo, rel)):
+        return Result("guards", 0, "RED", "%s: no such file -- fix pre_guards in pipeline/stations.json"
+                      % rel)
+    env = gitenv.without_repo_env(os.environ)
+    env["PYTHONPATH"] = repo + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    from pipeline import lane
+    proc = subprocess.Popen(lane.python_argv("-c", _GUARD_BOOT, repo, rel), cwd=repo, env=env,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            start_new_session=True)
+    try:
+        out, _ = proc.communicate(timeout=left)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        return Result("guards", time.monotonic() - t0, "NOTE", late)
+    secs = time.monotonic() - t0
+    if proc.returncode == 0:
+        return Result("guards", secs, "GREEN", rel)
+    fails = re.findall(r"^(?:FAIL|ERROR): (\S+(?: \([^)]*\))?)", out or "", re.M)
+    return Result("guards", secs, "RED", "%s: %s -- run `python3 %s` in the repo root"
+                  % (rel, ", ".join(fails) or _last(out or ""), rel))
+
+
+def guards_check(repo):
+    """The repo's `pre_guards`, GUARD_WIDTH side by side under one deadline."""
+    names = pre_guards(repo)
+    if not names:
+        return []
+    run, over = names[:PRE_GUARDS_MAX], names[PRE_GUARDS_MAX:]
+    deadline = time.monotonic() + PRE_GUARDS_DEADLINE_S
+    with concurrent.futures.ThreadPoolExecutor(max_workers=GUARD_WIDTH) as pool:
+        out = list(pool.map(lambda rel: _guard(repo, rel, deadline), run))
+    if over:
+        out.append(Result("guards", 0, "NOTE", "%d more over pre's budget (%d guards): the gate's "
+                          "guards station runs them -- `pre --why` names them"
+                          % (len(over), PRE_GUARDS_MAX)))
+    return out
+
+
+def longfirst_check(repo):
+    """The one line of `pipeline.py tests longfirst --check` (d82 mess) as a
+    NOTE, never red; a tree without the verb says nothing."""
+    script = os.path.join(repo, "scripts", "pipeline.py")
+    if not os.path.isfile(script):
+        return []
+    t0 = time.monotonic()
+    rc, out = _py(repo, [script, "tests", "longfirst", "--check"], timeout=LONGFIRST_TIMEOUT_S)
+    line = next((l.strip() for l in out.splitlines() if l.strip()), "")
+    if rc != 0 or not line:
+        return []
+    return [Result("longfirst", time.monotonic() - t0, "NOTE", line[:300])]
+
+
+def cheap_stations(paths, repo):
+    """The gate's strand plan for the cheap stations, {} where the tree has none."""
+    if not any(os.path.isfile(os.path.join(repo, f)) for f in ("scripts/check_claims.py",
+                                                                 MAKE_EXPORT)):
+        return {}
+    return _gate_stations(paths, repo)
+
+
+def selection(paths, repo, p, stations, fast=False, lane=False):
+    """What pre runs for this diff and what not, and why: [{check, run, why, what}]
+    (`pre --why`, `pre.json` key `why`)."""
+    def has(rel):
+        return os.path.isfile(os.path.join(repo, rel))
+
+    scripts = any(x.startswith("scripts/") for x in paths)
+    out = [{"check": "local", "run": True, "why": "always: precheck, locks, cascade, shellcheck, "
+            "hygiene, tree, lifted-bans, turnaround"}]
+    if not has("scripts/check_claims.py"):
+        out.append({"check": "claims", "run": False, "why": "no scripts/check_claims.py in this tree"})
+    else:
+        run = "claims" in stations
+        out.append({"check": "claims", "run": run, "why": "the gate plans station claims for this "
+                    "diff" if run else "the gate plans no station claims for this diff"})
+    if not has(DRIFT_GATE):
+        out.append({"check": "export-selftest", "run": False, "why": "no %s in this tree" % DRIFT_GATE})
+    else:
+        out.append({"check": "export-selftest", "run": scripts, "why": "the diff touches scripts/: "
+                    "the script-roots case" if scripts else "the diff touches no scripts/ file"})
+    if not has(MAKE_EXPORT):
+        out.append({"check": "export-scans", "run": False, "why": "no %s in this tree" % MAKE_EXPORT})
+    else:
+        run = "export-audit" in stations
+        out.append({"check": "export-scans", "run": run, "why": "the gate plans export-audit: R8 and "
+                    "R2b-R2d over the diff" if run else "the gate plans no export-audit for this diff"})
+    meta = bool(_selftest_meta(repo))
+    out.append({"check": "selftest-meta", "run": scripts and meta,
+                "why": ("the diff touches scripts/: the meta tests of gate-selftest" if scripts
+                        else "the diff touches no scripts/ file") if meta
+                else "the meta tests' modules are not in this tree"})
+    if fast:
+        out.append({"check": "unittests", "run": False, "why": "--fast"})
+    else:
+        mods = p.get("unittests") or []
+        out.append({"check": "unittests", "run": bool(mods), "why": "the changed kit test modules: %s"
+                    % ", ".join(mods) if mods else "no changed scripts/tests/test_*.py module"})
+    if not p.get("lane_half"):
+        out.append({"check": "lane", "run": False, "why": "no Rust in the diff"})
+    else:
+        run = lane and not fast
+        out.append({"check": "lane", "run": run, "why": "Rust in the diff: clippy and the changed test "
+                    "binaries on the lane" if run else "Rust in the diff, but %s"
+                    % ("--fast" if fast else "no lane held")})
+    names = pre_guards(repo)
+    if not names:
+        out.append({"check": "guards", "run": False, "why": "no pre_guards in pipeline/stations.json"})
+    for i, rel in enumerate(names):
+        out.append({"check": "guards", "run": i < PRE_GUARDS_MAX, "what": rel,
+                    "why": "%s -- named in pre_guards" % rel if i < PRE_GUARDS_MAX else
+                    "%s -- over pre's budget (%d guards): the gate's guards station runs it"
+                    % (rel, PRE_GUARDS_MAX)})
+    run = has("scripts/pipeline.py")
+    out.append({"check": "longfirst", "run": run, "why": "the hint of `pipeline.py tests longfirst "
+                "--check` (never red)" if run else "no scripts/pipeline.py in this tree"})
+    return out
+
+
+def budget_s(sel):
+    """The declared bound of pre's local arms for a selection: they run side by
+    side, so the slowest arm bounds it. The unit-test half (the strand's own
+    changed modules, bounded by selftest_durations.json) and the lane half are
+    not local arms of this budget."""
+    ran = {s["check"] for s in sel if s["run"]}
+    arms = [CHECK_BOUND_S["local"], GRAPH_PREBUILD_DEADLINE_S]
+    gate = [CHECK_BOUND_S[c] for c in GATE_CHECK_NAMES if c in ran]
+    if gate:
+        arms.append(max(gate))
+    if "guards" in ran:
+        arms.append(PRE_GUARDS_DEADLINE_S)
+    if "longfirst" in ran:
+        arms.append(LONGFIRST_TIMEOUT_S)
+    return max(arms)
 
 
 # pre runs on mm-os01 next to the live egon: never wider than this (#1160).
@@ -625,8 +1120,8 @@ def ssh_runner(lane_target, strand, repo, exec_=subprocess.run, popen=subprocess
     """Push the tree onto the lane once, then run each cargo step there THROUGH THE KIT.
 
     Everything lane-side is `scripts/lane_sync.sh` (W1): the push checks the
-    commit out in the lane's build path, `check` runs `cargo check` there
-    (build path, floor, the lane's environment, the ghost-binary guard), and
+    commit out in the lane's build path, `clippy` runs the lint there in the
+    lane's clippy target (build path, floor, the lane's environment), and
     `test` runs the test binaries (`test-tier.sh filter` on the host). pre
     knows no lane path of its own (review I2); the lane's settings come from
     `strand.sh pre` (`lane_settings`) in the environment."""
@@ -716,8 +1211,9 @@ def ssh_runner(lane_target, strand, repo, exec_=subprocess.run, popen=subprocess
                 cmd += ["--test", stem]
             res = exec_(cmd, cwd=repo, env=state["env"], capture_output=True, text=True)
             return res.returncode, res.stdout + res.stderr
-        res = exec_([sync, "check", lane_target, strand] + list(argv[2:]), cwd=repo,
-                    env=dict(state["env"], MECLAW_LANE_EXPECTED_G=str(CHECK_EXPECTED_G)),
+        # `cargo clippy <args>` is lane_sync's verb of the same name
+        res = exec_([sync, argv[1], lane_target, strand] + list(argv[2:]), cwd=repo,
+                    env=dict(state["env"], MECLAW_LANE_EXPECTED_G=str(expected_g())),
                     capture_output=True, text=True)
         return res.returncode, res.stdout + res.stderr
     run.release = release
@@ -734,10 +1230,13 @@ def _first_error(text):
     return (text.strip().splitlines() or [""])[-1][:200]
 
 
-# What the lane hygiene reserves for pre's `cargo check` (W4 delta): rmeta
-# and check units only, not the 35 G of a cold target (schedule.DEFAULT_EXPECTED_G)
-# the check inherited before.
-CHECK_EXPECTED_G = 10
+def expected_g():
+    """What the lane hygiene reserves for pre's lint: it builds in the lane's
+    clippy target and reserves what the gate books for it
+    (`schedule.AUX_EXPECTED_G`, GH #1419), not the 35 G of a cold target
+    (W4 delta); the verb `check` and its reservation are gone (d82 platte)."""
+    from pipeline import schedule
+    return schedule.AUX_EXPECTED_G
 
 # lane_sync.sh's refusal of a gate step on a class egon lane (exit 2).
 EGON_REFUSAL = "a class egon lane runs 'test' only"
@@ -768,19 +1267,23 @@ def _opt_out_in(text):
     return lane.opt_out_in(text)
 
 
+# The check line of a cargo verb of the lane half.
+LANE_STEP_NAMES = {"clippy": "clippy"}
+
+
 def _lane_steps(cmds, runner):
     out = []
     for argv in cmds:
         t0 = time.monotonic()
         rc, text = runner(argv)
-        name = "cargo-check" if argv[1] == "check" else "test-binaries"
+        name = LANE_STEP_NAMES.get(argv[1], "test-binaries")
         # Re-check tv-bn M7c M1: `lane_sync.sh test` requires the browsers
         # unless the caller opted out; the opt-out stood only in its text.
         mark = _opt_out_in(text) if name == "test-binaries" else ""
         if rc == 0:
             out.append(Result(name, time.monotonic() - t0, "GREEN",
                               " ".join(argv[2:] + ([mark] if mark else []))))
-        elif name == "cargo-check" and rc == 2 and _egon_refused(text):
+        elif name != "test-binaries" and rc == 2 and _egon_refused(text):
             # W4 re-check: the lane refuses a check by its class -- no verdict
             # about the tree; the gate's lane runs check and tests.
             out.append(Result(name, time.monotonic() - t0, "NOTE",
@@ -792,7 +1295,7 @@ def _lane_steps(cmds, runner):
         else:
             out.append(Result(name, time.monotonic() - t0, "RED",
                               "%s -- fix it, then `strand.sh pre` again" % _first_error(text)))
-            if name == "cargo-check":
+            if name != "test-binaries":
                 break
     return out
 
@@ -810,6 +1313,11 @@ def write_stamp(repo, doc):
         # GH #1167: HEAD and the overlay digests let a later check tell a
         # doc-only change (the report head) from a code change.
         keep.update({k: doc[k] for k in ("head", "overlay") if k in doc})
+        # d82 prebreit: every check's seconds (its lines summed)
+        secs = {}
+        for c in doc.get("checks") or []:
+            secs[c["check"]] = round(secs.get(c["check"], 0) + c.get("secs", 0), 3)
+        keep["secs"] = secs
         json.dump(keep, fh, indent=1, sort_keys=True)
         fh.write("\n")
     with open(os.path.join(d, "pre.json"), "w", encoding="utf-8") as fh:
@@ -954,7 +1462,7 @@ def _by_check(checks):
     return out
 
 
-LANE_CHECKS = ("cargo-check", "test-binaries")
+LANE_CHECKS = ("clippy", "test-binaries")
 
 
 def record_pre(db, doc, repo):
@@ -1109,22 +1617,47 @@ def run_pre(repo, base=None, runner=None, allow_bump=None, strand=None, lane=Non
         # the local half only: no unit tests, and never the lane (review M2)
         p["unittests"] = []
         runner = None
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    from pipeline import graph as graph_mod   # d82 vorlauf (#1689): the gate finds it
+    stations = cheap_stations(paths, repo)
+    why = selection(paths, repo, p, stations, fast=fast, lane=runner is not None)
+    # D82 close (#1712): the graph is a daemon thread with a deadline -- a
+    # held rev lock no longer holds pre (a pool joins its workers at the end)
+    graph_box = {}
+    graph_t = threading.Thread(target=lambda: graph_box.update(doc=graph_mod.prebuild(repo)),
+                               daemon=True)
+    graph_t.start()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         ut = pool.submit(unittest_half, p["unittests"], repo)
+        gc = pool.submit(gate_checks, paths, repo, stations)
+        gd = pool.submit(guards_check, repo)
+        lf = pool.submit(longfirst_check, repo)
         lane_f = pool.submit(lane_half, cmds, runner) if (cmds and runner) else None
         results = local_half(paths, repo, ctx)
         results += turnaround_checks(repo, paths)
         results += tree_check(repo)
         results += lifted_check(repo, strand)
+        results += gc.result()
+        results += gd.result()
+        results += lf.result()
         results += ut.result()
         if lane_f is not None:
             results += lane_f.result()
+        graph_t.join(max(0.0, GRAPH_PREBUILD_DEADLINE_S - (time.monotonic() - t0)))
+        prebuilt = graph_box.get("doc") or {
+            "state": "skipped", "rev": None, "secs": round(time.monotonic() - t0, 3),
+            "line": "not ready within %d s of pre's budget -- the gate builds it"
+                    % GRAPH_PREBUILD_DEADLINE_S}
+        results.append(Result("graph", prebuilt["secs"], "NOTE", prebuilt["line"]))
+    if p.get("lint_error"):
+        # the gate's plan refused this diff: the gate station would refuse too
+        results.append(Result("lint-plan", 0, "RED", "gate plan: %s -- fix it, then "
+                              "`strand.sh pre` again" % p["lint_error"]))
     lane_done = bool(cmds) and runner is not None
     reasons = []
     if cmds and runner is None:
-        why = "--fast" if fast else "no lane held"
-        results.append(Result("lane", 0, "NOTE", "pre: %s, cargo half skipped" % why))
-        reasons.append("%s, cargo half skipped" % why)
+        skipped = "--fast" if fast else "no lane held"   # `why` stays the selection
+        results.append(Result("lane", 0, "NOTE", "pre: %s, cargo half skipped" % skipped))
+        reasons.append("%s, cargo half skipped" % skipped)
     if allow_bump:
         reasons.append("allow-bump: %s" % allow_bump)
     if fast:
@@ -1140,7 +1673,8 @@ def run_pre(repo, base=None, runner=None, allow_bump=None, strand=None, lane=Non
            "mode": "pre", "stage": "pre", "strand": strand, "lane": lane, "base": base,
            "secs": round(secs, 3), "green": green, "total": total,
            "diff_lines": locks.diff_lines(repo, base), "plan": p,
-           "checks": [r.as_json() for r in results], "head": head, "overlay": overlay}
+           "checks": [r.as_json() for r in results], "head": head, "overlay": overlay,
+           "graph": prebuilt, "why": why}
     for check, note in record_in_store(doc, repo):
         results.append(Result(check, 0, "NOTE", note))
     for r in results:
@@ -1173,6 +1707,8 @@ def _args(ap):
                     help="the check lifted-bans alone (strand.sh report): its line, "
                          "exit 1 on RED")
     ap.add_argument("--wave", default=None, help="the strand's wave (--lifted-check)")
+    ap.add_argument("--why", action="store_true",
+                    help="say what this diff runs and what not, and why; runs nothing")
 
 
 def _cmd(args):
@@ -1190,6 +1726,14 @@ def _cmd(args):
         for r in got:
             print(r.line())
         return 1 if any(r.verdict == "RED" for r in got) else 0
+    if args.why:
+        base = args.base or locks.merge_base(repo)
+        paths = diff_paths(repo, base)
+        p = plan(paths, repo, base=base)
+        lane_ = bool(args.lane_target) and not args.no_lane
+        for s in selection(paths, repo, p, cheap_stations(paths, repo), fast=args.fast, lane=lane_):
+            print("WHY %s %s %s" % (s["check"], "RUN" if s["run"] else "SKIP", s["why"]))
+        return 0
     runner = None
     if args.lane_target and not args.no_lane and not args.fast:
         runner = ssh_runner(args.lane_target, args.strand or "pre", repo)

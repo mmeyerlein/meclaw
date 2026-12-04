@@ -37,6 +37,7 @@ import os
 import re
 import secrets
 import select
+import shlex
 import socket
 import sqlite3
 import stat
@@ -105,7 +106,11 @@ OFFER_MIN = 10   # one poll period, GH #1053 (see strand.sh)
 # lane, such an idle lease goes back after this short TTL instead of the hold
 # TTL -- fail-closed: never under a live run or a live process.
 LEASE_IDLE_MIN = 15
-TOKEN_VERBS = ("take", "release", "who", "check", "init", "off", "lane", "offer", "status")
+# The resource prefix of the host lease a rollout takes per touched host (d82
+# roll, rollflug): a general lease of the store, shown by `who` like any other.
+# Named by the rollout strand (d82 roll, rollflug) -- the one place to change.
+HOST_LEASE_PREFIX = "host:"
+TOKEN_VERBS = ("take", "release", "who", "check", "init", "off", "lane", "offer", "status", "hold")
 # Z11 (2026-10-09): after the W3 merge `take` on an unarmed store said "not
 # armed" with exit 0 and the lanes ran unserialised for twelve minutes. A take
 # asks to serialise cargo; nothing to serialise it with is an error.
@@ -135,6 +140,13 @@ _lane_tree_probe = None
 # Tests replace it: a callable `(lane.Lane, [pid, ...]) -> [pid, ...] | None`
 # (what still lives there afterwards, None for no answer).
 _lane_tree_kill = None
+# d82 lease (#1680): test hook for the probe of one run tree, (lane, ws) -> pids
+_ws_probe = None
+# d82 lease L4 (Halt 1 of the cut 30.11.: the release gate went red on a lane with
+# 54.8 G free below the 60 G floor, after the gate instead of before it): a release
+# pass and the dry release question probe the free disk of their lanes before the
+# admission (`_release_disk`). Tests replace the probe: (lane.Lane) -> free G | None.
+_disk_probe = None
 _UNPROBED = object()
 
 ADDITIVE_DDL = (
@@ -165,6 +177,11 @@ ADDITIVE_DDL = (
     # since = its `merges.id`); `start` tells a pid the kernel gave out again.
     "CREATE TABLE IF NOT EXISTS lease_waiters (pool TEXT, holder TEXT, since TEXT, "
     "pid INTEGER, start TEXT, PRIMARY KEY (pool, holder, since, pid))",
+    # d82 force (#1680, OR-W3-17/-18): the hold of the pool (`token hold`) -- the
+    # one holder admitted while it stands, its reason and setter; a side table,
+    # so neither `init --force` nor an older core's `_save` drops it.
+    "CREATE TABLE IF NOT EXISTS lease_pool_hold (pool TEXT PRIMARY KEY, holder TEXT, "
+    "reason TEXT, setter TEXT, since TEXT)",
 )
 # `lease_entries.hold_min`: the explicit `take --ttl` of a holder -- a lease
 # held on purpose, which the idle reclaim (R-TV-W21 b) leaves to its hold TTL.
@@ -173,7 +190,9 @@ ADDITIVE_COLUMNS = (("runners", "root", "TEXT"), ("runners", "spec", "TEXT"),
                     # where the pid of a waiter counts: host and PID namespace (`_here`)
                     ("lease_waiters", "host", "TEXT"),
                     # lease re-check m2: the release cap's streak beside the merges'
-                    ("lease_streak", "releases", "INTEGER"))
+                    ("lease_streak", "releases", "INTEGER"),
+                    # d82 vorrang (#1681): the candidate cap's streak beside both
+                    ("lease_streak", "candidates", "INTEGER"))
 
 
 # --- small helpers -------------------------------------------------------------------------
@@ -360,6 +379,9 @@ class Admission:
     base: str = ""
     # NOTE lines of the admission, one per entry (`gate: NOTE <entry>`)
     notes: list = dataclasses.field(default_factory=list)
+    # the lab slots of the run, taken at its start from the free ones of its
+    # repository's pool on the lane (`take_lab_slots`, d82 slots #1681)
+    lab_slots: list = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -676,6 +698,104 @@ def _demand_on(stations, lane_cpu, lane_colony=None):
     `CPU_LANE`, `CPU_SHARDS`, `CPU_HEADROOM` and plain counts) resolves to the threads it takes there,
     at most the lane (`check_cpu` has refused anything else); `COLONY_REST` to the
     slots it takes beside browser on a lane with `lane_colony` colonies."""
+    return _demand(_resolve_on(stations, lane_cpu, lane_colony))
+
+
+def _together(stations):
+    """d82 buchung (#1682): per resource the most the stations hold at ONE time --
+    the heaviest set of stations no `after` chain orders (the executor starts a
+    ready station as soon as its predecessors ended and its needs fit, `_after`
+    and `_fits` in executor.py), not the peak of one station. Ist (leser-betrieb,
+    leser-testlast § 1): a soul2me gate booked its widest station (8 threads) and
+    ran up to 18 on a 12-vCPU lane; a later run counted on four free ones. An
+    `alone` station runs beside nothing (executor ALONE_CPU): it counts by itself.
+    Weighted Dilworth (Fulkerson): the heaviest antichain is the total weight minus
+    the max flow of the bipartite order graph."""
+    by = {s["name"]: s for s in stations}
+    succ = {n: [a for a in (s.get("after") or []) if a in by and a != n] for n, s in by.items()}
+    below = {}
+
+    def reach(n, trail=frozenset()):
+        if n not in below:
+            got = set()
+            for a in succ[n]:
+                if a not in trail:
+                    got |= {a} | reach(a, trail | {n})
+            below[n] = got - {n}
+        return below[n]
+    alone = {n for n, s in by.items() if s.get("alone")}
+    free = [n for n in by if n not in alone]
+    out = {}
+    for k in CAPACITY_KEYS:
+        w = {n: max(0, _needs(by[n])[k]) for n in by}
+        out[k] = max([_antichain(free, w, reach)] + [w[n] for n in alone])
+    return out
+
+
+def _antichain(names, w, reach):
+    """The weight of the heaviest antichain of `names` (weights `w`, order `reach`)."""
+    names = [n for n in names if w[n] > 0]
+    total = sum(w[n] for n in names)
+    if not names:
+        return 0
+    big = total + 1
+    cap = {"s": {}, "t": {}}
+    for n in names:
+        cap["s"][("L", n)] = w[n]
+        cap.setdefault(("L", n), {})
+        cap.setdefault(("R", n), {})["t"] = w[n]
+    for n in names:
+        for m in reach(n):
+            if w.get(m, 0) > 0 and ("R", m) in cap:
+                cap[("L", n)][("R", m)] = big
+    flow = 0
+    while True:
+        prev, queue = {"s": None}, ["s"]
+        for u in queue:
+            for v, c in cap[u].items():
+                if c > 0 and v not in prev:
+                    prev[v] = u
+                    queue.append(v)
+        if "t" not in prev:
+            return total - flow
+        path, v = [], "t"
+        while prev[v] is not None:
+            path.append((prev[v], v))
+            v = prev[v]
+        f = min(cap[u][v] for u, v in path)
+        for u, v in path:
+            cap[u][v] -= f
+            cap.setdefault(v, {})
+            cap[v][u] = cap[v].get(u, 0) + f
+        flow += f
+
+
+def lane_need(stations, cap, demand=None):
+    """`(need, over)`: what a pass books on a lane of capacity `cap`
+    (`admission_capacity`) -- d82 buchung (#1682): side by side, at most the
+    lane (`_booking`), cpu at most the lane's -- and the keys it needs over the
+    lane's whole capacity, which the admission calls "never". One reading for
+    the admission and every pin of it (D82 close #1712)."""
+    lane_demand = _booking(stations, cap) if demand is None else demand
+    need = dict(lane_demand, cpu=min(lane_demand["cpu"], int(cap.get("cpu") or 0)))
+    return need, [k for k in CAPACITY_KEYS if need[k] > int(cap.get(k) or 0)]
+
+
+def admission_capacity(cap):
+    """A lane's capacity as the admission books it (d82 buchung #1682): its colonies
+    at most the slots the executor hands out (`ports.SLOT_COUNT`, executor `_fits`).
+    Ist: build04 (cores=12) was admitted for 12 colonies, the executor starts at most 8."""
+    from . import ports
+    cap = dict(cap or {})
+    cap["colony"] = min(int(cap.get("colony") or 0), ports.SLOT_COUNT)
+    return cap
+
+
+def _resolve_on(stations, lane_cpu, lane_colony=None):
+    """The stations with their symbolic needs resolved on a lane (`_demand_on`). A
+    fixed colony count the register narrowed to its coordinator's lane
+    (`colony_booked` = the original count, d82 satkit) is narrowed again to this
+    lane's colonies: a smaller lane than the coordinator's said "never"."""
     from . import plan as plan_mod
     out = []
     for st in stations:
@@ -684,10 +804,26 @@ def _demand_on(stations, lane_cpu, lane_colony=None):
             cpu = plan_mod.resolve_cpu(needs["cpu"], int(lane_cpu or 0))
             st = dict(st, needs=dict(needs, cpu=cpu))
         if lane_colony is not None and "colony" in needs:
-            st = dict(st, needs=dict(st["needs"], colony=plan_mod.resolve_colony(
-                needs["colony"], int(lane_colony))))
+            colony = plan_mod.resolve_colony(needs["colony"], int(lane_colony))
+            if st.get("colony_booked"):
+                colony = min(int(st["colony_booked"]), int(lane_colony))
+            st = dict(st, needs=dict(st["needs"], colony=colony))
         out.append(st)
-    return _demand(out)
+    return out
+
+
+def _booking(stations, cap):
+    """What a pass books on a lane of capacity `cap` (`admission_capacity`): per
+    resource what its stations hold side by side (`_together`), at most the lane --
+    the executor never starts more there (`_fits`). A single station over the lane
+    keeps its own number, so the admission's `never` still names it."""
+    resolved = _resolve_on(stations, cap.get("cpu"), cap.get("colony"))
+    peak, together = _demand(resolved), _together(resolved)
+    out = {}
+    for k in CAPACITY_KEYS:
+        lane = int(cap.get(k) or 0)
+        out[k] = peak[k] if peak[k] > lane else min(together[k], lane)
+    return out
 
 
 def _critical_min(stations):
@@ -772,8 +908,28 @@ def _live_runs(db, now):
         live.append({"item": row["id"], "key": row["key"], "run": doc["run"], "lane": doc["lane"],
                      "tree": doc.get("tree"), "demand": doc.get("demand") or {},
                      "expected_g": doc.get("expected_g") or 0, "repo": doc.get("repo"),
-                     "lab_slots": list(doc.get("lab_slots") or [])})
+                     "lab_slots": list(doc.get("lab_slots") or []),
+                     # a workpackage of the w3 kit names no slots_held: its whole pool
+                     "slots_held": list(doc["slots_held"] if "slots_held" in doc
+                                        else doc.get("lab_slots") or [])})
     return live
+
+
+def take_lab_slots(live_here, repo, pool, need=None):
+    """(slots, holders): the lab slots a run of `repo` takes at its start on a
+    lane -- the first `need` of its `pool` that no live run of the same
+    repository there holds (`slots_held`) -- or (None, holders) when fewer are
+    free; `holders` names those runs. No `need` (a plan of the w3 kit): the
+    whole pool. d82 slots (#1681, OR-W3-49): w3 slotclaim held the pool per lane
+    and repository, so two passes of one satellite ran one after the other; the
+    slots now come from the free rest and two passes run side by side."""
+    pool = [str(s) for s in pool or ()]
+    others = [r for r in live_here if r.get("repo") == repo
+              and set(r.get("slots_held") or ()) & set(pool)]
+    held = {s for r in others for s in r.get("slots_held") or ()}
+    free = [s for s in pool if s not in held]
+    want = len(pool) if need is None else max(0, min(int(need), len(pool)))
+    return (free[:want] if len(free) >= want else None), [r["run"] for r in others]
 
 
 # the holder of the night's coverage build on its lane (`coverage._lease_holder`)
@@ -812,7 +968,7 @@ def _coverage_lanes(db, now):
         (COVERAGE_HOLDER,)).fetchall() if not store._expired(row, at)}
 
 
-def _fit(cap, live_here, demand, tree, repo=None, lab_slots=()):
+def _fit(cap, live_here, demand, tree, repo=None, lab_slots=(), lab_need=None):
     """Why a pass does not fit beside the live runs of a lane, or ""."""
     same = [r for r in live_here if r["tree"] == tree]
     if same:
@@ -824,12 +980,15 @@ def _fit(cap, live_here, demand, tree, repo=None, lab_slots=()):
     # count let two passes of one satellite onto one lane, and the second found
     # "slot 4 is locked" (build04, 2026-11-26, twice). A live run of the same
     # repository holding one of the pool's slots keeps the pass waiting.
+    # d82 slots (#1681): only while fewer than the run needs are free.
+    if lab_slots:
+        got, holders = take_lab_slots(live_here, repo, lab_slots, lab_need)
+        if got is None:
+            return ("lab slots: %s takes %d of its pool %s, the free rest is too short; held "
+                    "by run %s (two passes would share their ports)" % (
+                        repo, len(lab_slots) if lab_need is None else int(lab_need),
+                        ",".join(lab_slots), ", ".join(holders)))
     mine = set(lab_slots or ())
-    for r in live_here if mine else ():
-        shared = mine & set(r.get("lab_slots") or ())
-        if r.get("repo") == repo and shared:
-            return "lab slots %s of %s are held by run %s (two passes would share their ports)" % (
-                ",".join(sorted(shared, key=lambda s: (len(s), s))), repo, r["run"])
     # w3 labcpu (#1679): a lab pass (it books lab slots) and a core gate (a cargo
     # pass) never share a lane. soul2me's lab stations were green quiet (8/8,
     # 35/35) and under a 50 % CPU quota, but red beside a full core gate: the
@@ -875,7 +1034,7 @@ def _target_g(db, lane, aux=(), cold=False):
 # --- admission -----------------------------------------------------------------------------
 
 def admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, wait, tree_name=None,
-          wait_tree="", any_lane=False, queue=True, merge=False, release_tree=""):
+          wait_tree="", queue=True, merge=False, release_tree=""):
     """Admit one pass: `Admission`, or `Queued` (exit 3), or `ScheduleError` (exit 2).
 
     Admission never blocks: a queued strand keeps its place in the lease
@@ -884,18 +1043,22 @@ def admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, wait, tre
     stays while the tree does (R2 M3). `release_tree` is the caller's tree for
     the release class alone (`_release_class`, re-check Kette Minor 2): a gate
     without the wait hands it too, without keeping its place for the tree's
-    lifetime. integration and release take only the
-    widest lane unless `any_lane` (`WIDEST_MODES`). `queue=False` (the merge
-    gate, which never comes back for an offer) and a pass without a holder take
-    no queue place: a waiter that never takes its offer blocks the pool (kit
-    find (h), ledger 03:35)."""
+    lifetime. Which free lane a pass takes is `_lane_choice` (d82 vorrang):
+    integration, release and merge passes the widest free one; no pass waits for
+    a named lane unless it names one itself (`lane_pref`, `--host`). `queue=False`
+    and a pass without a holder take no queue place: a waiter that never takes
+    its offer blocks the pool (kit find (h), ledger 03:35). A merge gate (`merge`)
+    takes one even with `queue=False` (d82 lease #1680): its place is its
+    candidate tree's (`release_tree`) and goes with it."""
     _ensure(db)
     now = _now(now)
     lane_procs = _probe_stale_lanes(db, strand or wave or "", lane_pref or "", now, batch=True)
+    # d82 lease L4: like the lane tree probe, outside the transaction
+    disk_free = _release_disk(db, lane_pref, strand or wave or "") if mode == "release" else None
     kw = dict(repo=repo, mode=mode, strand=strand or "", wave=wave or "", base=base,
               lane_pref=lane_pref, now=now, tree_name=tree_name, wait=wait,
-              wait_tree=wait_tree, any_lane=any_lane, queue=queue, lane_procs=lane_procs,
-              merge=merge, release_tree=release_tree)
+              wait_tree=wait_tree, queue=queue, lane_procs=lane_procs,
+              merge=merge, release_tree=release_tree, disk_free=disk_free)
     stale = []
     with _tx(db):
         res = _admit(db, plan, stale_browsers=stale, **kw)
@@ -905,6 +1068,140 @@ def admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, wait, tre
         with _tx(db):
             res = _admit(db, plan, **kw)
     return res
+
+
+# d82 lease L4 (review Nachzug M2, AGENTS rule 12): the disk probe of a release
+# admission is its own I/O with its own bound; past it the lane gives no verdict.
+RELEASE_DISK_TIMEOUT_S = 20
+
+
+def _lane_free_g(ln):
+    """The free G of a lane's root: `df -BM` there alone, through the narrow
+    point (`lane._remote_argv`) within `RELEASE_DISK_TIMEOUT_S` (review Nachzug
+    M2: was the full `lanes status` inventory plus a fingerprint ssh). MiB, not
+    `-BG`: df rounds up, 59.1 G free read as 60 (M3). None when the lane gives
+    no answer, no number or none in time -- no verdict."""
+    if _disk_probe is not None:
+        return _disk_probe(ln)
+    if _lane_override is not None:
+        mod = _lane_override
+    else:
+        from . import lane as mod
+    script = "df -BM --output=avail %s 2>/dev/null | tail -1" % shlex.quote(lane_root(ln.root))
+    try:
+        res = subprocess.run(mod._remote_argv(ln, script), stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=RELEASE_DISK_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired, mod.LaneError):
+        return None
+    m = re.fullmatch(rb"\s*(\d+)M\s*", res.stdout) if res.returncode == 0 else None
+    return int(m.group(1)) / 1024.0 if m else None
+
+
+def _release_disk(db, lane_pref=None, key=""):
+    """d82 lease L4: {lane: free G or None} for the lanes a release pass of the
+    holder `key` may take, each probed once per admission round: `lane_pref`
+    alone, else the runners that are up -- in the armed pool, no egon lane (a
+    release never runs there), none leased to another holder (review Nachzug M2). The floor is the reserve the gate's hygiene gets with the
+    dispatch (`DEFAULT_BUDGET["reserve_g"]`, the floor of platte #1683): a lane
+    below it is refused in `_admit` before anything is booked. No answer is no
+    verdict -- the lane's own guard still judges its floor."""
+    st = _load(db) or {}
+    pool = st.get("lanes") or []
+    if pool:
+        key = _batch_speaker(st, key, lane_pref or "")
+    foreign = {h.get("lane") for h in st.get("holders") or [] if h["strand"] != key}
+    rows = [r for r in _runners(db)
+            if (r["name"] == lane_pref if lane_pref else
+                r["state"] not in ("drained", "unreachable", "off", "booting")
+                and r["class"] != "egon" and (not pool or r["name"] in pool)
+                and r["name"] not in foreign)]
+    return {r["name"]: _lane_free_g(_lane_of(r)) for r in rows}
+
+
+DRY_CLASSES = ("merge", "release", "candidate", "program")
+
+
+def admit_dry(db, *, klass, cpu, slots=(), repo=None, cargo=True, strand="", wave="dry",
+              now=None):
+    """The dry question of the admission (d82 vorrang #1681): would a pass of class
+    `klass` (`DRY_CLASSES`), `cpu` threads wide, holding the lab slots `slots`
+    get a lane now -- and if not, who holds the lanes? The admission itself runs
+    inside a savepoint that is always rolled back: no lease, no queue place, no
+    run, no journal line stays; no lane tree is probed (an unprobed lease stays as
+    it is) -- a release question probes the free disk of the lanes (`_release_disk`). Returns {"admit", "lane", "class", "cpu", "slots", "reason",
+    "held_by": [{"lane", "holder", "run"}]} -- `held_by` names every holder and
+    live run of the pool when the answer is no."""
+    if klass not in DRY_CLASSES:
+        raise ScheduleError("dry: class %r is none of %s" % (klass, ", ".join(DRY_CLASSES)))
+    if not isinstance(cpu, int) or isinstance(cpu, bool) or cpu < 1:
+        raise ScheduleError("dry: --cpu %r is no thread count" % (cpu,))
+    _ensure(db)
+    now = _now(now)
+    repo = repo or _core_repo()
+    key = strand or ("%s/candidate:dry-1" % wave if klass == "candidate" else "%s/dry" % wave)
+    plan = {"rev": None, "base": "", "lab_slots": [str(s) for s in slots],
+            "stations": [{"name": "build" if cargo else "dry", "needs": {
+                "cpu": cpu, "cargo": 1 if cargo else 0}, "timeout_min": DEFAULT_TIMEOUT_MIN,
+                "after": []}]}
+    if cargo:   # a floor build is a guest; a dry cargo pass asks for a lease
+        plan["stations"][0]["build"] = {"workspace": True}
+    # d82 lease L4: the dry release question sees the disk floor the release sees
+    disk_free = _release_disk(db, key=key) if klass == "release" else None
+    # D82 close (#1712, lease review A M5): the write lock first -- a bare
+    # SAVEPOINT began DEFERRED and its first write met SQLITE_BUSY
+    outer = not db.in_transaction
+    if outer:
+        db.execute("BEGIN IMMEDIATE")
+    db.execute("SAVEPOINT admit_dry")
+    try:
+        st = _load(db)
+        held = [{"lane": h.get("lane"), "holder": h["strand"], "run": h.get("run")}
+                for h in (st or {}).get("holders") or []]
+        held += [{"lane": r["lane"], "holder": r["key"], "run": r["run"]}
+                 for r in _live_runs(db, now)
+                 if not any(h["run"] == r["run"] for h in held)]
+        res = _admit(db, plan, repo=repo, mode="release" if klass == "release" else "strand",
+                     strand=key, wave=wave, base="", lane_pref=None, now=now, tree_name=None,
+                     queue=False, merge=klass == "merge", lane_procs={}, klass=klass,
+                     disk_free=disk_free)
+    finally:
+        db.execute("ROLLBACK TO admit_dry")
+        db.execute("RELEASE admit_dry")
+        if outer:
+            db.execute("ROLLBACK")
+    yes = isinstance(res, Admission)
+    return {"admit": yes, "lane": res.lane if yes else None, "class": klass, "cpu": cpu,
+            "slots": plan["lab_slots"], "reason": "" if yes else res.reason,
+            "held_by": [] if yes else sorted(held, key=lambda h: (h["lane"] or "", h["holder"]))}
+
+
+def _dry_cli(argv, env):
+    """`lanes dry --class <merge|release|candidate|program> --cpu <n> [--slots a,b]
+    [--repo <r>] [--guest] [--strand <key>]`: `admit_dry` as one JSON line;
+    exit 0 when the pass would get a lane, 3 when not, 2 on a wrong call."""
+    p = argparse.ArgumentParser(prog="lanes dry", add_help=False)
+    p.add_argument("--class", dest="klass", default="program")
+    p.add_argument("--cpu", type=int, required=True)
+    p.add_argument("--slots", default="")
+    p.add_argument("--repo", default=None)
+    p.add_argument("--guest", action="store_true")
+    p.add_argument("--strand", default="")
+    try:
+        o = p.parse_args(argv)
+    except SystemExit:
+        return 2, "", "lanes dry --class <%s> --cpu <n> [--slots a,b] [--repo <r>] [--guest] " \
+            "[--strand <key>]\n" % "|".join(DRY_CLASSES)
+    db = store.open(_paths(env)[0])
+    try:
+        ans = admit_dry(db, klass=o.klass, cpu=o.cpu, repo=o.repo, cargo=not o.guest,
+                        slots=[s for s in o.slots.split(",") if s], strand=o.strand)
+    except ScheduleError as exc:
+        return 2, "", "lanes dry: %s\n" % exc
+    except sqlite3.Error as exc:   # D82 close (#1712): a locked store is a line, no traceback
+        return 2, "", "lanes dry: the store: %s\n" % exc
+    finally:
+        db.close()
+    return (0 if ans["admit"] else 3), json.dumps(ans, sort_keys=True) + "\n", ""
 
 
 def wait_secs(env, name, default):
@@ -1025,8 +1322,10 @@ def _leave_queue(db, key):
 # GH #1162: integration and release run the full suite (release) or the wave's
 # diff over every crate (integration); their reference minima are 24-thread
 # values (M0 A4 j24 469.7 s against j12 628.2 s on the same lane). On a 12-thread
-# lane the integration pass 7b1e0e5 took 2092 s. They wait for the widest lane
-# rather than fall back to a narrower one; `--any-lane` is the switch.
+# lane the integration pass 7b1e0e5 took 2092 s. They take the widest FREE lane
+# first; d82 vorrang (#1681, OR-W3-52): none waits for the widest one while a
+# narrower lane is free -- the next free lane serves; the fallback NOTE comes only
+# when the widest is drained or unreachable.
 WIDEST_MODES = ("integration", "release")
 
 
@@ -1037,19 +1336,9 @@ def _lane_cpu(row):
         return 0
 
 
-def widest(runners):
-    """The thread count of the widest runner a pass can ever take (not drained,
-    not unreachable -- `_admit` skips both --, no egon), and the names that have
-    it -- in the order given (GH #1162 hA-m-5)."""
-    cands = [r for r in runners
-             if r["state"] not in ("drained", "unreachable") and r["class"] != "egon"]
-    top = max([_lane_cpu(r) for r in cands] or [0])
-    return top, [r["name"] for r in cands if _lane_cpu(r) == top]
-
-
 def fallback_note(runners, mode, chosen):
     """The NOTE of an integration/release pass on a lane narrower than a
-    registered one `widest` skips (unreachable, drained), else None (tb-s10-b
+    registered one the admission skips (unreachable, drained), else None (tb-s10-b
     P7, m-RC-1 rest). An egon lane is no fallback cause: it never takes I/R."""
     cpu = _lane_cpu(chosen)
     skipped = [r for r in runners if r["state"] in ("drained", "unreachable")
@@ -1333,8 +1622,8 @@ def tree_under(root, tree):
 
 
 def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_name, wait=False,
-           wait_tree="", any_lane=False, queue=True, lane_procs=None, merge=False,
-           stale_browsers=None, release_tree=""):
+           wait_tree="", queue=True, lane_procs=None, merge=False,
+           stale_browsers=None, release_tree="", klass=None, disk_free=None):
     stations = list(plan.get("stations") or [])
     check_cpu(stations)
     names = [s["name"] for s in stations]
@@ -1368,15 +1657,39 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
         holder_key = _batch_speaker(st, holder_key, lane_pref or "")
     ctx = _Ctx(db, now, branch=holder_key)
     ctx.lane_procs = lane_procs or {}
-    held_lane, left, release, guest = None, None, False, False
+    hold = _held_out(st, holder_key, strand or wave)
+    if hold:
+        # d82 force (#1680, OR-W3-17/-18): only the exception is admitted, a guest
+        # and a holder's own pass too; a pass that would queue keeps its place.
+        # Not final: the hold ends by `--off`, a waiting gate waits on.
+        if holder_key and _holder(st, holder_key) is None and not floor_only(stations) \
+                and (queue or merge):
+            _enqueue(st, ctx, holder_key, lane_pref or "",
+                     wait_tree or (release_tree if merge else "") or "",
+                     wait="gate --wait-admission" if wait else False, merge=merge,
+                     release=_release_class(holder_key, release_tree or wait_tree or "", mode))
+        _save(db, st, ctx)
+        return Queued(_held_line(hold))
+    held_lane, left, release, guest, leaves = None, None, False, False, False
     foreign = {}
     if pool_lanes:
         # re-check Kette FR2 m1: one class places the caller and queues it
         release = _release_class(holder_key, release_tree or wait_tree or "", mode)
+        if klass:   # the dry question names its class (`admit_dry`)
+            release, merge = klass == "release", merge or klass == "merge"
         _prune(st, ctx, holder_key, want=lane_pref or "")
         mine = _holder(st, holder_key)
         busy = _live_run_of(mine, ctx) if mine else None
-        if busy:
+        # D82 close (#1712, lease review A M4): a release pass leaves too
+        if busy and (merge or mode == "release") and not lane_pref:
+            # d82 lease (#1680, OR-W3-47/-60/-72): core merges stood 33-40 min in the
+            # admission behind their strand's own lease. The held lane binds no
+            # merge: a cargo run there sends the merge pass to another free lane,
+            # beside the lease -- it never takes it over nor touches its run.
+            leaves = True
+            left = _lanes_left(st, [] if st.get("hold") else
+                               _ahead_of(st, holder_key, merge, release))
+        elif busy:
             # Re-check fix5 M1: the pass would overwrite the lease's live run
             # (`mine["run"] = run` below) -- a batch `<wave>/S1+S2` on a member's
             # lease, or a second pass of the holder; the run's close frees it.
@@ -1384,11 +1697,22 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
             return Queued("%slease %s in use by run %s of %s on lane %s -- one run per lease at a time"
                           % ("member " if holder_key != (strand or wave) else "", holder_key,
                              busy["run"], busy["key"], busy["lane"]))
-        if mine and mine.get("lane"):
+        elif mine and mine.get("lane"):
             held_lane = mine["lane"]
             if lane_pref and lane_pref != held_lane:
                 raise ScheduleError("%s holds lane %s, not %s -- release it first, then take %s"
                                     % (holder_key, held_lane, lane_pref, lane_pref))
+            held_g = (disk_free or {}).get(held_lane)
+            if not lane_pref and (merge or release and held_g is not None
+                                  and held_g < DEFAULT_BUDGET["reserve_g"]):
+                # review Nachzug I1: a release whose held lane is below the disk floor
+                # takes another free lane like a merge (no one waits for a certain lane).
+                # d82 fix A I3: a core merge books the whole lane -- beside a guest
+                # its held lane does not fit, and it waited for that lane alone
+                # while another was free. The held lane comes first, a free lane
+                # serves when it does not fit (beside the lease, as `leaves`).
+                left = _lanes_left(st, [] if st.get("hold") else
+                                   _ahead_of(st, holder_key, merge, release))
         elif floor_only(stations):
             # w1 fruehrot (#1607): a floor plan is a guest on any pool lane -- no
             # lease, no queue place; `_fit` still keeps it out of a busy build tree.
@@ -1411,7 +1735,9 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
                     if got and w["strand"] != holder_key:
                         foreign.setdefault(got, "offered to " + w["strand"])
         else:
-            left = _lanes_left(st, _ahead_of(st, holder_key, merge, release))
+            left = _lanes_left(st, [] if st.get("hold") else
+                               _ahead_of(st, holder_key, merge, release,
+                                         candidate=klass == "candidate"))
 
     # w3 labcpu fix 1: a build without a workpackage counts as a cargo run for a lab pass
     builds = _lane_builds(db, st, now) if plan.get("lab_slots") else {}
@@ -1420,28 +1746,21 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
 
     if lane_pref:
         order = [lane_pref]
-    elif held_lane:
+    elif held_lane and left is None:
         order = [held_lane]
     else:
-        order = _warm_first(db, runners)
+        order = [r["name"] for r in runners]
         if pool_lanes:
             # GH #1190: an armed pool is the set of lanes a pass may book; a
             # host-file lane outside it was admitted without a lease (twice on
             # 2026-10-10), warm-first even preferred it. It takes a pass only
             # by an explicit `--host` (`lane_pref` above).
             order = [n for n in order if n in pool_lanes]
-    # the widest lane is the widest a pass may book: in the pool, if armed (GH #1190)
-    cands = [r for r in runners if r["name"] in pool_lanes] if pool_lanes else runners
-    narrow_out = []
-    if mode in WIDEST_MODES and not lane_pref and not held_lane and not any_lane:
-        top, wide = widest(cands)
-        # m-RC-1: a lane `widest` skips (unreachable, drained, egon) is no
-        # narrower lane `--any-lane` would take; it stays in `order`, where the
-        # loop names it for what it is ("lane build04 is unreachable").
-        narrow_out = [n for n in order if n not in wide and n in by_name
-                      and by_name[n]["state"] not in ("drained", "unreachable")
-                      and by_name[n]["class"] != "egon"]
-        order = [n for n in order if n not in narrow_out]
+        order = _lane_choice(db, order, by_name, live, wide=bool(
+            merge or release or mode in WIDEST_MODES), guest=guest or not cargo,
+            strand=strand or wave, base=base, repo=repo)
+        if held_lane:
+            order = [held_lane] + [n for n in order if n != held_lane]
 
     # `open_`: a cause an event or a round resolves (a fit, a lease) -- without
     # one, the refusal is `final` for a caller that waits (Review Z-A2 I1).
@@ -1467,8 +1786,12 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
             # a pool lane waits in the queue like a leased one; the lease's end frees it
             lease_blocked = lease_blocked or (left is not None and name in pool_lanes)
             continue
-        if left is not None and name in pool_lanes and name not in left:
-            reasons.append("lane %s is leased to another strand or a waiter ahead" % name)
+        if left is not None and name in pool_lanes and name not in left and name != held_lane:
+            # D82 close (#1712): a lane out of the offer only for a leaseless run
+            # (`_mark_leaseless`) is leased to no one -- say what holds it
+            reasons.append(("lane %s: a leaseless run builds there" if name in
+                            set(st.get("leaseless") or ()) - {h.get("lane") for h in st["holders"]}
+                            else "lane %s is leased to another strand or a waiter ahead") % name)
             lease_blocked = True
             continue
         if name in foreign:
@@ -1486,19 +1809,33 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
         if r["state"] == "booting":
             booting.append(r)
             continue
-        cap = json.loads(r["capacity"] or "{}")
-        lane_demand = _demand_on(stations, cap.get("cpu"), cap.get("colony"))
-        need = dict(lane_demand, cpu=min(lane_demand["cpu"], int(cap.get("cpu") or 0)))
+        free_g = (disk_free or {}).get(name)
+        if free_g is not None and free_g < DEFAULT_BUDGET["reserve_g"]:
+            # d82 lease L4: no round frees the disk -- a final refusal, nothing booked
+            # review Nachzug I1: the holder of the lane gets no `--host` (it would be
+            # told to release its lease first); another free lane serves it anyway
+            reasons.append("lane %s: disk free %.1f G < floor %g G -- a release pass is refused "
+                           "before admission; %s"
+                           % (name, free_g, DEFAULT_BUDGET["reserve_g"],
+                              # D82 close (#1712): with --host the held lane is the
+                              # only one -- the refusal is final, no wait frees it
+                              ("free the lane or drop --host" if lane_pref else
+                               "free the lane or wait for another free one") if name == held_lane
+                              else "free the lane or name another with --host"))
+            continue
+        cap = admission_capacity(json.loads(r["capacity"] or "{}"))
+        # d82 buchung (#1682): side by side, at most the lane (`_booking`)
+        lane_demand = _booking(stations, cap)
+        need, over = lane_need(stations, cap, lane_demand)
         # a demand over the lane's whole capacity fits no matter what ends
         # there: no event resolves it, so it is no `open_` cause (GH #1155 (3))
         refused = {"browser_" + e: "%s: %s" % (e, why) for e, why in
                    browser_refusals(json.loads(r["fingerprint"] or "{}")).items()}
         never = ["%s %d > %d%s" % (k, need[k], int(cap.get(k) or 0),
                                    " (%s)" % refused[k] if k in refused else "")
-                 for k in CAPACITY_KEYS if need[k] > int(cap.get(k) or 0)]
+                 for k in over]
         if never:
-            if stale_browsers is not None and all(
-                    k in refused for k in CAPACITY_KEYS if need[k] > int(cap.get(k) or 0)):
+            if stale_browsers is not None and all(k in refused for k in over):
                 stale_browsers.append(name)   # only the register's browsers refuse (K14)
             reasons.append("lane %s can never take the pass: needs %s" % (name, ", ".join(never)))
             continue
@@ -1508,7 +1845,7 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
             open_ = True
             continue
         why = _fit(cap, [x for x in live if x["lane"] == name], need, tree, repo=repo,
-                   lab_slots=plan.get("lab_slots"))
+                   lab_slots=plan.get("lab_slots"), lab_need=plan.get("lab_slot_need"))
         if why:
             reasons.append("lane %s: %s" % (name, why))
             open_ = True
@@ -1516,27 +1853,28 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
         chosen, demand = r, lane_demand
         break
 
-    if chosen is None and narrow_out:
-        # A narrower lane is no way out (GH #1162): the pass waits for the widest
-        # one -- open, so `--wait-admission` keeps waiting while it is busy.
-        reasons.append("%s waits for the widest lane (%d threads: %s), not %s -- "
-                       "--any-lane takes a narrower one"
-                       % (mode, widest(cands)[0], " ".join(order) or "none",
-                          " ".join(narrow_out)))
-
     if chosen is None:
         # Fund 21:11 (R-TV-W21 a): a gate with `--host` queues WITH its lane
         # (`want`) -- without it `_lanes_left` handed the waiter the first free
         # lane, which it never takes, and every waiter behind it got none. It
         # queues for its lane even while another lane is free (FIFO per lane).
-        if pool_lanes and held_lane is None and lease_blocked and (not left or lane_pref):
-            if not holder_key or not queue:
+        # D82 close (#1712, Nachzug M1): a lane below the release floor is no free
+        # lane for the place -- the release queues with its class
+        usable = [n for n in (left or []) if not ((disk_free or {}).get(n) is not None
+                                                  and disk_free[n] < DEFAULT_BUDGET["reserve_g"])]
+        if pool_lanes and held_lane is None and lease_blocked and (not usable or lane_pref):
+            # d82 lease (#1680): a merge gate without --wait takes a place of class
+            # merge instead of ending ABORTED (W2 candlease (3)); its place is its
+            # candidate tree's (`release_tree`), which the merge discards at its end
+            # -- `_stale_wait` drops it then, so no ended merge holds an offer (kit find (h)).
+            if not holder_key or not (queue or merge):
                 _save(db, st, ctx)
                 return Queued("%s -- no queue place: %s" % (
                     "; ".join(reasons) or "every lane is leased",
                     "the pass names no holder (--strand)" if not holder_key
-                    else "a merge gate does not wait for an offer"))
-            msg = _enqueue(st, ctx, holder_key, lane_pref or "", wait_tree or "",
+                    else "the pass does not wait for an offer"))
+            msg = _enqueue(st, ctx, holder_key, lane_pref or "",
+                           wait_tree or (release_tree if merge else "") or "",
                            wait="gate --wait-admission" if wait else False, merge=merge,
                            release=release)
             _save(db, st, ctx)
@@ -1580,7 +1918,16 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
     lane_name = chosen["name"]
     lease_taken = False
     if pool_lanes:
-        if lane_name in pool_lanes and not guest:
+        if held_lane and lane_name != held_lane:
+            leaves = True   # d82 fix A I3: a free lane served the merge, not its held one
+        if not guest:
+            # d82 fix A I1: an admitted pass gives its own place up on every way in --
+            # a merge that queued in `leaves` and is then admitted on its held lane
+            # kept a phantom place of class merge at the head (it took the offers).
+            st["waiting"] = [w for w in st["waiting"] if w["strand"] != holder_key]
+        # a merge that `leaves` runs beside its holder's lease: no lease of its own
+        # (one holder, one lease), the build path of its lane guards `_fit`
+        if not leaves and lane_name in pool_lanes and not guest:
             ttl_min = int(math.ceil(ttl_s / 60.0))
             mine = _holder(st, holder_key)
             if mine:
@@ -1596,7 +1943,7 @@ def _admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, tree_nam
     adm = _dispatch(db, plan, chosen, run, stations, names, demand, cargo, tree, now, deadline,
                     ttl_s, live, wp, lease_taken, repo=repo, mode=mode, strand=strand,
                     wave=wave, base=base)
-    if mode in WIDEST_MODES and not lane_pref and not held_lane and not any_lane:
+    if mode in WIDEST_MODES and not lane_pref and not held_lane:
         note = fallback_note(runners, mode, chosen)
         if note:
             adm.notes.append(note)
@@ -1612,6 +1959,14 @@ def _dispatch(db, plan, runner, run, stations, names, demand, cargo, tree, now, 
     held = {k: sum(int(x["demand"].get(k) or 0) for x in here) for k in CAPACITY_KEYS}
     capacity = {k: int(cap.get(k) or 0) - held[k] for k in CAPACITY_KEYS}
     need = dict(demand, cpu=min(demand["cpu"], int(cap.get("cpu") or 0)))
+    # d82 buchung (#1682): the executor holds what the run booked, never the lane's
+    # rest (leser-betrieb: a soul2me gate booked 8 threads and ran up to 18 on a
+    # 12-vCPU lane, a later run counted on four free ones). `capacity` (the
+    # admission's) stays the lane's rest: the lane pass resolves its symbolic
+    # needs against it (gate.py `_lane_colonies`).
+    booked = dict(capacity)
+    for k in ("cpu", "colony"):
+        booked[k] = min(capacity[k], int(need.get(k) or 0))
     expected_g = WS_EXPECTED_G
     if cargo:
         aux = [st["aux_target"] for st in stations
@@ -1624,6 +1979,12 @@ def _dispatch(db, plan, runner, run, stations, names, demand, cargo, tree, now, 
     if cargo:  # w1 leaseklar (#1620): the need once its own warm target is cleared
         budget["cold_need_free_g"] = budget["reserve_g"] + reserved_live_g + cold_g
     tree_path = tree_under(root, tree)
+    # the run's start takes its lab slots from the free rest (d82 slots #1681);
+    # `_fit` admitted the lane only when enough are free
+    slots_held = []
+    if plan.get("lab_slots"):
+        slots_held = take_lab_slots(here, repo, plan["lab_slots"],
+                                    plan.get("lab_slot_need"))[0] or []
     ws = "%s/ws/%s" % (root, run)
     at = _iso(now)
     deadline_at = _iso(deadline)
@@ -1636,6 +1997,8 @@ def _dispatch(db, plan, runner, run, stations, names, demand, cargo, tree, now, 
               "run": run, "demand": need, "expected_g": expected_g, "deadline_at": deadline_at,
               # the lab slots the pass holds on its lane until its close (w3 slotclaim #1677)
               "lab_slots": list(plan.get("lab_slots") or []),
+              # the slots this run took from that pool at its start (d82 slots #1681)
+              "slots_held": slots_held,
               "ws": ws,
               # the local driver of the pass (`lanes release-run` asks whether it lives)
               "driver_pid": os.getpid(), "driver_host": socket.gethostname()}
@@ -1713,7 +2076,7 @@ def _dispatch(db, plan, runner, run, stations, names, demand, cargo, tree, now, 
                         "NEXTEST_TEST_THREADS": "4"})
     dispatch = {"run": run, "repo": repo, "mode": mode, "rev": plan.get("rev"), "base": base,
                 "strand": strand or wave, "tree": tree_path, "target": "%s/target" % root, "ws": ws,
-                "stations": stations, "capacity": capacity, "cache_known": [],
+                "stations": stations, "capacity": booked, "cache_known": [],
                 "live_runs": [x["run"] for x in here], "expected_g": expected_g,
                 "fingerprint_expected": fp, "budget": budget, "quarantine": [],
                 "deadline_at": deadline_at, "+env": env, "+nice": egon,
@@ -1726,7 +2089,7 @@ def _dispatch(db, plan, runner, run, stations, names, demand, cargo, tree, now, 
                      workpackage=key, round=rnd, tasks=tasks, task_runs=task_runs, tree=tree,
                      cargo=cargo, expected_g=expected_g, dispatch=dispatch,
                      lease_taken=lease_taken, item=wp_id, root=root, ws=ws, repo=repo, mode=mode,
-                     strand=strand, wave=wave, base=base)
+                     strand=strand, wave=wave, base=base, lab_slots=slots_held)
 
 
 # --- ingest and close ----------------------------------------------------------------------
@@ -2248,16 +2611,37 @@ def _load(db):
                 if e["offered"]:
                     w["offered"]["lane"] = e["offered"]
             cls = classes.get((e["holder"], e["since"]))
-            if cls in ("merge", "release"):
+            if cls not in QUEUE_CLASSES and _candidate_class(e["holder"]):
+                # D82 close (#1712, lease review A M10): an older core's `_save`
+                # keeps no candidate row -- the key says the class
+                cls = "candidate"
+            if cls in QUEUE_CLASSES:
                 w[cls] = True
             w["waiters"] = waiters.get((e["holder"], e["since"])) or []
             st["waiting"].append(w)
-    row = db.execute("SELECT merges, releases FROM lease_streak WHERE pool = ?",
+    row = db.execute("SELECT merges, releases, candidates FROM lease_streak WHERE pool = ?",
                      (POOL,)).fetchone()
     st["merge_streak"] = int(row["merges"] or 0) if row else 0
     st["release_streak"] = int(row["releases"] or 0) if row else 0
-    st["waiting"] = _queue_order(st["waiting"], st["merge_streak"], st["release_streak"])
+    st["candidate_streak"] = int(row["candidates"] or 0) if row else 0
+    st["waiting"] = _queue_order(st["waiting"], st["merge_streak"], st["release_streak"],
+                                 st["candidate_streak"])
+    hold = db.execute("SELECT * FROM lease_pool_hold WHERE pool = ?", (POOL,)).fetchone()
+    if hold is not None:
+        st["hold"] = {"holder": hold["holder"], "reason": hold["reason"] or "",
+                      "by": hold["setter"] or "-", "since": _epoch(hold["since"])}
     return st
+
+
+def _held_out(st, *keys):
+    """The hold of the pool when it admits none of `keys`, else None."""
+    hold = st.get("hold") if st else None
+    return hold if hold and hold["holder"] not in keys else None
+
+
+def _held_line(hold):
+    return ("the pool is held for %s -- %s (set by %s at %s); 'token hold --off' ends it"
+            % (hold["holder"], hold["reason"], hold["by"], _iso(hold["since"])))
 
 
 # K14 (16.10.): merges go first, but at most this many in a row while strands wait.
@@ -2284,6 +2668,31 @@ WAVE_DATE = re.compile(r"-[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 # plus the one release it lets through, so a stream of merges and releases holds
 # a program strand about one hour, well under the admission wait (4 h).
 RELEASE_STREAK_MAX = 4
+
+# d82 vorrang (#1681, OR-W3-52): a candidate build (`candidate_key`) waited as a
+# program strand at the back of the queue -- 54 min in W3 while the chain, the
+# orga gate and the set gate hung on it. It is a class of its own between the
+# release path and the program. Its own cap, like the merges': candidate grants
+# in a row while a program strand waits count; after this many the oldest
+# program strand goes first once. Three = one candidate built on three lanes
+# (one lease per lane), so a program strand waits at most one candidate round.
+CANDIDATE_STREAK_MAX = 3
+
+# The queue classes in offer order; a waiter of none of them is program.
+QUEUE_CLASSES = ("merge", "release", "candidate")
+
+
+def _candidate_class(key):
+    """Is `key` the lane lease of a candidate build -- `<wave>/candidate:<rev12>-<n>`
+    (`candidate_key`)? The strand is `candidate` and the key has a holder suffix;
+    a program strand named `candidate` without one stays program."""
+    name, sep, _ = bare_key(key or "").partition(":")
+    return bool(sep) and name.rsplit("/", 1)[-1] == CANDIDATE_STRAND
+
+
+def _queue_class(w):
+    """The class of waiter `w` (`QUEUE_CLASSES`, else `program`) -- `who` names it."""
+    return next((c for c in QUEUE_CLASSES if w.get(c)), "program")
 
 
 def _release_path(key):
@@ -2328,27 +2737,34 @@ def _release_class(key, tree="", mode=""):
     return False
 
 
-def _queue_order(waiting, streak, release_streak=0):
-    """The queue in offer order (K14): merge candidates, then the release path
-    (`release`, `_release_class`), then the program, FIFO within each class;
+def _queue_order(waiting, streak, release_streak=0, candidate_streak=0):
+    """The queue in offer order (K14, d82 vorrang): merge candidates, then the
+    release path (`release`, `_release_class`), then candidate builds
+    (`candidate`, `_candidate_class`), then the program, FIFO within each class;
     after `MERGE_STREAK_MAX` merges granted in a row while others waited, the
     oldest non-merge in that order goes first once; after `RELEASE_STREAK_MAX`
-    merge or release grants in a row while the program waited, the oldest
-    program strand goes first once (lease re-check m2)."""
-    merges = [w for w in waiting if w.get("merge")]
-    rest = [w for w in waiting if not w.get("merge")]
-    program = [w for w in rest if not w.get("release")]
-    rest = [w for w in rest if w.get("release")] + program
+    merge or release grants, or `CANDIDATE_STREAK_MAX` candidate grants, in a row
+    while the program waited, the oldest program strand goes first once."""
+    by = {c: [w for w in waiting if _queue_class(w) == c] for c in QUEUE_CLASSES + ("program",)}
+    merges, program = by["merge"], by["program"]
+    rest = by["release"] + by["candidate"] + program
     if merges and rest and streak >= MERGE_STREAK_MAX:
         order = rest[:1] + merges + rest[1:]
     else:
         order = merges + rest
-    if program and len(program) < len(order) and release_streak >= RELEASE_STREAK_MAX:
+    if program and len(program) < len(order) and (release_streak >= RELEASE_STREAK_MAX
+                                                   or candidate_streak >= CANDIDATE_STREAK_MAX):
         order = program[:1] + [w for w in order if w is not program[0]]
     return order
 
 
-def _ahead_of(st, key, merge=False, release=False):
+def _order(st):
+    """`st`'s queue in offer order under its streaks (`_queue_order`)."""
+    return _queue_order(st["waiting"], st.get("merge_streak", 0), st.get("release_streak", 0),
+                        st.get("candidate_streak", 0))
+
+
+def _ahead_of(st, key, merge=False, release=False, candidate=False):
     """The waiters ahead of `key` in offer order -- for a caller not yet queued,
     where its entry would stand (a merge goes ahead of the strands, K14; a
     release ahead of the program, re-check Kette FR2 m1)."""
@@ -2358,8 +2774,10 @@ def _ahead_of(st, key, merge=False, release=False):
     probe = {"strand": key, "merge": True} if merge else {"strand": key}
     if release:
         probe["release"] = True
+    if candidate or _candidate_class(key):
+        probe["candidate"] = True
     order = _queue_order(st["waiting"] + [probe], st.get("merge_streak", 0),
-                         st.get("release_streak", 0))
+                         st.get("release_streak", 0), st.get("candidate_streak", 0))
     return order[:next(i for i, w in enumerate(order) if w is probe)]
 
 
@@ -2369,20 +2787,22 @@ def _hold_ttl(h, st):
 
 def _save(db, st, ctx):
     """Write the pool back -- every write states which waiter a free token is offered to."""
-    st["waiting"] = _queue_order(st["waiting"], st.get("merge_streak", 0),
-                                 st.get("release_streak", 0))
+    _mark_leaseless(st, ctx)
+    st["waiting"] = _order(st)
     _mark_offers(st, ctx)
     db.execute("DELETE FROM lease_classes WHERE pool = ?", (POOL,))
     for w in st["waiting"]:
-        cls = "merge" if w.get("merge") else "release" if w.get("release") else ""
-        if cls:
+        cls = _queue_class(w)
+        if cls != "program":
             db.execute("INSERT OR REPLACE INTO lease_classes (pool, holder, since, class) "
                        "VALUES (?,?,?,?)", (POOL, w["strand"], _iso(w["since"]), cls))
     db.execute("DELETE FROM lease_waiters WHERE pool = ?", (POOL,))
     for w in st["waiting"]:
         enter_waiters(db, POOL, w["strand"], _iso(w["since"]), w.get("waiters") or [])
-    db.execute("INSERT OR REPLACE INTO lease_streak (pool, merges, releases) VALUES (?, ?, ?)",
-               (POOL, int(st.get("merge_streak") or 0), int(st.get("release_streak") or 0)))
+    db.execute("INSERT OR REPLACE INTO lease_streak (pool, merges, releases, candidates) "
+               "VALUES (?, ?, ?, ?)",
+               (POOL, int(st.get("merge_streak") or 0), int(st.get("release_streak") or 0),
+                int(st.get("candidate_streak") or 0)))
     db.execute("DELETE FROM lease_entries WHERE pool = ?", (POOL,))
     for h in st["holders"]:
         db.execute("INSERT INTO lease_entries (pool, holder, resource, want, since, seen, pids, "
@@ -2557,13 +2977,68 @@ def _blocked(h, st, lane, ahead):
 
 
 def _live_run_of(h, ctx):
-    """The live run a lease carries -- its `run`, or any run on its lane -- else None.
-    The one liveness test of every site that takes over, frees or reclaims a
-    lease (Re-check fix5 M1): a lease with a live run moves only with `--force`."""
+    """The live run a lease carries -- its `run`, or a run in the build path
+    `tree/` of its lane -- else None. The one liveness test of every site that
+    takes over, frees or reclaims a lease (Re-check fix5 M1): a lease with a
+    live run moves only with `--force`. d82 lease (#1680, OR-W3-56/-58/-71):
+    a guest in its own `wt/<name>` (no cargo beyond the floor, no lease: the
+    soul2me and orga gates) bound the lease of the lane's holder -- guest after
+    guest kept a strand's token for good. The fail-closed rule of GH #1228
+    stays for the build path: a cargo run there binds (a floor guest too), and
+    a run that names no tree binds as before."""
     for r in _live_runs(ctx.db, ctx.now):
-        if (h.get("run") and r["run"] == h["run"]) or (h.get("lane") and r["lane"] == h["lane"]):
+        if (h.get("run") and r["run"] == h["run"]) or (
+                h.get("lane") and r["lane"] == h["lane"] and _in_build_path(r)):
             return r
     return None
+
+
+def _in_build_path(r):
+    """Does the live run `r` work in its lane's build path (`admission_tree` of a cargo pass)?"""
+    return (r.get("tree") or "tree") == "tree"
+
+
+def _guest_pids(db, name, mine, now, unanswered=None):
+    """The pids of the lane tree of `name` that belong to a guest: a live run on the
+    lane outside the build path and not the lease's own run (d82 lease #1680). Each
+    guest's tree is probed on its own; a guest tree without an answer gives none,
+    so its pids stay in the lane tree's answer (fail-closed)."""
+    pids = set()
+    for r in _live_runs(db, now):
+        if r["lane"] != name or _in_build_path(r) or r["run"] == mine.get("run"):
+            continue
+        got = _run_tree_procs(db, name, r["tree"])
+        if got is None and unanswered is not None:
+            unanswered.append(r["tree"])
+        pids.update(got or ())
+    return pids
+
+
+def _lease_tree_answer(db, h, now):
+    """The lane tree probe for the lease `h` without the pids of the guests on its
+    lane (`_guest_pids`): a guest run binds no lease, on the reclaim paths
+    (idle, overdue) as in `release` (d82 fix A I2)."""
+    procs = _tree_answer(db, h["lane"])
+    if procs:
+        theirs = _guest_pids(db, h["lane"], h, now)
+        procs = [p for p in procs if p not in theirs]
+    return procs
+
+
+def _run_tree_procs(db, name, tree):
+    """What lives in the run tree `tree` (relative to the lane root) of lane `name`:
+    a list of pids, None without an answer. The test hook `_ws_probe` is asked first."""
+    from . import lane as lane_mod
+    ln = _lane_named(db, name, hook=_ws_probe is not None)
+    if ln is None:
+        return None
+    ws = tree_under(ln.root, tree)
+    try:
+        if _ws_probe is not None:
+            return _ws_probe(ln, ws)
+        return lane_mod.ws_procs(ln, ws)
+    except Exception:  # noqa: BLE001 -- no answer: the pids stay the lane tree's
+        return None
 
 
 def _run_live(h, ctx):
@@ -2583,6 +3058,8 @@ def _stale_wait(w, st, ctx):
     # for waiters queued from outside (`--strand`), which have no tree.
     if w.get("tree"):
         return "" if os.path.isdir(w["tree"]) else "its worktree is gone"
+    if st.get("hold"):
+        return ""   # d82 force (#1680): a hold keeps every place, the TTL waits with it
     if ctx.now - w["since"] > st["ttl_min"] * 60:
         return "waiting %d min, nobody took it up" % ctx.mins(w["since"])
     return ""
@@ -2626,8 +3103,11 @@ def _host_lanes(ctx, lanes_file):
 def _lanes_left(st, ahead):
     """The free lanes in the order of `init --lanes`, minus what the waiters
     `ahead` get first: a named lane is reserved, a waiter without a wish takes
-    the first free lane (FIFO)."""
-    held = {h.get("lane") for h in st["holders"]} | set(st.get("covered") or ())
+    the first free lane (FIFO). A lane a leaseless run builds on
+    (`_mark_leaseless`) or the night's coverage build holds (`covered`) is not
+    free."""
+    held = ({h.get("lane") for h in st["holders"]} | set(st.get("leaseless") or ())
+            | set(st.get("covered") or ()))
     left = [n for n in st.get("lanes") or [] if n not in held]
     for w in ahead:
         if w.get("lane"):
@@ -2636,6 +3116,16 @@ def _lanes_left(st, ahead):
         elif left:
             left.pop(0)
     return left
+
+
+def _mark_leaseless(st, ctx):
+    """Note in `st` (never stored) the lanes whose build path `tree/` a live run
+    uses without a lease on that lane -- a merge that left its lane (d82 fix C,
+    review A M9): offered to a waiter, the lane's lease was bound by that run
+    ("lease in use by run") and `release` refused it until the merge ended."""
+    held = {h.get("lane") for h in st["holders"]}
+    st["leaseless"] = sorted({r["lane"] for r in _live_runs(ctx.db, ctx.now)
+                              if _in_build_path(r) and r["lane"] not in held})
 
 
 def _admission_order(db, left):
@@ -2654,6 +3144,61 @@ def _warm_first(db, runners):
         "SELECT DISTINCT runner FROM workspaces WHERE kind = 'target' AND state = 'warm'")}
     return ([r["name"] for r in runners if r["name"] in warm]
             + [r["name"] for r in runners if r["name"] not in warm])
+
+
+def _last_builds(db):
+    """Per lane the strand, base and repo of the last cargo pass in its build path
+    `tree/` (`items`), for the lanes whose target the store does not know as gone:
+    a lane whose target rows are all evicted or collected builds cold whoever built
+    it last (`workspaces`). Read from the store alone, no call to a lane."""
+    from . import executor as _executor
+    aux_like = "%%/%s/%%" % _executor.AUX_DIR
+    rows = db.execute("SELECT runner, state FROM workspaces WHERE kind = 'target' "
+                      "AND path NOT LIKE ?", (aux_like,)).fetchall()
+    warm = {r["runner"] for r in rows if r["state"] in ("warm", "in_use")}
+    gone = {r["runner"] for r in rows} - warm
+    last = {}
+    # D82 close (#1712, lease review A M6): one row per lane in SQL -- parsing
+    # every workpackage took 0.57 s under BEGIN IMMEDIATE (7899 in the store).
+    # One pass with a window, no correlated subquery (review: that was 30 s).
+    for row in db.execute(
+            "SELECT doc FROM (SELECT doc, ROW_NUMBER() OVER ("
+            "PARTITION BY json_extract(doc, '$.lane') ORDER BY updated_at DESC, rowid DESC) AS rn "
+            "FROM items WHERE type = 'workpackage' AND json_extract(doc, '$.tree') = 'tree' "
+            "AND json_extract(doc, '$.lane') IS NOT NULL) WHERE rn = 1"):
+        doc = json.loads(row["doc"] or "{}")
+        if doc["lane"] not in gone:
+            last[doc["lane"]] = doc
+    return warm, last
+
+
+def _lane_choice(db, order, by_name, live, *, wide, guest, strand, base, repo):
+    """`order` (the lanes a pass may book) in the order the admission tries them
+    (d82 vorrang #1681, OR-W3-52; W3: merge gates ran 25 min of tests on 12 vCPU
+    while the 24-vCPU lane stood free). The width is the runner table's thread
+    count, never a lane name. Merge and release passes (`wide`): the widest
+    first. A guest (no cargo of its own): first the lanes no live cargo run
+    stands on. A cargo pass: first the lane whose build path last built this
+    strand, then one that built this base, then any warm target, then the
+    rest -- the narrowest first in each (a cold build costs 300-400 s,
+    `leser-kaltbau.md` section 1). Ties keep the runners' order."""
+    def width(n):
+        return _lane_cpu(by_name[n]) if n in by_name else 0
+    warm, last = _last_builds(db)
+
+    def heat(n):
+        doc = last.get(n)
+        if doc and strand and doc.get("strand") == strand:
+            return 0
+        if doc and base and doc.get("base") == base and doc.get("repo") == repo:
+            return 1
+        return 2 if (doc or n in warm) else 3
+    if wide:
+        return sorted(order, key=lambda n: (-width(n), heat(n)))
+    if guest:
+        cargo_lanes = {r["lane"] for r in live if int((r["demand"] or {}).get("cargo") or 0) >= 1}
+        return sorted(order, key=lambda n: n in cargo_lanes)
+    return sorted(order, key=lambda n: (heat(n), width(n)))
 
 
 def _refuse_over_a_queue(st, ctx, verb, way_out):
@@ -2680,12 +3225,16 @@ def _refuse_over_a_live_run(ctx, verb, lanes, way_out):
 
 def _offer_of(st, i):
     w = st["waiting"][i]
+    # d82 force (#1680): a held pool offers only to its exception, ahead of everyone
+    if _held_out(st, w["strand"]):
+        return None
+    ahead = [] if st.get("hold") else st["waiting"][:i]
     if st.get("lanes"):
-        left = _lanes_left(st, st["waiting"][:i])
+        left = _lanes_left(st, ahead)
         if w.get("lane"):
             return w["lane"] if w["lane"] in left else None
         return left[0] if left else None
-    return "" if i < st["max"] - len(st["holders"]) else None
+    return "" if len(ahead) < st["max"] - len(st["holders"]) else None
 
 
 def _offer_name(w):
@@ -2756,17 +3305,20 @@ def _lane_named(db, name, hook=False):
         return None
 
 
-def _lane_tree_end(db, name, pids):
+def _lane_tree_end(db, name, pids, tree=None):
     """End the pids `pids` found in the lane tree of `name` (GH #1228, `release
-    --force`): what still lives there afterwards, None without an answer. Never
-    raises -- an exception is no answer, kept for the line as `_tree_answer` does."""
+    --force`) -- in its run tree `tree` (relative to the lane root) when given:
+    what still lives there afterwards, None without an answer. Never raises -- an
+    exception is no answer, kept for the line as `_tree_answer` does."""
     from . import lane as lane_mod
     _PROBE_FAULTS.pop(name, None)
     try:
         if _lane_tree_kill is not None:
             return _lane_tree_kill(_lane_named(db, name, hook=True), pids)
         ln = _lane_named(db, name)
-        return None if ln is None else lane_mod.ws_kill(ln, ln.root, pids)
+        if ln is None:
+            return None
+        return lane_mod.ws_kill(ln, tree_under(ln.root, tree) if tree else ln.root, pids)
     except Exception as e:  # noqa: BLE001 -- no answer, said in the line
         _PROBE_FAULTS[name] = "%s: %s" % (type(e).__name__, e)
         return None
@@ -2813,6 +3365,8 @@ def _probe_stale_lanes(db, key, want, now, batch=False):
     if batch:
         key = _batch_speaker(st, key, want)
     ctx = _Ctx(db, now, branch=key)
+    # D82 close (#1712, delta C minor 1): the same view of leaseless lanes as `_prune`
+    _mark_leaseless(st, ctx)
     # covlane review I1: the same view of covered lanes as `_prune` -- without
     # it the idle lease was never probed and stayed as unprobed (busy)
     st["covered"] = _coverage_lanes(db, now)
@@ -2820,7 +3374,7 @@ def _probe_stale_lanes(db, key, want, now, batch=False):
     for h in st["holders"]:
         if h.get("lane") and h["lane"] not in out \
                 and _stale(h, st, ctx, want=want, idle=h["strand"] != key, key=key):
-            out[h["lane"]] = _tree_answer(db, h["lane"])
+            out[h["lane"]] = _lease_tree_answer(db, h, now)
     return out
 
 
@@ -2894,7 +3448,7 @@ def _busy_spell(db, h):
     return at, note
 
 
-def _release_probe(db, holder, force):
+def _release_probe(db, holder, force, now=None):
     """The lane tree probe of `lease_release` -- BEFORE its `BEGIN IMMEDIATE`, as
     `_probe_stale_lanes` -- for every lane lease, also under `--force` (GH #1228:
     a lane run outlived its released lease; a release waits for what lives in the
@@ -2907,6 +3461,17 @@ def _release_probe(db, holder, force):
         return {}, {}
     ln = mine["lane"]
     procs = _tree_answer(db, ln)
+    if procs:
+        # d82 lease (#1680): a guest's pid in its own tree under the lane root is
+        # no lane run of this lease -- neither a wait nor a kill target
+        mute = []
+        theirs = _guest_pids(db, ln, mine, _now(now), unanswered=mute)
+        procs = [p for p in procs if p not in theirs]
+        if force and mute:
+            # D82 close (#1712, lease review A M11): an own tree's probe may
+            # match a guest's pid by cmdline/environ -- with a guest tree
+            # unanswered nothing is ended blind (released without a probe)
+            return {ln: _UNPROBED}, {}
     if not force or not procs:
         return {ln: procs}, {}
     # re-check v2-r3-lease M1: the kill stays outside `BEGIN IMMEDIATE` (TERM,
@@ -2914,11 +3479,39 @@ def _release_probe(db, holder, force):
     # wait for it), so the lease is read again after the probe and the pids are
     # ended only while the SAME lease stands (lane and take time); the kill
     # script checks each pid against the tree again at the signal (`ws_kill`).
+    at = _now(now)
     st = _load(db)
     now = _holder(st, holder) if st else None
     if not now or (now.get("lane"), now.get("since")) != (ln, mine.get("since")):
         return {ln: _UNPROBED}, {}
-    return {ln: procs}, {ln: (procs, _lane_tree_end(db, ln, procs))}
+    # d82 force (#1680, OR-W3-11): --force ended every pid under the lane root --
+    # the trees and slots of foreign guests too. It ends only the lease's own
+    # trees (`_own_trees`): a pid of the root's answer that a probe of one of
+    # them finds; a tree without an answer gives none (nothing is ended blind).
+    ended, rest = [], []
+    for tree in _own_trees(db, ln, mine, at):
+        pids = [p for p in (_run_tree_procs(db, ln, tree) or ()) if p in procs and p not in ended]
+        if pids:
+            ended += pids
+            left = _lane_tree_end(db, ln, pids, tree)
+            rest = None if rest is None or left is None else rest + list(left)
+    return {ln: procs}, ({ln: (ended, rest)} if ended else {})
+
+
+def _own_trees(db, name, mine, now):
+    """The trees of lane `name` a forced release of the lease `mine` may end
+    (d82 force #1680): the build path `tree/` and the tree of the lease's own
+    run -- each only while no foreign live run works in it."""
+    theirs = {r.get("tree") or "tree" for r in _live_runs(db, now)
+              if r["lane"] == name and r["run"] != mine.get("run")}
+    trees = ["tree"]
+    if mine.get("run"):
+        row = db.execute("SELECT json_extract(doc, '$.tree') AS tree FROM items WHERE "
+                         "type = 'workpackage' AND json_extract(doc, '$.run') = ?",
+                         (mine["run"],)).fetchone()
+        if row is not None and row["tree"] and row["tree"] not in trees:
+            trees.append(row["tree"])
+    return [t for t in trees if t not in theirs]
 
 
 def _own_line():
@@ -2941,6 +3534,7 @@ def _prune(st, ctx, key, want=None):
     waiters past the TTL that left their offer untaken (the caller is exempt).
     `want`: the caller's lane wish ("" for any), so an idle lease goes back on
     the caller's first call, not only once it is queued (R-TV-W21 b)."""
+    _mark_leaseless(st, ctx)
     # covlane review I1: the idle reclaim below asks `_lanes_left` too -- with
     # `covered` set only by `_mark_offers` after it, a lane under a coverage
     # lease counted as free and a waiter sat beside an idle lane until the
@@ -2989,9 +3583,16 @@ def _grant(st, ctx, key, lane, tree, ttl_min=None, run=None, merge=False, releas
     st["merge_streak"] = int(st.get("merge_streak") or 0) + 1 if merge and others else 0
     # lease re-check m2: merges and releases in a row while the program waits; a
     # program grant ends that streak
-    program = any(not w.get("merge") and not w.get("release") for w in st["waiting"])
-    st["release_streak"] = (int(st.get("release_streak") or 0) + 1
-                            if (merge or release) and program else 0)
+    program = any(_queue_class(w) == "program" for w in st["waiting"])
+    candidate = _candidate_class(key) and not (merge or release)
+    # d82 vorrang: a candidate grant leaves the release streak as it is and a
+    # merge or release grant the candidate streak -- only a program grant (or
+    # no program waiting) ends them; else merge, release and candidate in turn
+    # would reset each other's count and starve the program for good
+    st["release_streak"] = (int(st.get("release_streak") or 0) + (1 if merge or release else 0)
+                            if (merge or release or candidate) and program else 0)
+    st["candidate_streak"] = (int(st.get("candidate_streak") or 0) + (1 if candidate else 0)
+                              if (merge or release or candidate) and program else 0)
     if lane:
         resource = "lane:" + lane
     else:
@@ -3024,6 +3625,8 @@ def _enqueue(st, ctx, key, want, tree, wait=False, merge=False, release=False):
             entry["merge"] = True
         if release:
             entry["release"] = True
+        if _candidate_class(key):
+            entry["candidate"] = True
         st["waiting"].append(entry)
         ctx.log("wait", key, ("lane " + want) if want else "")
     else:
@@ -3037,8 +3640,7 @@ def _enqueue(st, ctx, key, want, tree, wait=False, merge=False, release=False):
     # The place belongs to who asked last: a blocking caller enters its process
     # (again in each round), one that ends now leaves none behind.
     entry["waiters"] = renew_waiters(entry.get("waiters") or [], wait)
-    st["waiting"] = _queue_order(st["waiting"], st.get("merge_streak", 0),
-                                 st.get("release_streak", 0))
+    st["waiting"] = _order(st)
     pos = [w["strand"] for w in st["waiting"]].index(key)
     held = ", ".join("%s %d min" % (h["strand"], ctx.mins(h["since"])) for h in st["holders"])
     if free <= 0:
@@ -3104,20 +3706,30 @@ def lease_init(db, *, max=None, lanes=None, ttl=90, force=False, lanes_file=None
                 cap = len(names)
             elif raw:
                 ctx.fail("token init: --lanes needs at least one name")
+            old = _load(db)
             if not force:
-                _refuse_over_a_queue(_load(db), ctx, "init", "pass --force to start over")
+                _refuse_over_a_queue(old, ctx, "init", "pass --force to start over")
                 _refuse_over_a_live_run(ctx, "init", names,
                                         "wait for its close or pass --force")
+            # d82 force (#1680, OR-W3-15): --force dropped every holder and the
+            # whole queue -- a live run's lease and the place of a blocking waiter
+            # too. It keeps both and drops only the dead (`--lanes` changes the
+            # list of lanes, nothing else).
+            keep = [h for h in (old or {}).get("holders", ()) if _live_run_of(h, ctx)]
+            wait = [w for w in (old or {}).get("waiting", ())
+                    if w.get("waiters") and not waiters_gone(w["waiters"])]
             db.execute("DELETE FROM lease_entries WHERE pool = ?", (POOL,))
             db.execute("INSERT OR REPLACE INTO lease_pools (pool, max, ttl_min, armed, lanes) "
                        "VALUES (?, ?, ?, ?, ?)", (POOL, cap, ttl_min, _iso(ctx.now),
                                                   json.dumps(names) if names else None))
-            st = {"max": cap, "ttl_min": ttl_min, "holders": [], "waiting": []}
+            st = {"max": cap, "ttl_min": ttl_min, "holders": keep, "waiting": wait}
             if names:
                 st["lanes"] = names
             _save(db, st, ctx)
-            ctx.log("init --force" if force else "init", "-", "max %d ttl %d%s"
-                    % (cap, ttl_min, (" lanes " + ",".join(names)) if names else ""))
+            kept = ", ".join([h["strand"] for h in keep] + [w["strand"] for w in wait])
+            ctx.log("init --force" if force else "init", "-", "max %d ttl %d%s%s"
+                    % (cap, ttl_min, (" lanes " + ",".join(names)) if names else "",
+                       ("; kept " + kept) if kept else ""))
             if names:
                 ctx.say("build lanes armed: %s, ttl %d min (%s)" % (" ".join(names), ttl_min, path))
             else:
@@ -3172,6 +3784,59 @@ def lease_off(db, *, force=False, now=None, branch=None, path=""):
         return ctx.result(ex.code)
 
 
+def lease_hold(db, holder, *, reason="", by="", off=False, now=None, branch=None, path=""):
+    """`hold <holder> --reason <why> [--by <who>]` | `hold --off`: hold the pool.
+
+    d82 force (#1680, OR-W3-17/-18/-20/-26): whoever wanted to give one wave
+    precedence had to end the waiters. While the hold stands only `holder` is
+    admitted (`take`, the gate's admission, offers) and it goes past every
+    waiter; every other caller keeps or takes its place, and no place ages out
+    by the TTL or an untaken offer. No clock ends it -- only `--off`, which
+    moves every waiter's clock on by the time the hold stood."""
+    _ensure(db)
+    ctx = _Ctx(db, _now(now), branch, path)
+    try:
+        with _tx(db):
+            st = _load(db)
+            if st is None:
+                ctx.say("cargo tokens are not armed on this host -- there is no pool to hold")
+                return ctx.result(2)
+            by = by or ctx.branch or "-"
+            hold = st.get("hold")
+            if off:
+                if hold is None:
+                    ctx.say("the pool is not held -- nothing to lift")
+                    return ctx.result(0)
+                stood = max(0, ctx.now - hold["since"])
+                for w in st["waiting"]:
+                    w["since"] = min(ctx.now, w["since"] + stood)
+                    if w.get("offered"):
+                        w["offered"]["at"] = min(ctx.now, w["offered"]["at"] + stood)
+                db.execute("DELETE FROM lease_pool_hold WHERE pool = ?", (POOL,))
+                st.pop("hold")
+                _save(db, st, ctx)
+                ctx.log("hold --off", hold["holder"], "by %s after %d min" % (by, stood // 60))
+                ctx.say("hold for %s lifted by %s after %d min" % (hold["holder"], by, stood // 60))
+                return ctx.result(0)
+            if not holder:
+                ctx.fail("token hold: name the one holder to admit, or --off")
+            if not (reason or "").strip():
+                ctx.fail("token hold: --reason <why> -- a hold names its reason")
+            if hold is not None and hold["holder"] != holder:
+                ctx.fail("token hold: the pool is held for %s already -- 'token hold --off' first"
+                         % hold["holder"])
+            since = hold["since"] if hold else ctx.now
+            db.execute("INSERT OR REPLACE INTO lease_pool_hold (pool, holder, reason, setter, since) "
+                       "VALUES (?,?,?,?,?)", (POOL, holder, reason.strip(), by, _iso(since)))
+            st = _load(db)
+            _save(db, st, ctx)
+            ctx.log("hold", holder, "%s (by %s)" % (reason.strip(), by))
+            ctx.say("pool held for %s -- %s (set by %s)" % (holder, reason.strip(), by))
+            return ctx.result(0)
+    except _Exit as ex:
+        return ctx.result(ex.code)
+
+
 def lease_who(db, *, now=None, path=""):
     """`who`: holders, the queue with offers, the last five log lines. A lease past
     its deadline over an empty lane tree goes first (`_reclaim_overdue`): `who` writes
@@ -3207,7 +3872,7 @@ def _probe_overdue_lanes(db, now):
     if not st or not st.get("lanes"):
         return {}
     ctx = _Ctx(db, now)
-    return {h["lane"]: _tree_answer(db, h["lane"]) for h in st["holders"]
+    return {h["lane"]: _lease_tree_answer(db, h, now) for h in st["holders"]
             if h.get("lane") and _overdue(h, st, ctx)}
 
 
@@ -3237,6 +3902,7 @@ def _reclaim(st, ctx, h, why):
 def _who(db, ctx):
     st = _load(db)
     if st is None:
+        _who_hosts(db, ctx)
         return _unarmed(ctx, "who")
     # covlane review m3: the same view of covered lanes as `_prune` -- without
     # it an idle holder beside a covered lane showed no STALE (probe_who.py).
@@ -3245,15 +3911,21 @@ def _who(db, ctx):
               % (len(st["holders"]), st["max"], st["ttl_min"], st.get("armed") or "?"))
     if st.get("lanes"):
         ctx.print("lanes: %s" % " ".join(st["lanes"]))
+    if st.get("hold"):
+        hold = st["hold"]
+        ctx.print("hold: only %s is admitted -- %s (set by %s at %s)"
+                  % (hold["holder"], hold["reason"], hold["by"], _iso(hold["since"])))
     for lane, holder in sorted(st["covered"].items()):
         ctx.print("coverage: lane %s held by %s (outside the pool)" % (lane, holder))
     for h in st["holders"]:
         why = _stale(h, st, ctx)
         pids = ", ".join("%d (%s)" % (p, "alive" if _alive(p) else "gone") for p in h["pids"])
-        ctx.print("  %s%s  held %d min, seen %d min ago, pid %s, %s%s"
+        ctx.print("  %s%s  held %d min, seen %d min ago, pid %s, run %s, bound by %s, %s%s"
                   % (h["strand"], ("  lane " + h["lane"]) if h.get("lane") else "",
                      ctx.mins(h["since"]), ctx.mins(h["seen"]), pids or "-",
+                     h.get("run") or "-", _binding(h, ctx),
                      _liveness(db, h, ctx), ("  STALE: " + why) if why else ""))
+    _who_hosts(db, ctx)
     if st["waiting"]:
         ctx.print("queue:")
         for n, w in enumerate(st["waiting"], 1):
@@ -3266,9 +3938,10 @@ def _who(db, ctx):
                 note = ""
             if w.get("offered"):
                 note += "  offered %s at %s" % (_offer_name(w), _iso(w["offered"]["at"]))
-            ctx.print("  #%d %s%s  waiting %d min%s"
+            # d82 vorrang: the class last, the line before it stays as it was
+            ctx.print("  #%d %s%s  waiting %d min%s  class %s"
                       % (n, w["strand"], ("  for lane " + w["lane"]) if w.get("lane") else "",
-                         ctx.mins(w["since"]), note))
+                         ctx.mins(w["since"]), note, _queue_class(w)))
     else:
         ctx.print("queue: empty")
     rows = db.execute("SELECT at, data FROM journal WHERE event LIKE 'lease_%' "
@@ -3280,6 +3953,27 @@ def _who(db, ctx):
             ctx.print("  " + "  ".join([row["at"], d.get("verb", ""), d.get("holder") or "-",
                                         d.get("branch") or "-", d.get("detail", "")]))
     return ctx.result(0)
+
+
+def _binding(h, ctx):
+    """`<run> (<workpackage>)` of the run that binds the lease `h` (`_live_run_of`), else "-".
+    d82 lease (#1680, OR-W3-56/-58/-71): `who` named neither the lease's run nor
+    the run that bound it -- a token hung at a guest run and `who` said "pid -"."""
+    r = _live_run_of(h, ctx)
+    return "%s (%s)" % (r["run"], r["key"]) if r else "-"
+
+
+def _who_hosts(db, ctx):
+    """The host leases of a rollout (`HOST_LEASE_PREFIX`, general leases of the
+    store, not of the pool) in the form of a holder line (d82 lease #1680)."""
+    rows = db.execute("SELECT * FROM leases WHERE resource LIKE ? ORDER BY resource",
+                      (HOST_LEASE_PREFIX + "%",)).fetchall()
+    for row in rows:
+        since = _epoch(row["taken_at"]) if row["taken_at"] else ctx.now
+        over = row["ttl_s"] and ctx.now - since > row["ttl_s"]
+        ctx.print("  %s  host %s  held %d min, run %s%s"
+                  % (row["holder"], row["resource"][len(HOST_LEASE_PREFIX):], ctx.mins(since),
+                     row["run"] or "-", "  STALE: past its ttl" if over else ""))
 
 
 def _last_station(db, run):
@@ -3449,7 +4143,7 @@ def lease_release(db, holder, *, now=None, branch=None, path="", force=False):
     saw -- a lease no probe saw is freed with a warning, never silently."""
     _ensure(db)
     ctx = _Ctx(db, _now(now), branch, path)
-    ctx.lane_procs, ended = _release_probe(db, holder, force)
+    ctx.lane_procs, ended = _release_probe(db, holder, force, ctx.now)
     try:
         with _tx(db):
             st = _load(db)
@@ -3612,7 +4306,7 @@ def _enter_pid(entry, pid):
 
 
 def lease_take(db, holder, *, lane=None, ttl=None, tree="", now=None, branch=None, run=None,
-               path="", wait=False, pid=None, queue=True, release_tree=""):
+               path="", wait=False, pid=None, queue=True, release_tree="", merge=False):
     """`take [--lane x] [--ttl min] [--pid n]`: a token or a lane, or a place in
     the queue (exit 3). `--pid` enters the process that uses the lease (kit
     find "holder push", Welle Testing 10/12: a run on the lane of a holder
@@ -3624,7 +4318,9 @@ def lease_take(db, holder, *, lane=None, ttl=None, tree="", now=None, branch=Non
     `release_tree`: the caller's tree for the release class alone (a second
     holder `S:n` in the strand's own tree, re-check Kette Minor 2; `--strand`
     from any tree, the rule of `gate --strand`, FR2 m2) -- `tree` also keeps a
-    waiter's place and ends a holder whose tree is gone."""
+    waiter's place and ends a holder whose tree is gone. `merge`: the caller is
+    a merge point (`lease_take_waiting`): its place is of class merge, ahead of
+    the strands (K14), as the merge gate's admission."""
     _ensure(db)
     ctx = _Ctx(db, _now(now), branch, path)
     key, want = holder, lane or ""
@@ -3665,7 +4361,17 @@ def lease_take(db, holder, *, lane=None, ttl=None, tree="", now=None, branch=Non
             # re-check Kette FR2 m1: a caller not yet queued stands where its
             # class puts it (`_ahead_of`), not behind every waiter
             release = _release_class(key, tree or release_tree)
-            ahead = _ahead_of(st, key, release=release)
+            hold = _held_out(st, key)
+            if hold:
+                # d82 force (#1680): only the exception is admitted; the caller
+                # keeps (or takes) its place, exit 3 as for a full pool
+                if queue:
+                    _enqueue(st, ctx, key, want, tree, wait=wait, merge=merge, release=release)
+                _save(db, st, ctx)
+                ctx.say("%s -- %s" % (_held_line(hold), "waiting in the queue" if queue
+                                      else "no queue place: the caller does not wait for an offer"))
+                return ctx.result(3)
+            ahead = [] if st.get("hold") else _ahead_of(st, key, merge=merge, release=release)
             free = st["max"] - len(st["holders"])
             got = None
             if st.get("lanes"):
@@ -3699,12 +4405,64 @@ def lease_take(db, holder, *, lane=None, ttl=None, tree="", now=None, branch=Non
                     ("lane %s is leased to another strand or a waiter ahead" % want) if want
                     else "every lane is leased to another strand or a waiter ahead"))
                 return ctx.result(3)
-            msg = _enqueue(st, ctx, key, want, tree, wait=wait, release=release)
+            msg = _enqueue(st, ctx, key, want, tree, wait=wait, merge=merge, release=release)
             _save(db, st, ctx)
             ctx.say(msg)
             return ctx.result(3)
     except _Exit as ex:
         return ctx.result(ex.code)
+
+
+def lease_take_waiting(db, holder, *, secs=None, on_queued=None, **kw):
+    """`lease_take` until it is no longer queued, for a merge point that needs a
+    lane before its gate (the golden generator, #1199 V2-A17). d82 lease (#1680),
+    W3 OR-W3-150: with `queue=False` the generator's take refused the merge
+    (`golden_failed`) at a full pool, although the merge gate right behind it
+    waits for its admission (`gate._run_lane`). It now waits as that gate does:
+    a place of class merge (K14), entered by this process (`wait`: it goes when
+    the process ends, kit find (h)), the pool's wake file and one watchdog per
+    round (`secs`, else `MECLAW_TOKEN_WAIT_SECS`; no retry clock, R-AG-1), the
+    whole wait up to `MECLAW_ADMISSION_WAIT_SECS`. `on_queued(LeaseResult)`
+    hears the first queued round only. A wait that ends without a lane (its
+    limit, an error) gives the place up (`_leave_queue`)."""
+    secs = float(secs) if secs is not None else wait_secs(os.environ, "MECLAW_TOKEN_WAIT_SECS", "30")
+    limit = wait_secs(os.environ, "MECLAW_ADMISSION_WAIT_SECS", "14400")
+    end = time.monotonic() + limit
+    db_path, said, res = _db_path(db), False, None
+    kw.update(wait=True, queue=True, merge=True)
+    # a place the holder had before (its strand's own `take --wait`) is not ours to drop
+    had = _had_place(db, holder)
+    try:
+        while True:
+            fd = _wake_open(db_path)
+            try:
+                res = while_locked(lambda: lease_take(db, holder, **kw), end=end,
+                                   reset=lambda: _rollback(db))
+                if res.code != 3:
+                    return res
+                if not said and on_queued:
+                    on_queued(res)
+                said = True
+                left = end - time.monotonic()
+                if left <= 0:
+                    res = LeaseResult(3, res.out, res.err + "no lane within %g s "
+                                      "(MECLAW_ADMISSION_WAIT_SECS)\n" % limit, None)
+                    return res
+                select.select([fd] if fd is not None else [], [], [], min(secs, left))
+            finally:
+                if fd is not None:
+                    os.close(fd)
+    finally:
+        if (res is None or res.code != 0) and not had:
+            _leave_queue(db, holder)
+
+
+def _had_place(db, holder):
+    """Does `holder` stand in the queue now?"""
+    _ensure(db)
+    with _tx(db):
+        st = _load(db)
+    return bool(st) and holder in [w["strand"] for w in st["waiting"]]
 
 
 def old_tokens_path(env):
@@ -4016,7 +4774,7 @@ def strand_colon_error(strand):
         return ("--strand %s: a strand name carries no ':' -- the second lease of a strand "
                 "is --strand %s --holder %s (GH #1146)" % (strand, base, holder))
     return None
-WAKE_VERBS = ("take", "release", "offer", "init", "off", "check")
+WAKE_VERBS = ("take", "release", "offer", "init", "off", "check", "hold")
 
 
 def _wake_open(db_path):
@@ -4076,6 +4834,8 @@ def run_lanes(argv, env=None, cwd=None, emit=None):
         return _release_run_cli(argv[1:], env, cwd)
     if argv[:1] == ["fingerprint"]:
         return _fingerprint_cli(argv[1:], env)
+    if argv[:1] == ["dry"]:
+        return _dry_cli(argv[1:], env)
     if argv[:1] == ["take"] and "--wait" in argv[1:]:
         rest = argv     # `--wait` stays: the queue line says that this process blocks
         try:
@@ -4158,7 +4918,8 @@ def _run_verb(argv, env, cwd, queue=True):
             return 2, "", _join(ctx.err)
         return _status(env, argv[1] if len(argv) > 1 else None)
     opts = {"strand": "", "wave": "", "max": "3", "ttl": None, "pid": None, "force": False,
-            "lanes": "", "lane": "", "wait": False, "holder": None}
+            "lanes": "", "lane": "", "wait": False, "holder": None, "reason": "", "by": "",
+            "off": False, "target": ""}
     max_set = False
     args = argv[1:]
     i = 0
@@ -4176,6 +4937,18 @@ def _run_verb(argv, env, cwd, queue=True):
             i += 1
         elif a == "--wait" and verb == "take":
             opts["wait"] = True
+            i += 1
+        elif verb == "hold" and a in ("--reason", "--by"):
+            if i + 1 >= len(args):
+                ctx.say("%s needs a value" % a)
+                return 2, "", _join(ctx.err)
+            opts[a[2:]] = args[i + 1]
+            i += 2
+        elif verb == "hold" and a == "--off":
+            opts["off"] = True
+            i += 1
+        elif verb == "hold" and not a.startswith("-") and not opts["target"]:
+            opts["target"] = a
             i += 1
         else:
             ctx.say("token %s: unknown argument: %s" % (verb, a))
@@ -4236,6 +5009,12 @@ def _run_verb(argv, env, cwd, queue=True):
                              path=db_path)
         elif verb == "off":
             res = lease_off(db, force=opts["force"], now=now, branch=branch, path=db_path)
+        elif verb == "hold":
+            if opts["off"] == bool(opts["target"]):
+                res = LeaseResult(2, "", "strand: token hold: name one holder or pass --off\n", None)
+            else:
+                res = lease_hold(db, opts["target"], reason=opts["reason"], by=opts["by"],
+                                 off=opts["off"], now=now, branch=branch, path=db_path)
         elif verb == "who":
             res = lease_who(db, now=now, path=db_path)
         elif verb == "offer":
@@ -4290,6 +5069,24 @@ def _candidate_holder(r12, n):
 def _candidate_argv(verb, wave_name, r12, n):
     return [verb, "--strand", "%s/%s" % (wave_name, CANDIDATE_STRAND),
             "--holder", _candidate_holder(r12, n)]
+
+
+def pool_lanes(env):
+    """The lanes of the armed pool (`token init --lanes`) in their order; [] when
+    there is no store, the pool is unarmed or names no lanes. Read-only: the
+    candidate builds and places only on these (d82 platte, OR-W3-107)."""
+    db_path = _paths(env)[0]
+    if not os.path.isfile(db_path):
+        return []
+    db = store.open_ro(db_path)
+    try:
+        row = db.execute("SELECT lanes FROM lease_pools WHERE pool = ? AND armed IS NOT NULL",
+                         (POOL,)).fetchone()
+    except sqlite3.OperationalError:
+        return []   # a store without the lease tables arms nothing
+    finally:
+        db.close()
+    return json.loads(row["lanes"]) if row and row["lanes"] else []
 
 
 def candidate_take(wave_name, r12, n, lane, *, env, cwd, wait=False, pid=None):

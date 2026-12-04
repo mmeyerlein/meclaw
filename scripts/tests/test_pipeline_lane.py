@@ -1710,6 +1710,46 @@ class TestLaneUnitState(LaneTestCase):
             lane.unit_state(self.a, "run; systemctl poweroff")
         self.assertEqual([], self.calls())
 
+    def test_stop_unit_stops_the_runs_scope(self):
+        # #1710: the gate's way out stops `pipe-<run>.scope` itself.
+        (self.bin / "is-active").write_text("active\n")
+        self.assertEqual(0, lane.stop_unit(self.a, self.RUN))
+        self.assertIn("--user stop pipe-%s.scope" % self.RUN, self.calls())
+        self.assertEqual("inactive", lane.unit_state(self.a, self.RUN))
+
+    def test_stop_unit_of_a_scope_already_gone_is_no_error(self):
+        # #1710 review m3: systemd says "not loaded" (exit 5) for a scope that ended.
+        (self.bin / "is-active").write_text("inactive\n")
+        self.assertEqual(0, lane.stop_unit(self.a, self.RUN))
+        self.assertIn("--user stop pipe-%s.scope" % self.RUN, self.calls())
+
+    def test_stop_unit_past_its_bound_is_no_answer(self):
+        # #1710 review m2 (rule 12 A): a stop that outlives its timeout is None.
+        with mock.patch.object(lane.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired("ssh", 45)) as run:
+            self.assertIsNone(lane.stop_unit(self.a, self.RUN))
+        self.assertIsNotNone(run.call_args.kwargs.get("timeout"), "the call has its own bound")
+
+    def test_stop_unit_of_an_unreachable_lane_is_none(self):
+        self.assertIsNone(lane.stop_unit(lane.find_lane("lane-dead"), self.RUN))
+
+    def test_stop_unit_refuses_a_foreign_run_name(self):
+        with self.assertRaisesRegex(lane.LaneError, "not a run name"):
+            lane.stop_unit(self.a, "run; systemctl poweroff")
+        self.assertEqual([], self.calls())
+
+    def test_abort_runs_the_named_starter(self):
+        # #1710: a satellite's tree has no scripts/pipeline.py; its executor runs
+        # the kit's, and so does its abort.
+        seen = self.tmp / "starter.args"
+        starter = self.tmp / "kit-pipeline.py"
+        starter.write_text("import sys\nopen(%r, 'w').write(' '.join(sys.argv[1:]))\n" % str(seen))
+        tree = self.tmp / "sat-tree"
+        tree.mkdir()
+        rc = lane.abort(self.local, str(tree), self.RUN, "/srv/ws/x", pipeline=str(starter))
+        self.assertEqual(0, rc)
+        self.assertEqual("exec --abort %s --ws /srv/ws/x" % self.RUN, seen.read_text())
+
 
 class TestLaneGuards(LaneTestCase):
     """W1's guards of a run (`lane_sync.sh guard`, shared with `run`)."""

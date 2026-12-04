@@ -10,5 +10,6 @@ pub mod simple_agent_2_colony;
 pub mod simple_agent_2_door;
 pub mod simple_agent_2_tools;
 pub mod simple_agent_brain_cache;
+pub mod simple_agent_gh1727_an_enrolment_keeps_its_budget;
 pub mod simple_agent_loop;
 pub mod simple_agent_template;

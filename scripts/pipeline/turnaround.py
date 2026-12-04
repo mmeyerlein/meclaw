@@ -906,15 +906,19 @@ def release_foreign(repo, a, b, status, old_mode, new_mode, path):
     return None
 
 
-def release_offending(repo, a, b):
+def release_offending(repo, a, b, first=False):
     """`{path: why}` of the changes of `a..b` no release cut may make -- THE
-    rule, for the battery lock and the export alike. Raises ValueError on a
-    git error (callers fail closed)."""
+    rule, for the battery lock and the export alike. `first` (D82 #1686,
+    Fix-Runde 1): stop at the first foreign change, `{path: why}` of that one
+    alone and no record read -- for a caller that needs "empty or not"
+    (`release_stand`). Raises ValueError on a git error (callers fail closed)."""
     bad, records = {}, []
     for status, om, nm, path in release_changes(repo, a, b):
         why = release_foreign(repo, a, b, status, om, nm, path)
         if why:
             bad[path] = why
+            if first:
+                return bad
         elif is_wave_record(path):
             records.append(path)
     for path, why in reuse_tree(repo, b, records, "the release", present=True).items():
@@ -1029,6 +1033,111 @@ def release_count(doc, db=None):
     return _station_total(db, doc["run"], COUNT_STATION)
 
 
+def _cached_parts(db, run, station, part, depth=0):
+    """`(parts, secs)` of `station` in `run` (only `part`, unless "") -- the
+    test seconds a cache hit on that run saves, its own cache hits followed to
+    their source (as `_station_total`); raises CountError when one cannot be read."""
+    from . import events as _events
+    if depth > 8:
+        raise CountError("cache chain of %s deeper than 8 runs" % run)
+    rows = _events.read_run(db, run)
+    if not rows:
+        raise CountError("run %s is not in the store" % run)
+    parts, secs, found = 0, 0.0, False
+    for r in rows:
+        d = r.get("data") or {}
+        if d.get("station") != station:
+            continue
+        if r["event"] == "station_started":
+            parts, secs, found = 0, 0.0, False     # the last round counts
+        elif r["event"] == "test_result" and (not part or d.get("part") == part):
+            parts, secs, found = parts + 1, secs + float(d.get("secs") or 0), True
+        elif r["event"] == "cache_hit" and (not part or d.get("part") in (part, "")):
+            if not d.get("from_run"):
+                raise CountError("run %s: a cache hit of %s names no source run" % (run, station))
+            n, s = _cached_parts(db, d["from_run"], station, d.get("part") or part, depth + 1)
+            parts, secs, found = parts + n, secs + s, True
+    if not found:
+        raise CountError("run %s has no test result for %s%s"
+                         % (run, station, " part %s" % part if part else ""))
+    return parts, secs
+
+
+def release_cache(doc, db=None):
+    """`{"parts", "parts_cached", "cached_secs"}` of a gate receipt (D82 #1686):
+    the parts its stations ran, the parts the cache served and the test seconds
+    those took in their source runs -- the release state's gate line. A receipt
+    with no cache hit needs no store; raises CountError otherwise."""
+    stations = [s for s in (doc.get("stations") or []) if isinstance(s, dict)]
+    out = {"parts": sum(int(s.get("parts") or 0) for s in stations),
+           "parts_cached": 0, "cached_secs": 0.0}
+    if not any(s.get("cache_from") or s.get("verdict") == "CACHED" for s in stations):
+        return out
+    if db is None:
+        raise CountError("the receipt has cached stations -- the store is needed")
+    if not doc.get("run"):
+        raise CountError("the receipt names no run to resolve its cached parts")
+    from . import events as _events
+    hits = {}
+    for r in _events.read_run(db, doc["run"]):
+        d = r.get("data") or {}
+        if r["event"] == "station_started":
+            hits.pop(d.get("station"), None)
+        elif r["event"] == "cache_hit":
+            hits.setdefault(d.get("station"), []).append(d)
+    for station, got in sorted(hits.items()):
+        for d in got:
+            if not d.get("from_run"):
+                raise CountError("a cache hit of %s names no source run" % station)
+            n, s = _cached_parts(db, d["from_run"], station, d.get("part") or "")
+            out["parts_cached"] += n
+            out["cached_secs"] += s
+    out["cached_secs"] = round(out["cached_secs"], 1)
+    return out
+
+
+# --- `pipeline.py release stand <commit>` (D82 #1686, OR-D82-P-7) ------------------
+#
+# The stand of a commit is its tree with the release record read neutrally: the
+# tree of the oldest commit of its first-parent line from which it differs only
+# in the record -- `release_offending`, the rule the release receipt already
+# uses (one rule, no copy). The rule is a relation of two commits (ROADMAP's
+# added § Shipped lines, a record a script reads), so the stand walks back
+# instead of blanking one tree. Two commits with one stand are both
+# record-equal to that commit: they differ only in the record. Commits equal
+# off the first-parent line (a sibling) get two stands -- in doubt, different.
+STAND_HORIZON = 400
+
+
+def release_stand(repo, rev):
+    """The stand of commit `rev` (a tree id); raises ValueError (fail closed)."""
+    rc, raw = _git(repo, "rev-parse", "--verify", "-q", "%s^{commit}" % rev)
+    if rc != 0:
+        raise ValueError("%s is no commit" % rev)
+    tip = raw.decode().strip()
+    rc, raw = _git(repo, "rev-list", "--first-parent", "-n", str(STAND_HORIZON), tip)
+    if rc != 0:
+        raise ValueError("git rev-list %s failed" % tip[:9])
+    base = tip
+    for older in raw.decode().split()[1:]:
+        if release_offending(repo, older, tip, first=True):
+            break
+        base = older
+    rc, raw = _git(repo, "rev-parse", "%s^{tree}" % base)
+    if rc != 0:
+        raise ValueError("git rev-parse %s^{tree} failed" % base[:9])
+    return raw.decode().strip()
+
+
+def _cmd_release_stand(args):
+    try:
+        print(release_stand(args.repo, args.commit))
+    except ValueError as exc:
+        print("release-stand: REFUSED -- %s" % exc, file=sys.stderr)
+        return COUNT_EXIT
+    return 0
+
+
 def write_status(repo, count):
     """Set the count sentence of `docs/status.en.md` to the workspace version
     of `repo` and `count`; returns the new sentence. Raises CountError."""
@@ -1089,7 +1198,7 @@ def _cmd_release_count(args):
 
 
 def register(sub):
-    p = sub.add_parser("release", help="release helpers (RT2): count")
+    p = sub.add_parser("release", help="release helpers (RT2): count, stand")
     rs = p.add_subparsers(dest="release_cmd", required=True)
     c = rs.add_parser("count", help="the test count of a release receipt (exit 2: not provable)")
     c.add_argument("--receipt", required=True, help="the release gate receipt (JSON)")
@@ -1097,6 +1206,11 @@ def register(sub):
                    help="write the count sentence of docs/status.en.md in REPO")
     c.add_argument("--db", help="the pipeline store (cached parts)")
     c.set_defaults(func=_cmd_release_count)
+    s = rs.add_parser("stand", help="the stand of a commit: its tree, the release record "
+                                    "read neutrally (exit 2: no commit, git error)")
+    s.add_argument("commit")
+    s.add_argument("--repo", default=".", help="the repository (default: here)")
+    s.set_defaults(func=_cmd_release_stand)
 
 
 # --- pre checks (e) and (f) --------------------------------------------------------

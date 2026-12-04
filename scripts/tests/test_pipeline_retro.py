@@ -68,9 +68,12 @@ class StoreCase(unittest.TestCase):
 
     def pass_(self, run, mode, start, end, verdict="GREEN", lane=100.0, crit=None,
               stations=None, repo="meclaw", rev="c1", base="c0", cache_hits=0,
-              rounds=1, runner="lane-a", strand=None, lock_wait=None, secs=None):
+              rounds=1, runner="lane-a", strand=None, lock_wait=None, secs=None,
+              stage=None):
         planned = {"run": run, "mode": mode, "repo": repo, "rev": rev, "base": base,
                    "stations": [], "reason": {}, "cache_known": 0, "dirty": False}
+        if stage:   # a merge gate: mode strand, the narrowing names stage merge
+            planned["narrowing"] = {"stage": stage}
         if strand:
             planned["strand"] = strand
         if lock_wait is not None:
@@ -94,6 +97,16 @@ class StoreCase(unittest.TestCase):
                     {"run": run, "station": name, "verdict": verdict, "secs": secs,
                      "exit": 0, "scope": "x"}, run=run, at=when)
 
+    def part_result(self, run, station, part, secs, when):
+        events.emit(self.db, "test_result", "note",
+                    {"run": run, "station": station, "part": part, "verdict": "GREEN",
+                     "secs": secs}, run=run, at=when)
+
+    def hit(self, run, station, part, from_run, when):
+        events.emit(self.db, "cache_hit", "note",
+                    {"run": run, "station": station, "part": part, "key": "k",
+                     "from_run": from_run}, run=run, at=when)
+
     def events_of(self, event):
         return [json.loads(r[0]) for r in self.db.execute(
             "SELECT data FROM journal WHERE event=? ORDER BY seq", (event,))]
@@ -115,12 +128,12 @@ class RuleTableTests(StoreCase):
 
     def test_proposal_lines_are_sorted_and_deterministic(self):
         findings = [{"rule": "flake_rate_high", "subject": "a::b"},
-                    {"rule": "cache_quota_low", "subject": "meclaw/integration"}]
+                    {"rule": "cache_quota_low", "subject": "meclaw/release"}]
         lines = retro.proposal_lines(findings)
         self.assertEqual(lines, retro.proposal_lines(list(reversed(findings))))
         self.assertEqual(lines, sorted(lines))
         self.assertTrue(lines[0].startswith("proposal: cache_quota_low -> "))
-        self.assertTrue(lines[0].endswith("(meclaw/integration)"))
+        self.assertTrue(lines[0].endswith("(meclaw/release)"))
 
 
 # --- retro numbers ---------------------------------------------------------------
@@ -230,23 +243,38 @@ class RetroNumberTests(StoreCase):
         self.assertIsNone(value)
         self.assertIn("flake", reason)
 
-    def test_retro_cache_quota_by_mode(self):
-        self.pass_("i1", "integration", at(0), at(10), stations={"green": 6, "cached": 4},
+    def test_retro_cache_quota_by_kind_weighs_seconds_not_stations(self):
+        # d82 R-82-2 (was test_retro_cache_quota_by_mode, station counts): a pass
+        # with station counts but no second weighs nothing, never a guess
+        self.pass_("i0", "integration", at(0), at(5), stations={"green": 6, "cached": 4},
                    cache_hits=4)
-        self.pass_("i2", "integration", at(20), at(30), stations={"green": 2, "cached": 8},
-                   cache_hits=8)
+        self.pass_("i1", "integration", at(10), at(20), stations={"green": 1, "cached": 1})
+        self.station("i1", "fmt", 30, at(11))
+        self.station("i1", "lint", 70, at(12))
+        self.hit("i1", "clippy", "", "i1src", at(13))
+        self.station("i1", "clippy", 0, at(13), verdict="CACHED")
+        self.station("i1src", "clippy", 100, at(1))
         self.pass_("s1", "strand", at(40), at(50), stations={"green": 9, "red": 1})
-        got = retro.cache_quota_by_mode(self.db, at(0), at(60))
-        self.assertEqual(got, {"integration": 60.0, "strand": 0.0})
-        self.assertEqual(retro.quarter(self.db, at(0), at(60))["Q16"], 60.0)
+        got = retro.cache_quota_by_kind(self.db, at(0), at(60))
+        self.assertEqual({k: v["value"] for k, v in got.items()},
+                         {"strand": None, "integration": 50.0})
+        self.assertEqual(got["integration"]["passes"], 2)
 
-    def test_q16_counts_the_release_pass_of_a_wave(self):
-        # RT2 (GH #1385, OR-RT-5): a releasing wave's one full pass is `release`.
-        self.pass_("i1", "integration", at(0), at(10), stations={"green": 6, "cached": 4},
-                   cache_hits=4)
-        self.pass_("r1", "release", at(20), at(30), stations={"green": 10, "cached": 0})
-        self.pass_("s1", "strand", at(40), at(50), stations={"cached": 10})
-        self.assertEqual(retro.quarter(self.db, at(0), at(60))["Q16"], 20.0)
+    def test_q16_counts_the_release_pass_alone(self):
+        # d82 R-82-2 (was test_q16_counts_the_release_pass_of_a_wave, RT2): the
+        # 50 % limit holds for the release pass only; integration and strand
+        # passes stand next to it without one
+        self.pass_("i1", "integration", at(0), at(10), stations={"cached": 1})
+        self.hit("i1", "tests", "", "src", at(1))
+        self.station("i1", "tests", 0, at(1), verdict="CACHED")
+        self.station("src", "tests", 400, at(0, days=-1))
+        self.pass_("r1", "release", at(20), at(30), stations={"green": 1})
+        self.station("r1", "tests", 400, at(29))
+        self.pass_("s1", "strand", at(40), at(50), stations={"cached": 1})
+        self.hit("s1", "tests", "", "src", at(41))
+        self.assertEqual(retro.quarter(self.db, at(0), at(60))["Q16"], 0.0)
+        self.assertEqual(retro.cache_quota_by_kind(self.db, at(0), at(60))["integration"]
+                         ["value"], 100.0)
 
     def test_retro_parallelism_ratio(self):
         self.pass_("a", "strand", at(0), at(10), lane=1000, crit=300)
@@ -318,6 +346,107 @@ class _CountingDb:
                 return list(iter(self))
         return _Cur()
 
+
+class D82RetroTests(StoreCase):
+    """d82 retro (R-82-2): Q14 is occupancy, Q16 weighs seconds per pass kind."""
+
+    def test_q14_counts_occupied_hours_not_station_seconds(self):
+        # lane-a: two overlapping passes, 08:00-10:00 and 09:00-11:00, each with
+        # six hours of station seconds (parallel stations): the lane is busy 3 h
+        self.pass_("a1", "strand", at(0), at(120), lane=6 * 3600)
+        self.pass_("a2", "strand", at(60), at(180), lane=6 * 3600)
+        # lane-b: one pass across midnight, 23:00 -> 01:00, split by UTC day
+        self.pass_("b1", "strand", at(900), at(1020), lane=4 * 3600, runner="lane-b")
+        # a local pre pass holds no lane
+        self.pass_("p1", "pre", at(0), at(600), lane=0.0)
+        got = retro.occupied_hours_by_lane_and_day(self.db, at(0), at(0, days=2))
+        self.assertEqual(got, {"lane-a": {"2026-01-10": 3.0},
+                               "lane-b": {"2026-01-10": 1.0, "2026-01-11": 1.0}})
+        self.assertEqual(retro.lane_hours_peak_lane_day(self.db, at(0), at(0, days=2)),
+                         (3.0, "lane-a", "2026-01-10"))
+        self.assertEqual(retro.quarter(self.db, at(0), at(0, days=2))["Q14"], 3.0)
+        rows = {r["metric"]: r for r in retro.table(self.db, at(0), at(0, days=2))}
+        self.assertEqual(rows["lane_hours_peak_day_per_lane"]["id"], "Q14")
+        self.assertEqual(rows["lane_hours_peak_day_per_lane"]["value"], 3.0)
+        # the old sum stays, under its own name and without an id
+        old = rows["lane_station_hours_peak_day_per_lane"]
+        self.assertIsNone(old["id"])
+        self.assertEqual(old["value"], 12.0)
+
+    def test_q16_weighs_seconds_and_splits_by_mode(self):
+        # the source: a green gate, claims 2 s, tests p1 600 s + p2 200 s
+        self.pass_("src", "strand", at(0), at(30), stations={"green": 2})
+        self.station("src", "claims", 2, at(1))
+        self.part_result("src", "tests", "bin::p1", 600, at(20))
+        self.part_result("src", "tests", "bin::p2", 200, at(21))
+        self.station("src", "tests", 900, at(29))
+        # strand gate: claims from the cache, tests ran -- by stations 50 %,
+        # by seconds 2 of 802
+        self.pass_("s1", "strand", at(40), at(70), stations={"cached": 1, "green": 1})
+        self.hit("s1", "claims", "", "src", at(41))
+        self.station("s1", "claims", 0, at(41), verdict="CACHED")
+        self.part_result("s1", "tests", "bin::p1", 600, at(60))
+        self.part_result("s1", "tests", "bin::p2", 200, at(61))
+        self.station("s1", "tests", 900, at(69))
+        # merge gate (stage merge): p1 from the cache, p2 ran
+        self.pass_("m1", "strand", at(80), at(100), stations={"green": 1}, stage="merge")
+        self.hit("m1", "tests", "bin::p1", "src", at(81))
+        self.part_result("m1", "tests", "bin::p2", 200, at(95))
+        self.station("m1", "tests", 250, at(99))
+        # release: claims ran 8 s, tests came whole from the cache (by parts);
+        # one hit whose source left no second is counted apart, never guessed
+        self.pass_("r1", "release", at(110), at(130), stations={"green": 1, "cached": 2})
+        self.station("r1", "claims", 8, at(112))
+        self.hit("r1", "tests", "bin::p1", "src", at(111))
+        self.hit("r1", "tests", "bin::p2", "src", at(111))
+        self.station("r1", "tests", 0, at(111), verdict="CACHED")
+        self.hit("r1", "fmt", "", "gone", at(111))
+        self.station("r1", "fmt", 0, at(111), verdict="CACHED")
+        got = retro.cache_quota_by_kind(self.db, at(40), at(200))
+        self.assertEqual({k: v["value"] for k, v in got.items()},
+                         {"strand": 0.2, "merge": 75.0, "release": 99.0})
+        self.assertEqual((got["release"]["cached_s"], got["release"]["total_s"],
+                          got["release"]["unweighed"]), (800.0, 808.0, 1))
+        self.assertEqual(got["merge"]["passes"], 1)
+        # Q16 is the release pass alone; strand and merge stand without a limit
+        self.assertEqual(retro.quarter(self.db, at(40), at(200))["Q16"], 99.0)
+        rows = {r["metric"]: r for r in retro.table(self.db, at(40), at(200))}
+        self.assertEqual(rows["cache_quota_release"]["id"], "Q16")
+        self.assertEqual(rows["cache_quota_release"]["value"], 99.0)
+        self.assertEqual(rows["cache_quota_by_kind"]["value"],
+                         {"strand": 0.2, "merge": 75.0, "release": 99.0})
+        self.assertIsNone(rows["cache_quota_by_kind"]["id"])
+
+    def test_the_release_row_names_its_own_unweighed_hits(self):
+        # a strand gate with a hit whose source left no second; the release
+        # pass has none -- its row must not borrow the strand gate's count
+        self.pass_("s1", "strand", at(0), at(20), stations={"cached": 1, "green": 1})
+        self.hit("s1", "fmt", "", "gone", at(1))
+        self.station("s1", "fmt", 0, at(1), verdict="CACHED")
+        self.station("s1", "claims", 5, at(10))
+        self.pass_("r1", "release", at(30), at(50), stations={"green": 1})
+        self.station("r1", "claims", 5, at(40))
+        rows = {r["metric"]: r for r in retro.table(self.db, at(0), at(100))}
+        self.assertIn("unweighed hits counted apart: 0", rows["cache_quota_release"]["source"])
+        kinds = retro.cache_quota_by_kind(self.db, at(0), at(100))
+        self.assertEqual((kinds["strand"]["unweighed"], kinds["release"]["unweighed"]), (1, 0))
+
+    def test_a_sub_source_without_a_second_is_unweighed_not_zero(self):
+        # src1 ran p1 (100 s) and took p2 from src0, which left no second
+        self.pass_("src0", "strand", at(0), at(5), stations={"green": 1})
+        self.pass_("src1", "strand", at(10), at(30), stations={"green": 1, "cached": 1})
+        self.part_result("src1", "tests", "bin::p1", 100, at(20))
+        self.hit("src1", "tests", "bin::p2", "src0", at(11))
+        self.station("src1", "tests", 150, at(29))
+        # the release took the whole station tests from src1
+        self.pass_("r1", "release", at(40), at(60), stations={"green": 1, "cached": 1})
+        self.hit("r1", "tests", "", "src1", at(41))
+        self.station("r1", "tests", 0, at(41), verdict="CACHED")
+        self.station("r1", "claims", 5, at(50))
+        got = retro.cache_quota_by_kind(self.db, at(40), at(100))["release"]
+        self.assertEqual((got["cached_s"], got["total_s"], got["unweighed"]), (100.0, 105.0, 1))
+
+
 class FindingRuleTests(StoreCase):
     def _station_series(self, recent_secs):
         for n in range(25):
@@ -374,39 +503,68 @@ class FindingRuleTests(StoreCase):
                           retro._rule_station_drift(self.db, at(0, days=1), run="r24")],
                          ["meclaw/strand/tests"])
 
-    def test_a_run_scoped_cache_quota_looks_at_integration_runs_only(self):
-        store.cache_put(self.db, "k1", "tests", "", "GREEN", "i0", "lane-a", [], at=at(0))
-        self._integration(3, cached=4, green=6)
+    def test_a_run_scoped_cache_quota_looks_at_release_runs_only(self):
+        store.cache_put(self.db, "k1", "tests", "", "GREEN", "src", "lane-a", [], at=at(0))
+        self._release(3, cached_s=400, ran_s=600)
         self.pass_("s1", "strand", at(70), at(75))
         self.assertEqual(retro._rule_cache_quota_low(self.db, at(80), run="s1"), [])
         self.assertEqual([(h["subject"], h["value"]) for h in
-                          retro._rule_cache_quota_low(self.db, at(80), run="i2")],
-                         [("meclaw/integration", 40.0)])
+                          retro._rule_cache_quota_low(self.db, at(80), run="r2")],
+                         [("meclaw/release", 40.0)])
 
-    def _integration(self, n, cached, green):
+    def _release(self, n, cached_s, ran_s, mode="release", stage=None, prefix="r"):
+        """n passes of `mode`: tests come from the cache (the source ran them for
+        `cached_s`), claims ran for `ran_s` -- by stations always 50 %."""
+        if not self.events_of("pass_planned") or not any(
+                p["run"] == "src" for p in self.events_of("pass_planned")):
+            self.pass_("src", "strand", at(0), at(1))
+            self.part_result("src", "tests", "bin::p1", cached_s, at(0))
         for k in range(n):
-            self.pass_(f"i{k}", "integration", at(10 * k), at(10 * k + 5),
-                       stations={"green": green, "cached": cached}, cache_hits=cached)
+            run = f"{prefix}{k}"
+            self.pass_(run, mode, at(10 * k + 2), at(10 * k + 5), stage=stage,
+                       stations={"green": 1, "cached": 1}, cache_hits=1)
+            self.hit(run, "tests", "bin::p1", "src", at(10 * k + 3))
+            self.station(run, "tests", 0, at(10 * k + 3), verdict="CACHED")
+            self.station(run, "claims", ran_s, at(10 * k + 4))
 
     def test_finding_rule_cache_quota_below_50(self):
-        store.cache_put(self.db, "k1", "tests", "", "GREEN", "i0", "lane-a", [], at=at(0))
-        self._integration(3, cached=4, green=6)
+        store.cache_put(self.db, "k1", "tests", "", "GREEN", "src", "lane-a", [], at=at(0))
+        self._release(3, cached_s=400, ran_s=600)
         retro.evaluate(self.db, now=at(60))
         found = retro.open_findings(self.db)
         self.assertEqual([(f["rule"], f["subject"], f["value"]) for f in found],
-                         [("cache_quota_low", "meclaw/integration", 40.0)])
+                         [("cache_quota_low", "meclaw/release", 40.0)])
+
+    def test_cache_quota_low_weighs_release_seconds_and_spares_the_gates(self):
+        """OR-d82.retro.A2-1: the rule follows Q16 -- seconds, not stations, and
+        the 50 % limit for the release pass alone. Strand gates, merge gates and
+        integration passes with no cache at all raise nothing; a release at 40 %
+        by seconds (50 % by stations) does."""
+        store.cache_put(self.db, "k1", "tests", "", "GREEN", "src", "lane-a", [], at=at(0))
+        self._release(3, cached_s=1, ran_s=999, mode="strand", prefix="s")
+        self._release(3, cached_s=1, ran_s=999, mode="strand", stage="merge", prefix="m")
+        self._release(3, cached_s=1, ran_s=999, mode="integration", prefix="i")
+        retro.evaluate(self.db, now=at(60))
+        self.assertEqual(retro.open_findings(self.db), [])
+        for run in ("s2", "m2", "i2"):
+            self.assertEqual(retro._rule_cache_quota_low(self.db, at(60), run=run), [], run)
+        self._release(3, cached_s=1, ran_s=1.5, prefix="r")
+        self.assertEqual([(h["subject"], h["value"]) for h in
+                          retro._rule_cache_quota_low(self.db, at(60), run="r2")],
+                         [("meclaw/release", 40.0)])
 
     def test_cache_quota_needs_three_runs_and_a_cache(self):
-        self._integration(2, cached=0, green=10)
-        store.cache_put(self.db, "k1", "tests", "", "GREEN", "i0", "lane-a", [], at=at(0))
+        self._release(2, cached_s=0.1, ran_s=10)
+        store.cache_put(self.db, "k1", "tests", "", "GREEN", "src", "lane-a", [], at=at(0))
         retro.evaluate(self.db, now=at(60))  # two runs only: no finding
         self.assertEqual(retro.open_findings(self.db), [])
-        self.pass_("i9", "integration", at(40), at(45), stations={"green": 10})
+        self.pass_("r9", "release", at(40), at(45), stations={"green": 1})
+        self.station("r9", "claims", 10, at(44))
         retro.evaluate(self.db, now=at(60))
         self.assertEqual(len(retro.open_findings(self.db)), 1)
 
     def test_cache_quota_is_silent_while_no_cache_exists(self):
-        self._integration(3, cached=0, green=10)
+        self._release(3, cached_s=0.1, ran_s=10)
         retro.evaluate(self.db, now=at(60))  # no cache rows yet: no data, no finding
         self.assertEqual(retro.open_findings(self.db), [])
 

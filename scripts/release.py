@@ -20,8 +20,8 @@ coordinator before anything goes public:
   prepare  master tip carries the release cut (version x.y.z in Cargo.toml and
            `## [x.y.z]` in CHANGELOG.md, made by `strand.sh merge --release`),
            else exit 2. A detached worktree on that tip, german_scan in both
-           stages, `strand.sh gate release` (on master's tip: the gate's
-           export audit exports `master`, GH #1533), `pipeline.py release
+           stages, `strand.sh gate release` (on master's tip; its export
+           audit exports that gated commit, `--rev HEAD`, D82 #1686), `pipeline.py release
            count --write` plus its commit, the release's line under
            `ROADMAP.md` § Shipped plus its commit (the first sentence of the
            CHANGELOG intro, then `check_roadmap_anchors.py` green; GH #1518,
@@ -31,7 +31,8 @@ coordinator before anything goes public:
            website's new `Current version:` paragraph out of the CHANGELOG
            intro (the one before moves into the history of a file that keeps
            one, `Previous: ...`; a website commit, no push; GH #1592).
-           Ends with the four-line release request and exit 0.
+           Ends with the `MASTER-LOCK` line, the four-line release request
+           and exit 0.
   publish  master and origin/main unchanged since prepare (else exit 2), push
            main, `github-main`, master fast-forward to the release head,
            `tag_release.sh`, `gh run watch` on ci and release (never through a
@@ -39,7 +40,8 @@ coordinator before anything goes public:
            discussion, the website (version, test count, sitemap date), its
            deploy as a file list, `publish_docs.sh`, a live check (`curl -L`:
            it follows the server's slash redirect, GH #1396) and the
-           website push, then `asset` as its last step. Ends with one line
+           website push, then `asset` as its last step. Ends with the
+           `MASTER-LOCK` line and one line
            `RELEASE x.y.z tag=... ci=... release=... website=...`.
   asset    `gh release download` of the release's binary tarball
            (`meclaw-<x.y.z>-<target>.tar.gz`, target `[asset] target`,
@@ -56,11 +58,31 @@ THE GATE'S LANE
 The release gate is bound by capacity: 39.7-41.7 min on a lane with 24
 vCPU, about 51 min on one with 12 (GH #1392). `--host <lane>` goes to
 `strand.sh gate release` as given. Without it, prepare picks the reachable
-build lane (`lanes status`: `reachable`) with the most vCPU in its
-fingerprint (`vcpu`), a tie by name; the owner's machine (`class=egon`) is
-never picked, and with no reachable lane (or no host file) the gate gets no
-`--host` and the admission picks as before. The lane lands in the state and
-in the release request. One gate, one lane: no parallel gate here.
+lane the last train gated on, while it is free (reachable, `state idle`):
+its cache hits lie there (D82 #1686). The last train is the newest strand or
+integration pass in the store's journal whose commit sits on master's
+first-parent line -- a merge gate judges the candidate that becomes master, a
+strand gate a branch commit, and a release gate is no train. Without one, or
+with that lane busy, it picks the reachable build lane (`lanes status`:
+`reachable`) with the most vCPU in its fingerprint (`vcpu`), a tie by name;
+the owner's machine (`class=egon`) is never picked, and with no reachable lane
+(or no host file) the gate gets no `--host` and the admission picks as
+before. The lane lands in the state and in the release request. One gate, one
+lane: no parallel gate here.
+
+THE LOCK OF MASTER
+==================
+From `strand.sh merge --release` to `publish`'s tag no train lands on master.
+`prepare` and `publish` name that lock in one line, read from the state the
+train waits on (`merge.cut_open`, D82 zug): master's workspace version x.y.z
+has its `## [x.y.z]` section and there is no tag `vx.y.z` yet.
+
+    MASTER-LOCK x.y.z begin <commit time of the cut> cut=<sha> end open until publish tags vx.y.z
+    MASTER-LOCK x.y.z begin <commit time of the cut> cut=<sha> end <time of the tag> tag=vx.y.z
+
+The cut is the oldest commit of master's first-parent line, unbroken up to the
+tip, that carries that version and section (the count and roadmap commits of
+the release ride on top of it).
 
 THE STATE FILE IS THE STOP WATCH
 ================================
@@ -69,6 +91,10 @@ Every step writes a start and an end line into
 tree. A green step never runs again; a red step runs again only with
 `--reason <text>`, and the reason is a line of its own. The same lines are the
 station times of a release measurement -- there is no second tool for that.
+The gate's end line also carries its parts: `parts` it ran, `parts_cached` the
+cache served and `cached_secs`, the test seconds those took in their source
+runs (`turnaround.release_cache`, read off the receipt and the journal, D82
+#1686); a store that cannot be read is named there (`cache`), never red.
 
 WHAT IS NOT HERE
 ================
@@ -109,8 +135,9 @@ import tomllib
 from pathlib import Path
 
 # `roadmap` after `gate` and `count` (GH #1533): the gate's export audit
-# exports `master` and refuses a receipt on another tree, so a commit in the
-# release worktree before the gate made the release gate of 0.87.0 red.
+# refuses a receipt on another tree than the one it exports, so a commit in the
+# release worktree before the gate made the release gate of 0.87.0 red. Since
+# D82 (#1686) it exports the gated commit (`--rev HEAD`), never `master`.
 PREPARE = ("master", "worktree", "german-scan", "german-strings", "gate", "count", "roadmap",
            "export", "notes", "website-check")
 PUBLISH = ("verify", "push", "github-main", "master-ff", "tag", "ci", "release-run",
@@ -339,6 +366,141 @@ def widest_lane(mod):
         if vcpu and (best is None or (-vcpu, ln.name) < (-best[0], best[1])):
             best = (vcpu, ln.name)
     return best
+
+
+def lane_busy(mod, name):
+    """Why the lane `name` cannot take the release gate now, "" when it is free:
+    in the host file, not the owner's machine, `reachable` and `state idle`."""
+    for ln in mod.load_lanes():
+        if ln.name != name:
+            continue
+        if ln.cls == "egon":
+            return "the owner's machine"
+        words = mod.status(ln).split()
+        if words[:1] != ["reachable"]:
+            return "unreachable"
+        state = words[words.index("state") + 1] if "state" in words[:-1] else "unknown"
+        return "" if state == "idle" else state
+    return "not in the host file"
+
+
+def store_module():
+    """The kit's store module (the journal of the passes); a seam for the tests."""
+    lane_module()  # puts scripts/ on the path
+    from pipeline import store
+    return store
+
+
+def gate_cache(rec):
+    """Parts and cached test seconds of the release receipt `rec`
+    (`turnaround.release_cache`); what cannot be read is named, never red."""
+    st = store_module()
+    from pipeline import turnaround
+    db = None
+    try:
+        try:
+            db = st.open_ro()
+        except FileNotFoundError:
+            db = None
+        return turnaround.release_cache(rec, db)
+    except Exception as e:  # noqa: BLE001 -- a measurement, the gate stays green
+        return {"cache": f"not read: {e}"}
+    finally:
+        if db is not None:
+            db.close()
+
+
+def git_try(repo, *args):
+    """A git read whose failure is an answer (None), not a red step."""
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+# How far back the last train is looked for: commits of master's first-parent
+# line and passes in the journal, newest first.
+TRAIN_HORIZON = 400
+
+
+def last_train_lane(root):
+    """`(lane, rev)` the last train gated on, else None (D82 #1686).
+
+    A train's merge gate judges its candidate, and the candidate becomes
+    master by fast-forward: the newest strand or integration pass whose
+    commit sits on master's first-parent line. A strand gate judges a branch
+    commit (off that line), a release gate is no train. Read-only: a missing
+    or unreadable store is no train."""
+    line = git_try(root, "rev-list", "--first-parent", "-n", str(TRAIN_HORIZON), "master")
+    if not line:
+        return None
+    on_master = set(line.split())
+    st = store_module()
+    try:
+        db = st.open_ro()
+    except Exception:  # noqa: BLE001 -- no store, no train
+        return None
+    try:
+        rows = db.execute("SELECT run, data FROM journal WHERE event = 'pass_planned' "
+                          "ORDER BY seq DESC LIMIT ?", (TRAIN_HORIZON,)).fetchall()
+        for run, data in rows:
+            doc = json.loads(data or "{}")
+            run = doc.get("run") or run
+            if doc.get("mode") not in ("strand", "integration") or doc.get("rev") not in on_master:
+                continue
+            got = db.execute("SELECT data FROM journal WHERE event = 'run_dispatched' "
+                             "AND (run = ? OR json_extract(data, '$.run') = ?) "
+                             "ORDER BY seq DESC LIMIT 1", (run, run)).fetchone()
+            lane = json.loads(got[0] or "{}").get("runner") if got else None
+            if lane:
+                return lane, doc["rev"]
+        return None
+    except Exception:  # noqa: BLE001 -- an unreadable journal is no train
+        return None
+    finally:
+        db.close()
+
+
+def master_lock(root):
+    """The lock of master by a release cut, else None: master's workspace
+    version x.y.z has its `## [x.y.z]` section in CHANGELOG.md -- the state
+    `merge.cut_open` reads for the train (D82 zug). `{"version", "cut",
+    "begin", "end", "tag"}`: the cut is the oldest commit of master's
+    first-parent line, unbroken up to the tip, with that version and section;
+    `begin` its commit time; `end` the time of the tag `vx.y.z` (`publish`),
+    None while the cut is open."""
+    def cut_at(rev):
+        cargo = git_try(root, "show", f"{rev}:Cargo.toml")
+        log = git_try(root, "show", f"{rev}:CHANGELOG.md")
+        have = workspace_version(cargo) if cargo else None
+        if not have or log is None or changelog_section(log, have)[0] is None:
+            return None
+        return have
+
+    line = git_try(root, "rev-list", "--first-parent", "-n", str(TRAIN_HORIZON), "master")
+    if not line:
+        return None
+    revs = line.split()
+    version = cut_at(revs[0])
+    if version is None:
+        return None
+    cut = revs[0]
+    for rev in revs[1:]:
+        if cut_at(rev) != version:
+            break
+        cut = rev
+    tag = f"v{version}"
+    end = None
+    if git_try(root, "rev-parse", "-q", "--verify", f"refs/tags/{tag}"):
+        end = git_try(root, "for-each-ref", "--format=%(creatordate:iso-strict)", f"refs/tags/{tag}")
+    return {"version": version, "cut": cut, "begin": git_try(root, "show", "-s", "--format=%cI", cut),
+            "end": end or None, "tag": tag if end else None}
+
+
+def lock_line(lock):
+    """The one `MASTER-LOCK` line of `master_lock`."""
+    head = f"MASTER-LOCK {lock['version']} begin {lock['begin']} cut={lock['cut'][:12]} "
+    if lock["end"]:
+        return head + f"end {lock['end']} tag={lock['tag']}"
+    return head + f"end open until publish tags v{lock['version']}"
 
 
 def changelog_section(text, version):
@@ -664,10 +826,10 @@ class Release:
         development-rules § 1/§ 5b). Returns the release head the export takes.
 
         After the gate, beside the test count (GH #1533): the release gate's
-        export audit exports `master` and refuses a receipt on any other tree;
-        a roadmap commit before the gate put the release worktree one commit
-        ahead of master, and the release gate of 0.87.0 was red on exactly
-        that. Like the test-count commit, this one travels in the release head
+        export audit refuses a receipt on any other tree than the one it
+        exports (then `master`, since D82 #1686 the gated commit); a roadmap
+        commit before the gate put the release worktree one commit ahead of
+        master, and the release gate of 0.87.0 was red on exactly that. Like the test-count commit, this one travels in the release head
         (`make_export.py --rev`), and the export's own audit checks the
         roadmap anchors there (R15). No language scan reads ROADMAP.md (R8 and
         the German-scan steps cover crates/tests/examples); the line is taken
@@ -737,10 +899,21 @@ class Release:
              "--strings", "--strict"], what="german_scan --strings --strict")
 
     def gate_lane(self):
-        """`--host` as given, else the widest reachable lane, else None (the admission picks)."""
+        """`--host` as given, else the lane of the last train while it is free,
+        else the widest reachable lane, else None (the admission picks)."""
         if self.a.host:
             return self.a.host
-        best = widest_lane(lane_module())
+        mod = lane_module()
+        last = last_train_lane(self.root)
+        if last:
+            why = lane_busy(mod, last[0])
+            if not why:
+                print(f"release: gate lane {last[0]} (the lane of the last train, {last[1][:12]}: "
+                      f"its cache hits lie there)", flush=True)
+                return last[0]
+            print(f"release: lane {last[0]} of the last train is {why}; the widest reachable "
+                  f"instead", flush=True)
+        best = widest_lane(mod)
         if best is None:
             print("release: no reachable build lane, the admission picks", flush=True)
             return None
@@ -766,7 +939,7 @@ class Release:
         if rec.get("verdict") != "GREEN" or rec.get("mode") != "release" or rec.get("rev") != head:
             raise Red(f"gate release: receipt {receipt} is not a green release receipt on {head[:12]}")
         return {"gate": summary[-1], "receipt": str(receipt.resolve()),
-                "lane": rec.get("lane") or host or "-"}
+                "lane": rec.get("lane") or host or "-", **gate_cache(rec)}
 
     def step_count(self):
         _, out = run([self.wt() / "scripts/pipeline.py", "release", "count",
@@ -1062,8 +1235,14 @@ class Release:
     def step_asset(self):
         return {"asset": fetch_asset(self.v, self.root, self.cfg)["sha256"]}
 
+    def print_lock(self):
+        lock = master_lock(self.root)
+        if lock and lock["version"] == self.v:
+            print(lock_line(lock), flush=True)
+
     def request(self):
         d = self.data
+        self.print_lock()
         print(f"RELEASE-REQUEST {self.v} wave={self.a.wave}")
         print(f"master={d['master'][:12]} release-head={d['release_head'][:12]} "
               f"export={d['export'][:12]} parent={d['parent'][:12]}")
@@ -1073,6 +1252,7 @@ class Release:
     def summary(self):
         d = self.data
         tag = (d.get("tag") or "-")[:12]
+        self.print_lock()
         print(f"RELEASE {self.v} tag={tag} ci={d.get('ci', '-')} release={d.get('release', '-')} "
               f"website={d.get('website', '-')}")
 

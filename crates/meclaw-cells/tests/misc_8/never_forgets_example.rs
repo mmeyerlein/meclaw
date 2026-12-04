@@ -131,7 +131,11 @@ const GROWN_FROM: [(&str, &str); 3] = [
 /// GH #1659 (wandtraeger): the curator's porter (`curator/porter`), the
 /// transfer of its wall across a rebirth -- thirty-six from `talky`,
 /// forty-one in all. MEASURED (41 against 40 in the strand's gate).
-const CELLS_AFTER_GROW: usize = 41;
+/// w4 schirmrichter (#1719): the screen judge and its model leave --
+/// thirty-four from `talky`, thirty-nine in all. COMPUTED in the strand
+/// (41 - 2). GH #1718 (zweitrichter): the second judge leaves too --
+/// thirty-eight in all (41 - 2 - 1), measured on the stack.
+const CELLS_AFTER_GROW: usize = 38;
 
 /// GH #277: `talky` REFERENCES its sub-units instead of carrying copies of
 /// them, so the library the colony scans has to hold them next to it. They are

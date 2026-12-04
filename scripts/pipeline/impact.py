@@ -65,7 +65,8 @@ THE STAGE RULE
                          strand-run=<id>`, decided by `narrow.merge_decision`:
                          one strand parent, its strand gate GREEN on the same
                          source tree, no revert, no conflict resolution, a
-                         fitting map): as strand, over merge base..merge.
+                         fitting map): as strand, over merge base..merge;
+                         planned from the strand tip, over tip..merge (d82)
                        Else (a) + (b), crate level as the floor plans it; the
                          map only produces a NOTE ("would have spared n
                          binaries")

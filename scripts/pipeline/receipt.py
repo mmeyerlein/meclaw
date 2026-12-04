@@ -94,6 +94,7 @@ def project(rows, ledgers=()):
     log, tests, parts, cache_from = {}, {}, {}, {}
     last = {}            # station -> its station dict of the last round
     order = []
+    width = {}           # station -> its booked and started width (d82 buchung #1682)
     hits = 0
     lost = False         # a `store_record_lost` finding of this run (M-2, #1161)
 
@@ -125,11 +126,16 @@ def project(rows, ledgers=()):
             round_for(data["round"], run, at)
         elif event == "lane_fingerprint":
             doc["fingerprint"] = data
+        elif event == "hygiene_checked" and data.get("own_target_evicted"):
+            doc["own_target_evicted"] = data["own_target_evicted"]  # d82 platte (#1683)
         elif event == "station_started":
             name = data["station"]
             tests.pop(name, None)
             parts.pop(name, None)
             cache_from.pop(name, None)
+            width.pop(name, None)
+            if data.get("width"):
+                width[name] = data["width"]
         elif event == "station_log":
             log[data["station"]] = data["path"]
         elif event == "test_result":
@@ -151,7 +157,7 @@ def project(rows, ledgers=()):
                 "tests": tests.get(name), "parts": parts.get(name, 0),
             }
             for extra in ("reason", "in_total", "isolated", "exit", "cached_parts", "legacy",
-                          "cause", "load_flake"):
+                          "cause", "load_flake", "reuse"):
                 if extra in data:
                     station[extra] = data[extra]
             rnd["stations"] = [s for s in rnd["stations"] if s["name"] != name] + [station]
@@ -159,6 +165,8 @@ def project(rows, ledgers=()):
             if name not in last:
                 order.append(name)
             last[name] = station
+            if name in width:
+                station["width"] = width[name]
         elif event == "owner_decision":
             doc["owner_decisions"].append({"station": data["station"],
                                            "decision": data["decision"],

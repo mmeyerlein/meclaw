@@ -83,7 +83,10 @@ MARK_LINE = re.compile(r"^\s*(?:[-*]\s*)?OPEN\s+#(\d+)\s+(owner-ruling|ruling|in
 EDT_ID = re.compile(r"\bE-DT-(\d+)\b")
 EDT_DEFINED = re.compile(r"\*\*E-DT-(\d+)\b")
 # "none" in the reports' own language is data, not prose: the German reports say "keine".
-EDT_NONE = re.compile(r"E-DT\s*[:=-]?\s*(?:none|keine)\b|\b(?:none|keine)\s+E-DT\b", re.IGNORECASE)
+# One line only (GH #1688): `\s` read `Outsourced findings: none` over the line
+# break as `none E-DT` of an `E-DT-7` below it, and let the gap through.
+EDT_NONE = re.compile(r"E-DT[ \t]*[:=-]?[ \t]*(?:none|keine)\b|\b(?:none|keine)[ \t]+E-DT\b",
+                      re.IGNORECASE)
 HEADER_KEYS = ("strang", "strand")
 GH_FIELDS = "state,labels,title"
 BUMP_ARGV = ("scripts/pipeline/versions.py", "--workspace", "fix")
@@ -415,7 +418,14 @@ def close(wave, root=None, db_path=None, issues=(), dry_run=False, bump=False,
     nums = wave_issues(wave_dir, issues)
     ok, issues_ok = check_issues(wave_dir, nums, runner, out)
     edt_ok, edt_total = check_edt(wave_dir, out)
+    # local: wave.py is loaded as `pipeline.wave` too (strand.sh report), where
+    # no `scripts` package is on the path
+    from scripts import precheck
+    close_found = precheck.close_problems(wave_dir)
+    for problem in close_found:
+        out(f"RED close: {problem}")
     balance_refused = check_balance(wave, root, wave_dir, runner, out, db_path)
+    balance_refused = balance_refused or (close_found and "the wave folder fails its close check")
     head = f"WAVE {wave} issues={ok}/{len(nums)}"
     if not issues_ok or edt_ok != edt_total or balance_refused:
         out("wave close: refused -- " + ("open issues without a mark" if not issues_ok

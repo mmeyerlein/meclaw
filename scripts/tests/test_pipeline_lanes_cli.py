@@ -688,10 +688,33 @@ class TestToken(TokenTestCase):
         res = self.token("who", minutes=5)
         self.assertEqual(0, res.returncode, res.stderr)
         self.assertIn("cargo tokens: 1/1 held, ttl 90 min, armed %s" % self.utc(0), res.stdout)
-        self.assertIn("  welle-x/a  held 5 min, seen 5 min ago, pid -", res.stdout)
+        # d82 lease (#1680): the line names the lease's run and the run binding it
+        self.assertIn("  welle-x/a  held 5 min, seen 5 min ago, pid -, run -, bound by -",
+                      res.stdout)
         self.assertIn("queue:\n  #1 welle-x/b  waiting 2 min", res.stdout)
         self.assertIn("last events:", res.stdout)
         self.assertIn("  %s  wait  welle-x/b" % self.utc(3), res.stdout)
+
+    def test_token_hold_and_hold_off_on_the_command_line(self):
+        # d82 force (#1680): `token hold <holder> --reason <why> [--by <who>]` and
+        # `token hold --off`; `--by` falls back to the caller's branch
+        self.arm("--max", "2")
+        res = self.token("hold", "welle-x/k")
+        self.assertEqual(2, res.returncode, res.stderr)
+        self.assertIn("token hold: --reason", res.stderr)
+        res = self.token("hold", "welle-x/k", "--reason", "release first", minutes=1)
+        self.assertEqual(0, res.returncode, res.stderr)
+        self.assertIn("pool held for welle-x/k", res.stderr)
+        self.assertEqual(3, self.take("welle-x/a", minutes=2).returncode)
+        self.assertEqual(0, self.take("welle-x/k", minutes=3).returncode)
+        who = self.token("who", minutes=4).stdout
+        self.assertIn("hold: only welle-x/k is admitted -- release first (set by master at %s)"
+                      % self.utc(1), who)
+        res = self.token("hold", "--off", "--by", "coordinator", minutes=5)
+        self.assertEqual(0, res.returncode, res.stderr)
+        self.assertNotIn("hold:", self.token("who", minutes=5).stdout)
+        self.assertIn("\thold --off\t", self.log())
+        self.assertEqual(0, self.token("hold", "--off", minutes=6).returncode, "nothing to lift")
 
     def test_who_on_an_empty_queue(self):
         self.arm("--max", "2")

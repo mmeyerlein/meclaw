@@ -89,6 +89,27 @@ class FakeGh:
         return subprocess.CompletedProcess(argv, 0, "retro written\n", "")
 
 
+class EdtNone(unittest.TestCase):
+    """`wave.EDT_NONE` reads one line (GH #1688): a `none` that ends the line
+    above an `E-DT-<n>` is the answer of another line, not `none E-DT`."""
+
+    def test_a_none_on_the_line_above_an_edt_id_says_nothing(self):
+        body = "Outsourced findings: none\nE-DT-7 is what this strand answers.\n"
+        self.assertIsNone(wave.EDT_NONE.search(body))
+        with tempfile.TemporaryDirectory() as tmp:
+            wdir = pathlib.Path(tmp)
+            (wdir / "berichte").mkdir()
+            (wdir / "berichte" / "s1.md").write_text(report("s1", ["#1"], body), encoding="utf-8")
+            (wdir / "orga-eingaben.md").write_text("- **E-DT-3 — x.** text\n", encoding="utf-8")
+            lines = []
+            self.assertEqual((0, 1), wave.check_edt(wdir, lines.append))
+        self.assertIn("EDT s1 names E-DT-7", "\n".join(lines))
+
+    def test_none_on_the_line_of_the_edt_still_answers(self):
+        for line in ("E-DT: none", "E-DT: keine", "keine E-DT", "E-DT \t- none"):
+            self.assertIsNotNone(wave.EDT_NONE.search("x\n%s\n" % line), line)
+
+
 class WaveClose(unittest.TestCase):
 
     def setUp(self):
@@ -103,6 +124,10 @@ class WaveClose(unittest.TestCase):
         (self.wdir / "berichte" / "s2-addendum.md").write_text("# addendum\n", encoding="utf-8")
         (self.wdir / "orga-eingaben.md").write_text(
             "# inputs\n\n- **E-DT-3 — journal kinds.** text. — W0\n", encoding="utf-8")
+        # d82 formlint (#1688): the close check of `precheck.close_problems` refuses a
+        # wave folder without its README.md and ledger.md
+        (self.wdir / "README.md").write_text("# wave\n", encoding="utf-8")
+        (self.wdir / "ledger.md").write_text("# ledger\n", encoding="utf-8")
         self.db_path = self.root / "p.db"
         db = store.open(self.db_path)
         wp = store.item_create(db, "workpackage", "pass", at="2026-10-08T10:00:00Z",
@@ -230,6 +255,35 @@ class WaveClose(unittest.TestCase):
         (self.maps / ("coverage-%s.json" % self.tip)).unlink()
         self.assertEqual(0, self.close(gh), self.lines)
         self.assertFalse([ln for ln in self.lines if ln.startswith("COVERAGE")], self.lines)
+
+    def test_wave_close_refuses_what_the_wave_folder_lacks(self):
+        # d82 formlint (#1688, OR-D82-16): beside the Orga inputs the close runs
+        # `precheck.close_problems`; each problem is a line and refuses the close
+        gh = FakeGh({11: ("CLOSED", []), 12: ("CLOSED", []), 13: ("CLOSED", [])})
+        (self.wdir / "README.md").unlink()
+        (self.wdir / "ledger.md").unlink()
+        self.assertNotEqual(0, self.close(gh))
+        red = [ln for ln in self.lines if ln.startswith("RED close: ")]
+        self.assertTrue(any("README.md is missing" in ln for ln in red), self.lines)
+        self.assertTrue(any("ledger.md is missing" in ln for ln in red), self.lines)
+        self.assertTrue(any(ln.startswith("wave close: refused") for ln in self.lines), self.lines)
+        self.assertEqual(("skipped", "skipped", "skipped"), LINE.match(self.wave_line()).groups()[3:])
+        (self.wdir / "README.md").write_text("# wave\n", encoding="utf-8")
+        (self.wdir / "ledger.md").write_text("# ledger\n", encoding="utf-8")
+        self.assertEqual(0, self.close(gh), self.lines)
+        self.assertEqual([], [ln for ln in self.lines if ln.startswith("RED close: ")], self.lines)
+
+    def test_wave_close_takes_twin_gate_logs_of_its_archive(self):
+        # d82 closefix (#1712): the gate archive copies by design (one log per run,
+        # byte-equal across runs); the close handed close_problems a Path and its
+        # archive skip never matched -- the d82 close was refused with every twin
+        gh = FakeGh({11: ("CLOSED", []), 12: ("CLOSED", []), 13: ("CLOSED", [])})
+        for run in ("r1", "r2"):
+            logs = self.wdir / "receipts" / "s1" / run / "logs"
+            logs.mkdir(parents=True)
+            (logs / "claims.log").write_text("claims GREEN\n", encoding="utf-8")
+        self.assertEqual(0, self.close(gh), self.lines)
+        self.assertEqual([], [ln for ln in self.lines if ln.startswith("RED close: ")], self.lines)
 
     def test_wave_close_refuses_a_report_without_orga_inputs(self):
         (self.wdir / "berichte" / "s3.md").write_text(report("s3", [], "nothing about Orga"),

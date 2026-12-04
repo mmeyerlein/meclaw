@@ -173,6 +173,24 @@ fn main_config() -> Value {
     ]}}})
 }
 
+/// GH #1553: the channel slot is `mx.channel_personas.<channel>` now (the old
+/// document's `linguistics` have no successor, OR-D51-6), and the shipped seed
+/// releases no persona to `agent:aiden`. This lane is about the fourth slot
+/// reaching the prompt, so the test's own copy of the seed releases Alex's
+/// channel personas to Aiden -- one row, beside the shipped ones.
+fn release_the_channel_persona(disclosure: &std::path::Path) {
+    let row = json!({"audience": "agent:aiden", "audience_set": ["agent:aiden"],
+                     "decided_at": "2026-01-01T00:00:00Z", "entity_id": "entity:alex",
+                     "field_path": "mx.channel_personas", "id": "disc:alex-aiden-personas",
+                     "mode": "share"});
+    let mut seed = std::fs::read_to_string(disclosure).expect("the shipped disclosure seed");
+    if !seed.ends_with('\n') {
+        seed.push('\n');
+    }
+    seed.push_str(&format!("{row}\n"));
+    std::fs::write(disclosure, seed).unwrap();
+}
+
 /// Far enough away that the push tick never fires during a test that is not
 /// about ticks.
 const QUIET_CRON: &str = "0 0 4 * * *";
@@ -186,6 +204,7 @@ async fn boot(
     write(root, "main/config.json", &main_config());
     write(root, "main/asker/config.json", &asker_config());
     copy_cells(root_template, &root.join("main/affinity"));
+    release_the_channel_persona(&root.join("main/affinity/store/seed/disclosure.jsonl"));
     // `${uuid7:…}` is minted on the instantiation path; a raw filesystem
     // bootstrap has to be handed a literal.
     let clock = root.join("main/affinity/clock/config.json");
@@ -371,7 +390,14 @@ async fn the_pushed_pack_reaches_the_composed_system_prompt() {
         !prompt.is_empty(),
         "the brief has to reach the prompt, not just the cell: {answer}"
     );
-    for disclosed in ["Alex", "Kern", "trusted", "entity:robin", "telegram"] {
+    for disclosed in [
+        "Alex",
+        "Kern",
+        "trusted",
+        "entity:robin",
+        "telegram",
+        "formality_level",
+    ] {
         assert!(
             prompt.contains(disclosed),
             "the disclosed material must be readable in the prompt; '{disclosed}' is \
@@ -380,7 +406,10 @@ async fn the_pushed_pack_reaches_the_composed_system_prompt() {
     }
     // Claim 3: rendering is not disclosure. What no row named stays out, in the
     // prompt exactly as it stays out of the pack.
-    for undisclosed in ["INTP", "Example City", "1980-04-12", "gardening"] {
+    // GH #1553: the seed's person facts are entries now; what no row releases
+    // to Aiden is the rest of Alex's `mx` -- the relations summary, the trust
+    // default, the provenance.
+    for undisclosed in ["parent of Robin", "trust_default", "provenance"] {
         assert!(
             !prompt.contains(undisclosed),
             "the rendering widened the disclosure decision with '{undisclosed}': {prompt}"

@@ -4,9 +4,10 @@
 //! WHY this file exists: a set may override a param only when the template
 //! declares it under `params` (`check_override_params`, d53-3 K4 (1)). The
 //! judges name the target of their view themselves, through the param
-//! `view_target` of `talky/route` and `talky/screen_judge` (the curator holds
-//! no built-in value per target, R-58-15), and a composition that runs its
-//! judge on another model cell names that cell there. talky sets both to
+//! `view_target` of `talky/route` (the curator holds
+//! no built-in value per target, R-58-15; `talky/screen_judge` left with w4
+//! #1719), and a composition that runs its
+//! judge on another model cell names that cell there. talky sets it to
 //! `decide` -- one family for the judgement of the composite, where the
 //! presenter's topics and the person's hints arrive (OR-d58-2.judge.13) --,
 //! declared in the contract with that default, and a set's override of each
@@ -98,7 +99,8 @@ fn gh_d58_judge_a_set_override_of_the_new_params_passes_the_door() {
         json!("decide"),
         "talky's collector hands the hints to the view of its judge: {collector}"
     );
-    for (cell, default) in [("route", "decide"), ("screen_judge", "decide")] {
+    {
+        let (cell, default) = ("route", "decide");
         let cfg = read_json(&repo(&format!("templates/talky/{cell}/config.json")));
         assert_eq!(
             cfg["params"]["view_target"],
@@ -114,14 +116,11 @@ fn gh_d58_judge_a_set_override_of_the_new_params_passes_the_door() {
             "the setting view_target of {cell} says what it does: {setting}"
         );
     }
-    let refusals: Vec<String> = [
-        refused("talky", "route", json!({"view_target": "decide_small"})),
-        refused(
-            "talky",
-            "screen_judge",
-            json!({"view_target": "screen_small"}),
-        ),
-    ]
+    let refusals: Vec<String> = [refused(
+        "talky",
+        "route",
+        json!({"view_target": "decide_small"}),
+    )]
     .into_iter()
     .flatten()
     .collect();

@@ -24,7 +24,8 @@ The declared inputs of a station are the classes and globs of `INPUTS`; an
 `artefact:<bin>` input and every test binary expand to the source closure of
 their workspace crates from `cargo metadata` (dev-dependencies included for
 test binaries) plus what their sources name: `include_*!`/`#[path]` targets,
-`mod` files, path literals (rule 8 of `gate_plan.py`, inverted), the
+`mod` files, path literals in code -- never in a comment -- (rule 8 of
+`gate_plan.py`, inverted), the
 templates and examples they reference, and the closure of every workspace
 binary they start at runtime (`CARGO_BIN_EXE_<bin>` or `target/<p>/<bin>`).
 
@@ -40,6 +41,7 @@ import fnmatch
 import glob as globmod
 import hashlib
 import json
+import math
 import os
 import posixpath
 import re
@@ -71,7 +73,14 @@ except (ImportError, ValueError):  # `pipeline` (the lane starter): a top-level 
 # 7 (V2-A5 for the browser stations, review v2-fix-b I2): `browser:display` and
 # `browser:alone` key the import closure of their Node drivers (`mjs:`); entries
 # of version 6 left `wait.mjs` and `lib/*.mjs` out and answer nothing.
-KEY_VERSION = 7
+# 8 (d82 huelle, GH #1685): a part keys its own filter (`_part_filter`), no
+# longer the station filter and the narrowing state with its map rev; entries of
+# version 7 answer nothing (a day without hits after the merge is expected).
+# Same version: a part keys the Cargo manifests and the lock file version-line
+# neutral (`_Context.part_digest`, `narrow.version_neutral`), and the stations of
+# `NEUTRAL_TREE` key the tree with the merge point's writes neutral (mergeplan);
+# an entry of either form answers no key of the other (other digests), no bump.
+KEY_VERSION = 8
 
 # The gate-receipt stations: the export audit proves its rules R11 (`corpus`),
 # R12 (`scenarios:builder`), R14 (`recall-harness`) and R17 (`roadmap-anchors`)
@@ -87,6 +96,59 @@ GATE_RECEIPT_STATIONS = frozenset({"corpus", "scenarios:builder", "recall-harnes
 # stations always run fresh.
 NEVER = {"precheck", "corpus-committed", "export-audit", "build",
          "build:browser"} | GATE_RECEIPT_STATIONS
+
+# The readers among the test binaries (d82 huelle, GH #1685): test files under
+# crates/*/tests/ that read beyond their hull. A part one of whose test files is
+# listed under "tree" starts `git` (`git ls-files`, a repo it walks, the living
+# tree): its hull holds the literals it names, never the tree it reads, so it gets
+# no key -- never CACHED, never stored, like a NEVER station. One list per thing
+# read, each with its sign in `_READER_SIGNS`; `reader_gaps` holds every list to
+# its sign in the tree (a test file showing the sign off the list is red, so is a
+# listed file the tree no longer has or that no longer shows it; CLI
+# `check-readers`). `_Context.part_reads` names the lists a part is on; a list
+# may bar a part in some modes only (`READER_MODES`).
+# A part listed under "version" reads the version (`CARGO_PKG_VERSION`, a Cargo
+# manifest): the manifests enter a part's key version-line neutral
+# (`part_digest`), so in a release -- the run after the cut -- such a part gets
+# no key: a GREEN from before the cut never answers a test of the version.
+# A harness binary is barred whole: the cache keys binaries, not files.
+READERS = {
+    "tree": frozenset({
+        "crates/meclaw-cells/tests/710_the_scenarios_run_against_the_curator.rs",
+        "crates/meclaw-cells/tests/curator_targets/"
+        "gh_d58_target_the_locked_names_merge_without_a_conflict.rs",
+        "crates/meclaw-cells/tests/file_space/gh906_git_argv_is_built_not_shelled.rs",
+        "crates/meclaw-cells/tests/member_road/gh995_every_run_tool_result_names_its_tool.rs",
+        "crates/meclaw-cells/tests/misc_8/gh975_a_projection_job_fits_the_colony_ttl.rs",
+        "crates/meclaw-cells/tests/misc_8/gh980_the_writer_drives_its_projection.rs",
+        "crates/meclaw-cells/tests/round_2/gh906_a_repo_round_trips_through_the_hive.rs",
+    }),
+    "version": frozenset({
+        "crates/meclaw-cells/tests/809_a_restart_reads_once_and_draws_the_same_screen.rs",
+        "crates/meclaw/tests/misc/cli.rs",
+    }),
+}
+# The sign of each list in a test file's code (comments blanked, `_rust_code`).
+_READER_SIGNS = {"tree": re.compile(r'\bCommand::new\(\s*"git"\s*\)'),
+                 "version": re.compile(r'\bCARGO_PKG_VERSION|\bCargo\.(?:toml|lock)\b')}
+# The modes in which a list bars its parts (None: every mode).
+READER_MODES = {"tree": None, "version": frozenset({"release"})}
+
+
+def _barred(reads, mode):
+    """True when one of the `READERS` lists in `reads` bars its part in `mode`."""
+    return any(READER_MODES.get(kind) is None or mode in READER_MODES[kind]
+               for kind in reads)
+
+# The stations that key the whole tree and check none of the merge point's own
+# writes (d82 huelle mergeplan, GH #1685): their `tree` unit reads those writes
+# neutral (`_Context.neutral_digest`, `narrow.merge_point_neutral`), so a raised
+# template version, its pins, the corpus copy and the CHANGELOG line move none
+# of their keys. Every other tree station keeps the raw tree: the catalogue
+# checks the versions, the self-tests and the export read the real tree's pins,
+# the NEVER stations get no key anyway. An ADR, a claim and the tree rules read
+# no version (`check_tree_rules` drops the one behind `@`).
+NEUTRAL_TREE = frozenset({"adr-anchors", "claims", "tree-rules"})
 
 CACHEABLE_VERDICTS = ("GREEN",)   # never a FLAKY: a finding is no cache entry (OR-TV-2)
 MAX_AGE = datetime.timedelta(days=7)
@@ -201,6 +263,54 @@ _PY_IMPORT_RE = re.compile(r'^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w., ]+)
 _JS_IMPORT_RE = re.compile(r"""(?:\bfrom|\bimport)\s*\(?\s*["'](\.{1,2}/[^"'\n]+)["']""")
 NODE_MODULE_EXT = (".mjs", ".js", ".cjs")
 
+# The tokens of Rust that decide what is a comment (d82 huelle, GH #1685): a
+# line comment (doc comments too), the start of a block comment, and the
+# literals a `//` or `/*` inside of which is no comment -- raw and plain
+# strings (byte strings too) and char literals (a lifetime is none).
+_RUST_TOKEN_RE = re.compile(r"""
+    (?P<line>//[^\n]*)
+  | (?P<block>/\*)
+  | (?P<raw>\bb?r(?P<hashes>\#*)")
+  | (?P<str>"(?:[^"\\]|\\.)*")
+  | (?P<chr>'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^'\\\n])')
+""", re.X | re.S)
+_BLOCK_EDGE_RE = re.compile(r"/\*|\*/")
+
+
+def _rust_code(text):
+    """`text` (a Rust source) with every comment -- line, doc, block, nested
+    block -- blanked: path words in comments are no input of a hull (d82
+    huelle, GH #1685). Newlines stay; literals stay as they are."""
+    out, pos, n = [], 0, len(text)
+    while pos < n:
+        m = _RUST_TOKEN_RE.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:m.start()])
+        kind = m.lastgroup if m.lastgroup != "hashes" else "raw"
+        if kind == "line":
+            out.append(" ")
+            pos = m.end()
+        elif kind == "block":
+            depth, end = 1, n
+            for e in _BLOCK_EDGE_RE.finditer(text, m.end()):
+                depth += 1 if e.group(0) == "/*" else -1
+                if depth == 0:
+                    end = e.end()
+                    break
+            out.append(re.sub(r"[^\n]", " ", text[m.start():end]))
+            pos = end
+        elif kind == "raw":
+            close = text.find('"' + m.group("hashes"), m.end())
+            end = n if close < 0 else close + 1 + len(m.group("hashes"))
+            out.append(text[m.start():end])
+            pos = end
+        else:
+            out.append(m.group(0))
+            pos = m.end()
+    return "".join(out)
+
 
 class MetadataError(Exception):
     """`cargo metadata --offline` did not answer: nothing is cached this run."""
@@ -270,6 +380,7 @@ class _Context:
                                if d.startswith("examples/") and d.count("/") == 1)
         self._labels = None
         self._texts = {}
+        self._codes = {}
         self._scans = {}
         self._digests = {}
         self._names_in = {}
@@ -341,6 +452,14 @@ class _Context:
             except OSError:
                 got = ""
             self._texts[rel] = got
+        return got
+
+    def code(self, rel):
+        """The text of `rel` with its comments blanked when it is Rust."""
+        got = self._codes.get(rel)
+        if got is None:
+            text = self.text(rel)
+            got = self._codes[rel] = _rust_code(text) if rel.endswith(".rs") else text
         return got
 
     # unit membership and resolution -----------------------------------------
@@ -419,6 +538,46 @@ class _Context:
             for p in sorted(self.unit_paths(unit)):
                 h.update(("%s\0%s\n" % (p, self.index[p])).encode("utf-8", "surrogateescape"))
             got = self._digests[unit] = h.hexdigest()
+        return got
+
+    def part_digest(self, unit):
+        """`digest` with the Cargo manifests and the lock file version-line
+        neutral (`narrow.version_neutral`, d82 huelle GH #1685): the merge
+        point's cut (workspace version, members' lock versions, inter-crate
+        pins) moves no part's key, a foreign crate's bump does. Only parts key
+        so -- a whole station (deny, the version checks) keeps the raw blob."""
+        from . import narrow
+        got = self._digests.get(("vn", unit))
+        if got is None:
+            h = hashlib.sha256()
+            for p in sorted(self.unit_paths(unit)):
+                blob = self.index[p]
+                neutral = narrow.version_neutral(p, self.text(p)) \
+                    if narrow.manifest_file(p) else None
+                if neutral is not None:
+                    blob = "vn:" + hashlib.sha256(neutral.encode("utf-8")).hexdigest()
+                h.update(("%s\0%s\n" % (p, blob)).encode("utf-8", "surrogateescape"))
+            got = self._digests[("vn", unit)] = h.hexdigest()
+        return got
+
+    def neutral_digest(self, unit):
+        """`digest` with every file that can carry a merge point's write read
+        neutral (`narrow.merge_point_neutral`, d82 huelle mergeplan GH #1685);
+        a file it cannot read (no text) keys its blob. For the stations of
+        `NEUTRAL_TREE` only."""
+        from . import narrow
+        got = self._digests.get(("mp", unit))
+        if got is None:
+            h = hashlib.sha256()
+            for p in sorted(self.unit_paths(unit)):
+                blob = self.index[p]
+                neutral = narrow.merge_point_neutral(p, self.text(p)) \
+                    if narrow.merge_point_file(p) else None
+                if neutral is not None:
+                    blob = "mp:" + hashlib.sha256(
+                        neutral.encode("utf-8", "surrogateescape")).hexdigest()
+                h.update(("%s\0%s\n" % (p, blob)).encode("utf-8", "surrogateescape"))
+            got = self._digests[("mp", unit)] = h.hexdigest()
         return got
 
     # Node modules -------------------------------------------------------------
@@ -500,7 +659,7 @@ class _Context:
         got = self._scans.get(rel)
         if got is not None:
             return got
-        text = self.text(rel)
+        text = self.code(rel)
         base = posixpath.dirname(rel)
         compile_units = set()
         for rx in (_INCLUDE_RE, _PATH_ATTR_RE):
@@ -616,15 +775,7 @@ class _Context:
             if not any(t["name"] == rest[4:] and "bin" in t["kind"] for t in p["targets"]):
                 return None
         elif sep:
-            target = next((t for t in p["targets"] if t["name"] == rest
-                           and set(t["kind"]) & {"test", "bench", "example"} and t["src"]), None)
-            src = target["src"] if target else None
-            if src is None:
-                for cand in ("%s/tests/%s.rs" % (p["dir"], rest),
-                             "%s/tests/%s/main.rs" % (p["dir"], rest)):
-                    if cand in self.index:
-                        src = cand
-                        break
+            src = self._target_src(p, rest)
             if src is None:
                 return None
             own, files = self._test_files(src)
@@ -633,9 +784,33 @@ class _Context:
                 comp, run, b = self.scan(f)
                 extra |= comp | run
                 bins |= b
-                extra |= self._test_refs(self.text(f))
+                extra |= self._test_refs(self.code(f))
         units = self._crates_closure(roots + [self.bins[b] for b in bins])
         return units | extra
+
+    def _target_src(self, p, rest):
+        """The source of the test, bench or example target `rest` of package `p`."""
+        target = next((t for t in p["targets"] if t["name"] == rest
+                       and set(t["kind"]) & {"test", "bench", "example"} and t["src"]), None)
+        if target:
+            return target["src"]
+        for cand in ("%s/tests/%s.rs" % (p["dir"], rest),
+                     "%s/tests/%s/main.rs" % (p["dir"], rest)):
+            if cand in self.index:
+                return cand
+        return None
+
+    def part_reads(self, part):
+        """The `READERS` lists one of the part's test files is on."""
+        crate, sep, rest = part.partition("::")
+        p = self.pkgs.get(crate)
+        if p is None or not sep or rest.startswith("bin/"):
+            return set()
+        src = self._target_src(p, rest)
+        if src is None:
+            return set()
+        files = set(self._test_files(src)[1])
+        return {kind for kind, listed in READERS.items() if files & listed}
 
     def compile_all(self):
         """`compile:*` -- every crate and target, compile inputs only."""
@@ -860,12 +1035,98 @@ def _default_metadata(root):
         raise MetadataError("cargo metadata printed no JSON")
 
 
-def _narrow_state(station):
-    """`{"on", "map"}` of the station's selection: narrowing used, and the
-    coverage map rev it used. An unnarrowed selection is `on: False`."""
-    state = ((station.get("select") or {}).get("narrow") or {})
-    on = bool(state.get("on"))
-    return {"on": on, "map": str(state.get("map") or "") if on else ""}
+def _top_split(text, sep):
+    """`text` split at every `sep` outside parentheses, in order."""
+    out, depth, cur, i = [], 0, "", 0
+    while i < len(text):
+        ch = text[i]
+        depth += (ch == "(") - (ch == ")")
+        if depth == 0 and text.startswith(sep, i):
+            out.append(cur)
+            cur, i = "", i + len(sep)
+            continue
+        cur += ch
+        i += 1
+    return out + [cur] if cur else out
+
+
+def _unwrap(text):
+    """`text` stripped, without parentheses that enclose all of it."""
+    text = text.strip()
+    while text.startswith("(") and _closes_at_end(text):
+        text = text[1:-1].strip()
+    return text
+
+
+def _closes_at_end(text):
+    depth = 0
+    for i, ch in enumerate(text):
+        depth += (ch == "(") - (ch == ")")
+        if depth == 0:
+            return i == len(text) - 1
+    return False
+
+
+_BINARY_ID_TERM = re.compile(r"binary_id\(=([^()]+)\)")
+# A term that selects whole binaries and names none by id: it runs every test of
+# each binary it selects. Anything else unbound (a test predicate, `not`, `|`,
+# `binary_id(/re/)`) keys the whole station filter.
+_WHOLE_BINARIES = re.compile(r"all\(\)|(?:rdeps|deps|package|kind|binary|platform)\([^()]*\)")
+
+
+def _bound(term):
+    """`(binary, cut)` of `binary_id(=X)` (cut "") or `binary_id(=X) & <cut>`;
+    None for a term bound to no single binary."""
+    t = _unwrap(term)
+    m = _BINARY_ID_TERM.fullmatch(t)
+    if m:
+        return m.group(1), ""
+    sides = _top_split(t, " & ")
+    if len(sides) == 2:
+        m = _BINARY_ID_TERM.fullmatch(_unwrap(sides[0]))
+        if m:
+            return m.group(1), _unwrap(sides[1])
+    return None
+
+
+def _part_filter(filt, part):
+    """The own filter of `part` under the station filter `filt` (d82 huelle,
+    GH #1685): `{"whole": True}` when the station runs every test of the
+    part, `{"cut": [..]}` when only its module cuts (`binary_id(=part) &
+    test(..)`) run it, each with the cuts `minus` subtracted from it. Terms
+    of other binaries are no part of it. A filter this cannot read per part
+    keys whole (`{"filter": ..}`): never a hit it cannot prove (review Z-I
+    gap C-A -- a cut GREEN never serves a whole request)."""
+    text = _unwrap(filt or "")
+    loose = {"filter": text}
+    sides = _top_split(text, " - ")
+    if not sides:
+        return loose
+    head = _top_split(_unwrap(sides[0]), " + ")
+    minus = _top_split(_unwrap(" - ".join(sides[1:])), " + ") if len(sides) > 1 else []
+    whole, generic, cuts, cut_minus = False, False, set(), set()
+    for term in head:
+        bound = _bound(term)
+        if bound is None:
+            if not _WHOLE_BINARIES.fullmatch(_unwrap(term)):
+                return loose
+            generic = True
+        elif bound[0] == part:
+            if bound[1]:
+                cuts.add(bound[1])
+            else:
+                whole = True
+    for term in minus:
+        bound = _bound(term)
+        if bound is None or (bound[0] == part and not bound[1]):
+            return loose
+        if bound[0] == part:
+            cut_minus.add(bound[1])
+    if whole or (generic and not cuts):
+        return {"whole": True, "minus": sorted(cut_minus)}
+    if cuts and not generic:
+        return {"cut": sorted(cuts), "minus": sorted(cut_minus)}
+    return loose
 
 
 def keys_for_plan(plan, repo_root, fingerprint, lane_name, *, metadata=None, metadata_fn=None):
@@ -897,6 +1158,7 @@ def keys_for_plan(plan, repo_root, fingerprint, lane_name, *, metadata=None, met
     env = _semantic_env(fingerprint.get("build_env"))
     verdict_names = _verdict_names()
     repo = plan.get("repo") or "meclaw"
+    mode = plan.get("mode")
     out = {}
     for st in plan.get("stations") or ():
         name = st.get("name")
@@ -931,19 +1193,20 @@ def keys_for_plan(plan, repo_root, fingerprint, lane_name, *, metadata=None, met
             profile = (st.get("nextest") or {}).get("profile", "default")
             # Review Z-I gap C-A: a part run under a narrowed filter
             # (`binary_id(=X) & test(/^m::/)`) is GREEN only for what ran.
-            # The resolved filter and the narrowing state are in the key, so
-            # a narrowed result never serves an unnarrowed request.
+            # d82 huelle (GH #1685): the part's own filter is in the key, not
+            # the station filter nor the narrowing state and its map rev -- a
+            # part runs whole or under exactly its module cut, so a cut result
+            # never serves a whole request, and another diff or a new map
+            # moves no key of a part it runs the same.
             # The key carries no feature variant: the build station merges
             # `-p` sets by the diff (#1166), so a part GREEN in one variant is
             # CACHED in another. Kept on purpose; the release station
             # `crate-isolation` checks every crate in its own features.
-            filter_digest = hashlib.sha256(
-                str((st.get("nextest") or {}).get("filter") or "").encode("utf-8")).hexdigest()
-            narrow_state = _narrow_state(st)
+            station_filter = str((st.get("nextest") or {}).get("filter") or "")
             for part in st.get("parts") or ():
                 pu = ctx.part_units(part)
-                if pu is None:
-                    continue
+                if pu is None or _barred(ctx.part_reads(part), mode):
+                    continue   # unknown binary, or a reader barred in this mode: no key
                 all_units = sorted(units | pu)
                 pbase = base
                 if env_part:
@@ -952,8 +1215,8 @@ def keys_for_plan(plan, repo_root, fingerprint, lane_name, *, metadata=None, met
                         pbase = dict(base, verdict=_verdict(fingerprint.get("build_env"),
                                                             set(read) | set(own_env)))
                 payload = dict(pbase, part=part, argv=["nextest-profile", profile],
-                               units=[[u, ctx.digest(u)] for u in all_units],
-                               filter=filter_digest, narrow=narrow_state)
+                               units=[[u, ctx.part_digest(u)] for u in all_units],
+                               filter=_part_filter(station_filter, part))
                 out[(name, part)] = dict(extra, key=_key(payload), repo=repo,
                                          inputs=all_units + sorted(s for s in specs
                                                                    if s.startswith("tool:")))
@@ -961,8 +1224,9 @@ def keys_for_plan(plan, repo_root, fingerprint, lane_name, *, metadata=None, met
         all_units = sorted(units)
         argv = [[cmd.get("cwd") or "" if isinstance(cmd, dict) else "", a]
                 for cmd, a in zip(st.get("cmds") or (), _cmds(st))]
+        digest = ctx.neutral_digest if name in NEUTRAL_TREE else ctx.digest
         payload = dict(base, part="", argv=argv,
-                       units=[[u, ctx.digest(u)] for u in all_units])
+                       units=[[u, digest(u)] for u in all_units])
         out[(name, "")] = dict(extra, key=_key(payload), repo=repo,
                                inputs=all_units + sorted(s for s in specs if s.startswith("tool:")))
     return out
@@ -1018,8 +1282,11 @@ def lookup(db, keys, repo, mode, lane_name, now):
                 continue
             if now_dt - at > limit:
                 continue
-            out.append({"station": station, "part": part, "key": row["key"],
-                        "from_run": row["run"]})
+            hit = {"station": station, "part": part, "key": row["key"],
+                   "from_run": row["run"]}
+            if _finite(meta.get("secs")):
+                hit["secs"] = meta["secs"]
+            out.append(hit)
     out.sort(key=lambda k: (k["station"], k["part"]))
     return out
 
@@ -1038,8 +1305,27 @@ def record(db, run, runner, keys, results):
         meta = {"repo": entry.get("repo"), "inputs": entry.get("inputs", [])}
         if entry.get("browsers") is not None:
             meta["browsers"] = entry["browsers"]
+        if part and _finite(res.get("secs")):
+            meta["secs"] = res["secs"]   # the plan line counts the seconds of a hit
         store.cache_put(db, entry["key"], station, part, res["verdict"], run, runner,
                         meta, at=at)
+
+
+def _finite(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
+
+def plan_hits(doc, known):
+    """`parts=<hit>/<planned> cached_s=<s>` for the plan line: the parts the
+    plan runs, how many of them the cache answers, and the test seconds those
+    hits took when they ran (an entry stored without seconds adds none)."""
+    planned = {(st.get("name"), p) for st in (doc or {}).get("stations") or ()
+               if st.get("run") is not False for p in st.get("parts") or ()}
+    hits = {(k.get("station"), k.get("part")): k.get("secs") or 0
+            for k in known or () if k.get("part")}
+    hit = [secs for sp, secs in hits.items() if sp in planned]
+    return "parts=%d/%d cached_s=%d" % (len(hit), len(planned), int(round(sum(hit))))
 
 
 # --- checks ------------------------------------------------------------------
@@ -1202,6 +1488,49 @@ def dep_info_gaps(target, root, metadata, home=None):
     return sorted(checked), sorted(gaps)
 
 
+def _test_sources(index):
+    """The Rust files under crates/<crate>/tests/ of a tree index."""
+    out = []
+    for path in index:
+        parts = path.split("/")
+        if (len(parts) >= 4 and parts[0] == "crates" and parts[2] == "tests"
+                and path.endswith(".rs")):
+            out.append(path)
+    return sorted(out)
+
+
+def reader_gaps(root, index=None):
+    """`[(list, path, why)]` for every test file under crates/*/tests/ whose
+    code shows the sign of a `READERS` list and is not on it, and every listed
+    file the tree no longer has or that shows no sign. Empty: the lists hold."""
+    root = os.path.abspath(root)
+    index = tree_index(root) if index is None else index
+    sources = _test_sources(index)
+    codes = {}
+
+    def code(rel):
+        if rel not in codes:
+            try:
+                with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as fh:
+                    codes[rel] = _rust_code(fh.read())
+            except OSError:
+                codes[rel] = ""
+        return codes[rel]
+
+    gaps = []
+    for kind in sorted(READERS):
+        listed, sign = READERS[kind], _READER_SIGNS[kind]
+        shown = {rel for rel in sources if sign.search(code(rel))}
+        for rel in sorted(shown - listed):
+            gaps.append((kind, rel, "shows the sign of %s, not on the list" % kind))
+        for rel in sorted(listed - shown):
+            why = "on the list, not in the tree" if rel not in index else \
+                "on the list, shows no sign of %s" % kind
+            gaps.append((kind, rel, why))
+    gaps.sort(key=lambda g: (g[0], g[1]))
+    return gaps
+
+
 # --- CLI -----------------------------------------------------------------------
 
 def _cmd_check_dep_info(args):
@@ -1222,6 +1551,18 @@ def _cmd_check_dep_info(args):
     return 1 if gaps else 0
 
 
+def _cmd_check_readers(args):
+    try:
+        gaps = reader_gaps(args.root)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        print("check-readers: %s" % exc, file=sys.stderr)
+        return 2
+    for kind, path, why in gaps:
+        print("%s\t%s\t%s" % (kind, path, why))
+    print("check-readers: %d gaps" % len(gaps), file=sys.stderr)
+    return 1 if gaps else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="cache", description="station cache tools")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1231,6 +1572,10 @@ def main(argv=None):
     p.add_argument("--metadata", help="cargo metadata JSON file instead of running cargo")
     p.add_argument("--home", help="home whose ~/.cargo and ~/.rustup are skipped")
     p.set_defaults(func=_cmd_check_dep_info)
+    p = sub.add_parser("check-readers",
+                       help="the test files that start git against the list of tree readers")
+    p.add_argument("--root", default=".", help="the tree (default: cwd)")
+    p.set_defaults(func=_cmd_check_readers)
     args = ap.parse_args(argv)
     return args.func(args)
 

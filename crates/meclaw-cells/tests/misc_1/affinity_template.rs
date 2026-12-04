@@ -4,17 +4,14 @@
 //! What is pinned here is what the template PROMISES, in the order the README
 //! promises it:
 //!
-//! 1. **The inventory and the vendored schema.** Six cells and one vendored
-//!    `aieos.schema.json`, pinned at 1.1.0 -- and the mandatory-path list the
-//!    `gate` script carries as a literal is pinned AGAINST that file, so a
-//!    schema swap that does not move the validator fails here instead of in a
-//!    write six months later. The seed documents are pinned the same way: a
-//!    seeded AIeOS document cannot carry a section the vendored skeleton does
-//!    not know. That is the byte-drift lock of a template whose contract is a
-//!    foreign spec.
-//! 2. **Only the gate writes, and it validates.** A valid entity reaches the
-//!    store and leaves an audit line; a document missing a mandatory path
-//!    reaches nothing and leaves an audit line saying so.
+//! 1. **The inventory, and no document.** Six cells, no model -- and since
+//!    4.0.0 (GH #1552) no vendored schema and no document either: what is known
+//!    about somebody is one `entries` row per fact, and the seed carries the
+//!    classes and the entries beside the entity rows.
+//! 2. **Only the gate writes, and it refuses what it does not know.** A valid
+//!    entity reaches the store and leaves an audit line; an entity that still
+//!    carries a document reaches nothing (`unknown_field`) and leaves an audit
+//!    line saying so.
 //! 3. **The read port is fail-closed.** A disclosed audience gets exactly the
 //!    fields its rows named; an audience nobody decided about gets NOTHING --
 //!    not a redacted pack, not an empty object, no `system` slot at all.
@@ -79,22 +76,19 @@ const AFFINITY_FILES: &[&str] = &[
 /// the assertions below count subscriptions instead of assuming one.
 const AFFINITY_SEEDS: &[&str] = &[
     "store/seed/entities.jsonl",
+    "store/seed/classes.jsonl",
+    "store/seed/entries.jsonl",
     "store/seed/relations.jsonl",
     "store/seed/trust.jsonl",
     "store/seed/disclosure.jsonl",
     "store/seed/subscribers.jsonl",
 ];
-const VENDORED_SCHEMA: &str = "aieos.schema.json";
 
 /// The template root, or `None` where it does not ship (the documented R2b
 /// exception form, GH #49).
 fn shipped_affinity() -> Option<std::path::PathBuf> {
     let root = templates_root().join("affinity");
-    for rel in AFFINITY_FILES
-        .iter()
-        .chain(AFFINITY_SEEDS)
-        .chain(std::iter::once(&VENDORED_SCHEMA))
-    {
+    for rel in AFFINITY_FILES.iter().chain(AFFINITY_SEEDS) {
         if !root.join(rel).exists() {
             return None;
         }
@@ -500,16 +494,6 @@ async fn probe(h: &ColonyHandle, rx: &mut mpsc::Receiver<Message>, op: Value) ->
     turn_json(&m)
 }
 
-/// A minimal but VALID AIeOS 1.1.0 document -- the four mandatory paths and
-/// nothing else, which is exactly what `gate` promises to accept.
-fn valid_aieos(instance: &str, first: &str) -> Value {
-    json!({
-        "standard": {"protocol": "AIEOS", "version": "1.1.0"},
-        "metadata": {"instance_id": instance, "created_at": "2026-08-15"},
-        "identity": {"names": {"first": first, "last": "Vale"}}
-    })
-}
-
 // ═══════════════════════════════════════════════════════════════════════ pins
 
 /// Six cells, no more and no less. Pinned as a SET, not as a floor: a hive
@@ -543,112 +527,57 @@ fn the_hive_carries_six_cells_and_no_model() {
     }
 }
 
-/// The vendored schema is the contract, so the contract has to be pinned in
-/// three places at once: the file says 1.1.0, the `gate` script's literal
-/// section list IS that file's top-level shape, and every seeded document
-/// stays inside it. Swap the file without moving the validator and this test
-/// is the thing that notices.
+/// GH #1552 (affinity 4.0.0), re-pinned from the vendored-schema lock: the
+/// document is gone, so the lock now holds its ABSENCE in the three places the
+/// old one held its presence -- no schema file ships, the `gate` script carries
+/// no section list, and no seeded entity row carries a document. The fourth
+/// promise is unchanged: no cell reaches aieos.org.
 #[test]
-fn the_vendored_aieos_schema_pins_the_validator_and_the_seed() {
+fn the_hive_ships_no_document_and_no_schema() {
     let Some(root) = shipped_affinity() else {
         return;
     };
-    let schema = read_json(&root.join(VENDORED_SCHEMA));
-    assert_eq!(
-        schema["standard"]["protocol"].as_str(),
-        Some("AIEOS"),
-        "the vendored copy must be an AIeOS document"
+    assert!(
+        !root.join("aieos.schema.json").exists(),
+        "4.0.0 vendors no schema: the frozen copy lives in affinity@3.13.0"
     );
-    assert_eq!(
-        schema["standard"]["version"].as_str(),
-        Some("1.1.0"),
-        "the vendored schema is version-pinned; moving it is a deliberate act"
-    );
-    let mut sections: Vec<String> = schema
-        .as_object()
-        .expect("schema object")
-        .keys()
-        .cloned()
-        .collect();
-    sections.sort();
 
-    // 1. The gate's literal list is the file's shape.
     let gate = read_json(&root.join("gate/config.json"));
     let script = gate["params"]["script_inline"]
         .as_str()
         .expect("gate script")
         .to_string();
-    let start = script.find("SECTIONS = (").expect("gate declares SECTIONS");
-    let end = start + script[start..].find(')').expect("SECTIONS closes");
-    let mut declared: Vec<String> = script[start..end]
-        .split('"')
-        .skip(1)
-        .step_by(2)
-        .map(|s| s.to_string())
-        .collect();
-    declared.sort();
-    assert_eq!(
-        declared, sections,
-        "the gate's mandatory-section list drifted from the vendored schema"
+    assert!(
+        !script.contains("SECTIONS = ("),
+        "the gate still carries a document section list"
     );
 
-    // 2. No seeded document leaves the vendored shape, and every one of them
-    //    satisfies the four mandatory paths the gate enforces.
     let raw = std::fs::read_to_string(root.join("store/seed/entities.jsonl")).unwrap();
     let mut checked = 0usize;
     for line in raw.lines().filter(|l| !l.trim().is_empty()) {
         let row: Value = meclaw_core::serde_json::from_str(line).unwrap();
-        // Line 1 of a seed file is the column-type header, not a row.
-        if row.get("schema").is_some() {
-            continue;
-        }
-        let doc = &row["aieos"];
-        for key in doc.as_object().expect("aieos object").keys() {
-            assert!(
-                sections.contains(key),
-                "seed entity {} carries section {key}, which the vendored 1.1.0 schema does not know",
-                row["entity_id"]
-            );
-        }
-        assert_eq!(doc["standard"]["protocol"].as_str(), Some("AIEOS"));
+        // Line 1 of a seed file is the column-type header; it may not name the
+        // column either.
+        let cols = row.get("schema").unwrap_or(&row);
         assert!(
-            doc["standard"]["version"]
-                .as_str()
-                .unwrap_or_default()
-                .starts_with("1."),
-            "seed entity {} is not a 1.x document",
-            row["entity_id"]
-        );
-        assert!(
-            !doc["metadata"]["instance_id"]
-                .as_str()
-                .unwrap_or_default()
-                .is_empty(),
-            "seed entity {} has no instance_id",
-            row["entity_id"]
-        );
-        assert!(
-            doc["identity"]["names"].is_object(),
-            "seed entity {} has no identity.names",
-            row["entity_id"]
+            cols.get("aieos").is_none() && cols.get("aieos_version").is_none(),
+            "a seeded entity row carries the retired document: {line}"
         );
         checked += 1;
     }
     assert!(checked >= 2, "the seed pin swept almost nothing: {checked}");
 
-    // 3. SCHEMA-ONLY (ruling L4): no cell of this template reaches aieos.org.
-    //    The only place the domain may appear is the vendored document itself.
     for rel in AFFINITY_FILES {
         let raw = std::fs::read_to_string(root.join(rel)).unwrap();
         assert!(
             !raw.contains("aieos.org"),
-            "{rel} names aieos.org -- the schema is VENDORED, there is no network path"
+            "{rel} names aieos.org -- this hive has no network path"
         );
     }
 }
 
 /// The write half of the sovereignty contract, in one proposal: a valid
-/// document enters through the ONE write port, lands in the store, and leaves
+/// entity enters through the ONE write port, lands in the store, and leaves
 /// an audit line naming the actor the EDGE promoted -- not one the body could
 /// have claimed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -662,7 +591,6 @@ async fn the_gate_writes_a_valid_entity_and_audits_it() {
 
     let op = json!({"op": "upsert_entity", "kind": "person",
                     "display_name": "Kim Vale", "owner_member": "member:alex",
-                    "aieos": valid_aieos("aaaa-1111", "Kim"),
                     "mx": {"provenance": "test"}});
     h.send(to(
         "/writer",
@@ -675,7 +603,7 @@ async fn the_gate_writes_a_valid_entity_and_audits_it() {
     assert_eq!(
         payload["outcome"].as_str(),
         Some("accepted"),
-        "a document with all mandatory paths is accepted: {payload}"
+        "an entity without a document is accepted: {payload}"
     );
     let eid = payload["entity_id"]
         .as_str()
@@ -683,31 +611,24 @@ async fn the_gate_writes_a_valid_entity_and_audits_it() {
         .to_string();
     assert!(eid.starts_with("entity:"), "minted id: {eid}");
 
-    // 1. The row is in the store, active, with the document unchanged.
+    // 1. The row is in the store, active, with its `mx` unchanged.
     let rows = probe(
         &h,
         &mut rx,
         json!({"operation": "select", "table": "entities",
-               "columns": ["entity_id", "display_name", "aieos", "status", "aieos_version"],
+               "columns": ["entity_id", "display_name", "mx", "status"],
                "where": {"entity_id": eid.clone()}, "limit": 5}),
     )
     .await;
     assert_eq!(rows.as_array().map(|a| a.len()), Some(1), "rows: {rows}");
     assert_eq!(rows[0]["display_name"].as_str(), Some("Kim Vale"));
     assert_eq!(rows[0]["status"].as_str(), Some("active"));
-    assert_eq!(rows[0]["aieos_version"].as_str(), Some("1.1.0"));
-    // A `json` column comes back as the TEXT the store kept, so the document is
-    // parsed here -- and that it parses AND still says "Kim" is the claim: the
-    // gate stored the foreign document unchanged.
+    // A `json` column comes back as the TEXT the store kept, so it is parsed
+    // here -- and that it parses AND still says "test" is the claim.
     let stored: Value =
-        meclaw_core::serde_json::from_str(rows[0]["aieos"].as_str().unwrap_or_default())
-            .expect("the stored aieos column is a JSON document");
-    assert_eq!(
-        stored["identity"]["names"]["first"].as_str(),
-        Some("Kim"),
-        "the AIeOS document is stored UNCHANGED, which is what makes it a foreign spec"
-    );
-    assert_eq!(stored["standard"]["protocol"].as_str(), Some("AIEOS"));
+        meclaw_core::serde_json::from_str(rows[0]["mx"].as_str().unwrap_or_default())
+            .expect("the stored mx column is a JSON object");
+    assert_eq!(stored["provenance"].as_str(), Some("test"), "{stored}");
 
     // 2. And the audit line exists, with the actor the edge promoted.
     let audit = probe(
@@ -746,11 +667,9 @@ async fn a_second_tool_call_in_one_proposal_is_refused_not_dropped() {
     let (h, mut rx, _push_rx) = boot(&td).await;
 
     let first = json!({"op": "upsert_entity", "kind": "person",
-                       "display_name": "Ada Vale", "owner_member": "member:alex",
-                       "aieos": valid_aieos("bbbb-2222", "Ada")});
+                       "display_name": "Ada Vale", "owner_member": "member:alex"});
     let second = json!({"op": "upsert_entity", "kind": "person",
-                        "display_name": "Bo Vale", "owner_member": "member:alex",
-                        "aieos": valid_aieos("cccc-3333", "Bo")});
+                        "display_name": "Bo Vale", "owner_member": "member:alex"});
     let bundle = json!({"_calls": [{"id": "call-a", "args": first},
                                    {"id": "call-b", "args": second}]});
     h.send(to(
@@ -805,11 +724,14 @@ async fn a_second_tool_call_in_one_proposal_is_refused_not_dropped() {
     h.shutdown().await;
 }
 
-/// The other half: the store enforces no schema, so if the gate lets a broken
-/// document through, nothing else will stop it. A missing `metadata.instance_id`
-/// writes NO entity row and one audit line that says which path failed.
+/// The other half: the store enforces no schema, so if the gate lets a key
+/// through, nothing else will stop it. GH #1552 re-pinned this from the
+/// mandatory-path refusal of the AIeOS document: since 4.0.0 an entity carries
+/// no document, and one that still does writes NO entity row and one audit line
+/// that names the refusal (`unknown_field`) -- refused, not dropped, so a
+/// caller of the old form is never told `accepted` while its facts vanish.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_gate_refuses_a_mandatory_path_violation_and_writes_nothing() {
+async fn the_gate_refuses_a_document_and_writes_nothing() {
     let Some(root) = shipped_affinity() else {
         return;
     };
@@ -817,13 +739,9 @@ async fn the_gate_refuses_a_mandatory_path_violation_and_writes_nothing() {
     build_tree(&td, &root);
     let (h, mut rx, _push_rx) = boot(&td).await;
 
-    let mut doc = valid_aieos("will-be-removed", "Noor");
-    doc["metadata"]
-        .as_object_mut()
-        .unwrap()
-        .remove("instance_id");
     let op = json!({"op": "upsert_entity", "kind": "person",
-                    "display_name": "Noor Vale", "aieos": doc});
+                    "display_name": "Noor Vale",
+                    "aieos": {"identity": {"names": {"first": "Noor"}}}});
     h.send(to(
         "/writer",
         &meclaw_core::serde_json::to_string(&op).unwrap(),
@@ -835,8 +753,8 @@ async fn the_gate_refuses_a_mandatory_path_violation_and_writes_nothing() {
     assert_eq!(payload["outcome"].as_str(), Some("rejected"), "{payload}");
     assert_eq!(
         payload["reason_code"].as_str(),
-        Some("aieos_metadata_instance_id"),
-        "the refusal names the path that failed, not just 'invalid': {payload}"
+        Some("unknown_field"),
+        "the refusal names why, not just 'invalid': {payload}"
     );
 
     let rows = probe(
@@ -850,7 +768,7 @@ async fn the_gate_refuses_a_mandatory_path_violation_and_writes_nothing() {
     assert_eq!(
         rows.as_array().map(|a| a.len()),
         Some(0),
-        "a refused document reaches the store nowhere: {rows}"
+        "a refused entity reaches the store nowhere: {rows}"
     );
 
     let audit = probe(
@@ -864,7 +782,7 @@ async fn the_gate_refuses_a_mandatory_path_violation_and_writes_nothing() {
     assert_eq!(audit.as_array().map(|a| a.len()), Some(1), "audit: {audit}");
     assert_eq!(
         audit[0]["reason_code"].as_str(),
-        Some("aieos_metadata_instance_id"),
+        Some("unknown_field"),
         "a refusal is the more interesting half of the log: {audit}"
     );
 
@@ -884,13 +802,14 @@ async fn a_directory_audience_is_never_auto_accepted() {
     let (h, mut rx, _push_rx) = boot(&td).await;
 
     // 1. The directory audience, asked for with `auto_accept: true`. The field path
-    //    is rooted the way `brief` cuts a document (`aieos.` / `mx.`), because since
-    //    GH #831 an accepted verdict IS the release, and a release of a path nothing
-    //    can match is refused rather than written.
+    //    is an `mx.` path, because since GH #831 an accepted verdict IS the
+    //    release, and since GH #1552 the field form is for `mx.*` alone (a fact
+    //    about a person is an entry and is judged with `decide_entry`).
     let op = json!({"op": "propose", "source_ref": "mem:ep-1",
                     "entity_ref": "entity:alex",
-                    "field_path": "aieos.interests.favorites.music_genre",
-                    "value": "techno", "audience": "directory:example",
+                    "field_path": "mx.channel_personas",
+                    "value": {"telegram": {"formality_level": 0.9}},
+                    "audience": "directory:example",
                     "auto_accept": true});
     h.send(to(
         "/writer",
@@ -924,7 +843,7 @@ async fn a_directory_audience_is_never_auto_accepted() {
     );
 
     // An open proposal releases nothing: the directory is told nothing yet.
-    let ask = r#"{"audience":"directory:example","subject":"entity:alex","slots":["peer"]}"#;
+    let ask = r#"{"audience":"directory:example","subject":"entity:alex","channel":"telegram","slots":["peer","channel"]}"#;
     h.send(to("/asker", ask)).await;
     let answer = recv_route(&mut rx, "answer").await;
     assert!(
@@ -939,7 +858,8 @@ async fn a_directory_audience_is_never_auto_accepted() {
     //     the proposal waited for.
     let op = json!({"op": "decide_proposal", "id": pid.clone(), "status": "accepted",
                     "source_ref": "mem:ep-1", "entity_ref": "entity:alex",
-                    "field_path": "aieos.interests.favorites.music_genre", "value": "techno",
+                    "field_path": "mx.channel_personas",
+                    "value": {"telegram": {"formality_level": 0.9}},
                     "audience": "directory:example"});
     h.send(to(
         "/writer",
@@ -987,7 +907,7 @@ async fn a_directory_audience_is_never_auto_accepted() {
     assert_eq!(rows[0]["id"].as_str(), Some(disc_id.as_str()), "{rows}");
     assert_eq!(
         rows[0]["field_path"].as_str(),
-        Some("aieos.interests.favorites.music_genre"),
+        Some("mx.channel_personas"),
         "{rows}"
     );
     assert_eq!(
@@ -1004,7 +924,7 @@ async fn a_directory_audience_is_never_auto_accepted() {
     //     ... and at the reader: the same audience now gets the field, and only it.
     //     The field carries the SEEDED value, not the proposed one: the verdict
     //     releases the path and never applies `value` (OR-AG-2, `upsert_entity`
-    //     writes it) -- which is why the proposal says `techno` and the seed `jazz`.
+    //     writes it) -- which is why the proposal says 0.9 and the seed 0.2.
     h.send(to("/asker", ask)).await;
     let answer = recv_route(&mut rx, "answer").await;
     let system = body_of(&answer)
@@ -1012,10 +932,10 @@ async fn a_directory_audience_is_never_auto_accepted() {
         .cloned()
         .unwrap_or(Value::Null);
     assert_eq!(
-        system["peer"]["interests"],
-        json!({"favorites": {"music_genre": "jazz"}}),
+        system["channel"]["persona"],
+        json!({"formality_level": 0.2}),
         "the released field reaches the audience it was released to, with the record's \
-         value and not the proposed `techno`: {system}"
+         value and not the proposed 0.9: {system}"
     );
     assert!(
         system["peer"].get("names").is_none(),
@@ -1026,7 +946,7 @@ async fn a_directory_audience_is_never_auto_accepted() {
     //    which is R-AF-1 and stays R-AF-1.
     let op = json!({"op": "propose", "source_ref": "mem:ep-2",
                     "entity_ref": "entity:alex",
-                    "field_path": "aieos.interests.favorites.food",
+                    "field_path": "mx.favorites.food",
                     "value": "ramen", "audience": "member:alex",
                     "auto_accept": true});
     h.send(to(
@@ -1050,7 +970,7 @@ async fn a_directory_audience_is_never_auto_accepted() {
     // ... and an auto-accepted proposal is never a release (GH #831): the
     //     picture of the person grew, nobody was told anything.
     let sel = json!({"operation": "select", "table": "disclosure", "columns": ["id"],
-                     "where": {"field_path": "aieos.interests.favorites.food"},
+                     "where": {"field_path": "mx.favorites.food"},
                      "limit": 5});
     let rows = probe(&h, &mut rx, sel).await;
     assert_eq!(
@@ -1078,7 +998,6 @@ async fn the_peer_slot_carries_the_address_of_an_agent() {
     //    beside it, which is how the closed read is proved.
     let op = json!({"op": "upsert_entity", "kind": "agent",
                     "display_name": "Bo Vale", "owner_member": "member:alex",
-                    "aieos": valid_aieos("bbbb-2222", "Bo"),
                     "mx": {"peer": {"name": "south",
                                     "url": "http://127.0.0.1:7999/peer/",
                                     "note": "not an address"}}});
@@ -1149,9 +1068,9 @@ async fn the_brief_answers_a_disclosed_audience_and_a_stranger_gets_nothing() {
     build_tree(&td, &root);
     let (h, mut rx, _push_rx) = boot(&td).await;
 
-    // 1. The seeded agent asks about the seeded person. Its disclosure rows
-    //    name the names, the text style, the idiolect and a SUMMARY of the
-    //    favourites -- and nothing else.
+    // 1. The seeded agent asks about the seeded person. Since 4.0.0 (GH #1552)
+    //    its disclosure rows name the name entries and `mx.relations` -- and
+    //    nothing else: no channel persona, no other key of `mx`.
     h.send(to(
         "/asker",
         r#"{"audience":"agent:aiden","subject":"entity:alex","channel":"telegram"}"#,
@@ -1171,27 +1090,68 @@ async fn the_brief_answers_a_disclosed_audience_and_a_stranger_gets_nothing() {
         Some("Alex"),
         "the disclosed field arrived: {system}"
     );
-    assert_eq!(
-        system["channel"]["channel"].as_str(),
-        Some("telegram"),
-        "the channel slot carries the channel it was asked for: {system}"
+    assert!(
+        system["relationship"]["relations"].is_array(),
+        "mx.relations is disclosed to this audience: {system}"
     );
     assert!(
-        system["channel"]["text_style"].is_object(),
-        "linguistics.text_style is disclosed to this audience: {system}"
+        system.get("channel").is_none(),
+        "no row releases mx.channel_personas, so there is no channel slot: {system}"
     );
     let dump = meclaw_core::serde_json::to_string(&system).unwrap();
-    // The seeded document HAS these; no disclosure row names them, so they are
-    // absent. Not redacted, not summarised -- absent.
-    for undisclosed in ["INTP", "neutral good", "Example City", "1980-04-12"] {
+    // The seeded entity row HAS these; no disclosure row names them, so they
+    // are absent. Not redacted, not summarised -- absent.
+    for undisclosed in [
+        "formality_level",
+        "relations_summary",
+        "redaction_rules",
+        "trust_default",
+    ] {
         assert!(
             !dump.contains(undisclosed),
             "an undisclosed value reached the pack ({undisclosed}): {dump}"
         );
     }
-    assert!(
-        dump.contains("<summary of"),
-        "the `summarize` mode arrived as a summary rather than as the values: {dump}"
+
+    // 1b. The `summarize` mode on the new contract (GH #1552): the 4.0.0 seed
+    //     carries no such row, so the test writes one -- on
+    //     `mx.channel_personas.telegram`, a key of `mx`, since an entry class
+    //     is released by `share` alone. The same ask then reads the persona as
+    //     a SUMMARY: the keys it holds, not their values.
+    let op = json!({"op": "set_disclosure", "entity_id": "entity:alex",
+                    "audience": "agent:aiden",
+                    "field_path": "mx.channel_personas.telegram",
+                    "mode": "summarize"});
+    h.send(to(
+        "/writer",
+        &meclaw_core::serde_json::to_string(&op).unwrap(),
+    ))
+    .await;
+    let ack = turn_json(&recv_route(&mut rx, "ack").await);
+    assert_eq!(
+        ack["outcome"].as_str(),
+        Some("accepted"),
+        "the summarize release is written: {ack}"
+    );
+    h.send(to(
+        "/asker",
+        r#"{"audience":"agent:aiden","subject":"entity:alex","channel":"telegram"}"#,
+    ))
+    .await;
+    let answer = recv_route(&mut rx, "answer").await;
+    let system = body_of(&answer)
+        .get("system")
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(
+        system["channel"]["persona"].as_str(),
+        Some("<summary of 1 fields: formality_level>"),
+        "the `summarize` mode arrived as a summary rather than as the values: {system}"
+    );
+    assert_eq!(
+        system["channel"]["channel"].as_str(),
+        Some("telegram"),
+        "the channel slot carries the channel it was asked for: {system}"
     );
 
     // 2. The same subject, an audience nobody wrote a row for. Fail-closed

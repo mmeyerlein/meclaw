@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
@@ -26,7 +27,7 @@ import types
 import unittest
 from unittest import mock
 
-from scripts.pipeline import events, receipt, schedule
+from scripts.pipeline import events, hygiene, receipt, schedule
 from scripts.tests import kit_time, kit_tree, private_tree, store_isolation
 from scripts import gate_plan
 
@@ -840,6 +841,38 @@ class TestExecutorEvents(ExecutorCase):
         self.assertIsNotNone(v2["finished"])
         self.assertEqual(3, len(v2["stations"]))
         self.assertTrue((self.ws / "logs" / "a.log").exists())
+
+    def test_the_receipt_names_booked_and_started_width(self):
+        # d82 buchung (#1682), leser-testlast § 1: the width a station ran with was
+        # in no log and no receipt -- tests booked 12 or 24 threads and only
+        # `station_started.needs` said so. Every station now names its booked
+        # width and the width the executor started it with (threads, colony slots).
+        seen = self.root / "seen-%s.txt"
+        cmd = 'echo "$NEXTEST_TEST_THREADS $%s" > "%s"' % (executor.COLONY_SLOTS_ENV, seen)
+        sts = [station("wide", cmd % "wide", needs={"cpu": 6, "colony": 2}),
+               station("narrow", cmd % "narrow", after=["wide"])]
+        rc, evs = self.run_exec(self.dispatch(sts))  # no runner class: the Egon cap
+        self.assertEqual(0, rc, self.err_text)
+        v2 = json.loads((self.ws / "receipt.json").read_text())
+        width = {s["name"]: s.get("width") for s in v2["stations"]}
+        self.assertEqual({"booked": {"cpu": 6, "colony": 2}, "started": {"cpu": 4, "colony": 2}},
+                         width["wide"], "the Egon cap starts it narrower than booked")
+        self.assertEqual({"booked": {"cpu": 1, "colony": 0}, "started": {"cpu": 1, "colony": 0}},
+                         width["narrow"])
+        threads, slots = (self.root / "seen-wide.txt").read_text().split()
+        self.assertEqual(4, int(threads), "started is what the station ran with")
+        self.assertEqual(2, len(slots.split(",")))
+        rows = [dict(e, data=e["data"]) for e in evs]
+        self.assertEqual(width["wide"], {s["name"]: s.get("width") for s in
+                                         receipt.project(rows)["stations"]}["wide"],
+                         "the journal rebuilds the same width")
+        # a lane-class runner starts the booked width
+        shutil.rmtree(self.ws)
+        rc, evs = self.run_exec(self.dispatch(sts[:1], **{executor.RUNNER_CLASS_KEY: "lane"}))
+        self.assertEqual(0, rc, self.err_text)
+        v2 = json.loads((self.ws / "receipt.json").read_text())
+        self.assertEqual({"booked": {"cpu": 6, "colony": 2}, "started": {"cpu": 6, "colony": 2}},
+                         v2["stations"][0]["width"])
 
     def test_executor_cache_hit_skips_command_and_emits_event(self):
         mark = self.root / "ran"
@@ -2414,6 +2447,129 @@ class TestExecutorFailures(ExecutorCase):
         self.assertEqual([("disk", None, "aborted")],
                          [(f["kind"], f["value"], f["action"]) for f in fired])
 
+    def test_the_run_watcher_prunes_sessions(self):
+        # d82 platte (#1683, OR-d82.platte.3): the watcher of the real run is
+        # `_watch`, not `hygiene.Watcher` -- it leaves one incremental session per
+        # crate during the run too (build01 grew ~20 G an hour, OR-W3-7/-40).
+        inc = self.target / "debug" / "incremental" / "meclaw_core-1zz"
+        old, new = inc / "s-a1-ra1-svh1", inc / "s-a2-ra2-svh2"
+        for d in (old, new):
+            d.mkdir(parents=True)
+            (inc / (d.name.rsplit("-", 1)[0] + ".lock")).write_text("")
+        wait = 'while [ -e %s ]; do sleep 0.05; done' % shlex.quote(str(old))
+        with mock.patch.object(executor, "WATCH_PERIOD_S", 0.05):
+            d = self.dispatch([station("a", wait)],
+                              budget={"free_min_g": 0.001, "need_free_g": 0})
+            d["+lane_root"] = str(self.root)
+            rc, evs = self.run_guarded(d)
+        self.assertEqual(0, rc, self.err_text)
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+        swept = [e["data"] for e in evs if e["event"] == "workspace_changed"]
+        self.assertEqual([(str(self.target), 1)], [(c["path"], c["sessions"]) for c in swept])
+
+    def test_an_evicted_own_target_is_said_in_the_receipt(self):
+        # d82 platte (#1683): the guard's note `own-target-evicted` stayed in the gate's
+        # stderr -- 9 cold runs had no direct proof in any receipt (leser-kaltbau).
+        (self.target / ".hygiene-bytes").write_text(str(40 * 2 ** 30))
+        ctx = hygiene.Ctx(root=str(self.root), runner="lane-a", out=io.StringIO(),
+                          err=io.StringIO(), lock_path=str(self.root / "legacy.lock"),
+                          state_file=str(self.root / "state.json"),
+                          free_g=lambda p: 130.0 - (40 if self.target.exists() else 0))
+        n = hygiene.evict(ctx, need_g=35, reserve_g=60, own_tree=str(self.tree),
+                          own_target=str(self.target), own_last=35)
+        self.assertEqual(1, n)
+        self.target.mkdir()                             # the run builds anew, cold
+        rc, evs = self.run_guarded(self.dispatch([station("a")]))
+        self.assertEqual(0, rc, self.err_text)
+        checked = [e["data"] for e in evs if e["event"] == "hygiene_checked"][0]
+        said = checked["own_target_evicted"]
+        self.assertEqual((str(self.target), 40.0), (said["target"], said["g"]))
+        v2 = json.loads((self.ws / "receipt.json").read_text())
+        self.assertEqual(said, v2["own_target_evicted"])
+        # Said once: the next run on a warm target says nothing.
+        rc, evs = self.run_guarded(self.dispatch([station("a")]))
+        checked = [e["data"] for e in evs if e["event"] == "hygiene_checked"][-1]
+        self.assertNotIn("own_target_evicted", checked)
+
+    def test_the_receipt_names_unit_reuse(self):
+        # d82 platte (#1683), Auftrag 5: the runner of lab/satkit prints one
+        # `UNIT-REUSE` line per station (`unit_runner.reuse_counts` reads it);
+        # the station's `station_ended` and its receipt row carry what it saved.
+        seen = []
+
+        def counts(text):
+            seen.append(text)
+            return {"ran": 3, "cached": 5, "saved_s": 12.5}
+        line = "UNIT-REUSE ran=3 cached=5 saved=12.5s"
+        with mock.patch.object(executor.unit_runner, "reuse_counts", counts):
+            rc, evs = self.run_guarded(self.dispatch([station("a", "echo '%s'" % line),
+                                                      station("b")]))
+        self.assertEqual(0, rc, self.err_text)
+        self.assertEqual(1, len(seen))
+        self.assertIn(line, seen[0])
+        ended = {e["data"]["station"]: e["data"] for e in evs if e["event"] == "station_ended"}
+        self.assertEqual({"ran": 3, "cached": 5, "saved_s": 12.5}, ended["a"]["reuse"])
+        self.assertNotIn("reuse", ended["b"])
+        v2 = json.loads((self.ws / "receipt.json").read_text())
+        rows = {s["name"]: s for s in v2["stations"]}
+        self.assertEqual({"ran": 3, "cached": 5, "saved_s": 12.5}, rows["a"]["reuse"])
+        self.assertNotIn("reuse", rows["b"])
+
+    def test_the_session_prune_of_the_watcher_never_ends_the_watch(self):
+        # D82 close (#1712, lease review B M3): only OSError was caught -- any
+        # other exception ended the watch thread silently (no floor check after);
+        # a legacy run's lock and the local case were not asked as in `check`
+        hygiene = __import__("importlib").import_module(executor.__package__ + ".hygiene")
+        err = io.StringIO()
+        lane = types.SimpleNamespace(d={"+lane_root": self.ws.as_posix()}, target=str(self.ws / "t"),
+                                     runner="lane-x", run_id="r", err=err,
+                                     emit=lambda *a, **k: None)
+        with mock.patch.object(hygiene, "incremental_prune", side_effect=ValueError("bad event")), \
+                mock.patch.object(hygiene, "legacy_lock_held", return_value=False):
+            executor._Run._prune_sessions(lane)
+        self.assertIn("bad event", err.getvalue())
+        with mock.patch.object(hygiene, "incremental_prune") as prune, \
+                mock.patch.object(hygiene, "legacy_lock_held", return_value=True):
+            executor._Run._prune_sessions(lane)
+        prune.assert_not_called()
+        local = types.SimpleNamespace(d={}, target=str(self.ws / "t"), runner="local",
+                                      run_id="r", err=err, emit=lambda *a, **k: None)
+        with mock.patch.object(hygiene, "incremental_prune") as prune, \
+                mock.patch.object(hygiene, "legacy_lock_held", return_value=False):
+            executor._Run._prune_sessions(local)
+        prune.assert_not_called()
+
+    def test_a_station_log_is_read_once(self):
+        # D82 close (#1712, lease review B M9): `_log_text` read every log twice
+        # (reuse counts, then the unit store) -- the big one of `tests` too
+        reads = []
+        real = executor._Run._log_text
+        with mock.patch.object(executor._Run, "_log_text",
+                               staticmethod(lambda p: reads.append(p) or real(p))):
+            rc, _evs = self.run_guarded(self.dispatch([station("a")]))
+        self.assertEqual(0, rc, self.err_text)
+        self.assertEqual(1, len(reads), reads)
+
+    def test_a_satellite_station_end_stores_its_units(self):
+        # d82 platte (#1683), Auftrag 5: after a satellite station the executor
+        # hands its log to `register.reuse_after` (lab/satkit), which stores the
+        # GREEN units under the keys the log names (`UNIT-KEY`).
+        calls = []
+
+        def after(st, text, run, *a, **k):
+            calls.append((st["name"], text, run))
+            return 1
+        out = "UNIT-KEY u1 k1\nUNIT u1 1.0s GREEN tests=2 fail=0"
+        with mock.patch.object(executor.satellites, "reuse_after", after):
+            d = self.dispatch([station("a", "printf '%s\\n'" % out), station("b")])
+            rc, evs = self.run_guarded(d)
+        self.assertEqual(0, rc, self.err_text)
+        self.assertEqual(["a"], [c[0] for c in calls])
+        self.assertIn("UNIT-KEY u1 k1", calls[0][1])
+        self.assertIn("UNIT u1 1.0s GREEN tests=2 fail=0", calls[0][1])
+        self.assertEqual(d["run"], calls[0][2])
+
     def test_executor_receipt_without_pass_ended_is_never_green(self):
         # Review A M2: the receipt the lane writes after each station (and its
         # legacy v1 files) must not read GREEN before `pass_ended` -- W0a's
@@ -2732,11 +2888,12 @@ class TestExecutorFailures(ExecutorCase):
     def test_executor_overlaps_python_stations_and_clippy_beside_tests(self):
         # GR-ii: the plan's start values (build/tests cpu nproc, clippy nproc/2,
         # the rest 1) with the admission's overbooking: the small stations run
-        # beside build, clippy beside tests.
+        # beside build, clippy beside tests. d82 buchung (#1682): only stations
+        # declared light overbook the booking -- clippy and the python stations.
         stations = [station("build", "sleep 0.4", needs={"cpu": 8, "cargo": 1}),
                     station("tests", "sleep 0.8", after=["build"], needs={"cpu": 8}),
-                    station("clippy", "sleep 0.8", needs={"cpu": 4, "cargo": 1})]
-        stations += [station("py%d" % i, "sleep 0.1") for i in range(3)]
+                    dict(station("clippy", "sleep 0.8", needs={"cpu": 4, "cargo": 1}), light=True)]
+        stations += [dict(station("py%d" % i, "sleep 0.1"), light=True) for i in range(3)]
         d = self.dispatch(stations, capacity={"cpu": 8, "colony": 8, "browser_chromium": 1,
                                               "browser_webkit": 1, "export": 1, "cargo": 1},
                           **{"+cpu_overbook": schedule.CPU_OVERBOOK})
@@ -2749,6 +2906,26 @@ class TestExecutorFailures(ExecutorCase):
         self.assertLess(pos[("station_started", "clippy")], pos[("station_ended", "tests")],
                         "clippy waited behind tests")
         self.assertLess(pos[("station_started", "tests")], pos[("station_ended", "clippy")])
+
+
+    def test_light_stations_leave_the_booking_to_a_reserved_heavy_one(self):
+        # D82 close (#1712, lease review B M4): a light station's cpu is 0 in the
+        # reservations but full in the total (booking x overbook) -- two light
+        # ones filled the overbook beside A, and the heavy B reserved for A's
+        # end waited on them. A light station goes only into the overbook's room.
+        stations = [station("a", "sleep 0.3", needs={"cpu": 4}),
+                    station("b", "sleep 0.1", needs={"cpu": 8}, after=["a"]),
+                    dict(station("l1", "sleep 1.5", needs={"cpu": 4}), light=True),
+                    dict(station("l2", "sleep 1.5", needs={"cpu": 4}), light=True)]
+        d = self.dispatch(stations, capacity={"cpu": 8, "colony": 8, "browser_chromium": 1,
+                                              "browser_webkit": 1, "export": 1, "cargo": 1},
+                          **{"+cpu_overbook": 1.5})
+        rc, evs = self.run_guarded(d)
+        self.assertEqual(0, rc, self.err_text)
+        pos = {(e["event"], e["data"].get("station")): i for i, e in enumerate(evs)}
+        for light in ("l1", "l2"):
+            self.assertLess(pos[("station_started", "b")], pos[("station_ended", light)],
+                            "b waited behind %s" % light)
 
 
 class TestCrateIsolationRed(ExecutorCase):
@@ -3397,7 +3574,9 @@ class IsolationAndClippyLeaveTheCargoSlot(ExecutorCase):
         listed = subprocess.run(["bash", "-c", '. "$1" && echo "$MECLAW_AUX_TARGETS"', "x",
                                  str(lib)], capture_output=True, text=True,
                                 timeout=kit_time.HANG).stdout.split()
-        self.assertEqual(sorted(plan_mod.AUX_TARGETS.values()), sorted(listed))
+        # d82 vorlauf (#1689): unwrap-budget shares clippy's target -- the inventory
+        # lists directories, each once
+        self.assertEqual(sorted(set(plan_mod.AUX_TARGETS.values())), sorted(listed))
         # the lane hygiene knows the directory as layout, never as a stray target
         self.assertIn(executor.AUX_DIR, hygiene.LAYOUT_TARGET_DIRS)
         root = self.root / "laneroot"

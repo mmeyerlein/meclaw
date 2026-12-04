@@ -50,6 +50,8 @@ DEFAULT_MAX_TREES = 4
 DEFAULT_EXPORT_G = 40.0
 DEFAULT_LEGACY_LOCK = "/tmp/meclaw-w26-cargo.lock"
 LEFTOVER_AGE_S = 3600
+# d82 platte (#1683): beside an own target the guard evicted, for the run's receipt.
+EVICTED_SUFFIX = ".evicted.json"
 STRAY_FINDING_AGE_S = 24 * 3600
 # `coverage/{tree,target}`: the instrumented build of `lane_sync.sh coverage`
 # (W6 review I1) -- a warm target like a slot's, never a stray.
@@ -337,12 +339,20 @@ def _take_build_path_lock(target):
     holds `tree.lock` there from the push to its last step (lane.hold).
     O_NOFOLLOW (GH #1154): a symlinked lock is not taken and a dangling
     link's target is never created -- the slot counts as held."""
-    path = os.path.join(os.path.dirname(target.rstrip("/")), "tree.lock")
+    return _take_lock(os.path.join(os.path.dirname(target.rstrip("/")), "tree.lock"))
+
+
+def _take_lock(path):
+    """`flock -n` on `path`, kept: the fd, or None when it is held or cannot be
+    taken (fail closed). O_NOFOLLOW (GH #1154), and only a regular file counts:
+    flock on a directory succeeds and would read as free."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     except OSError:
         return None
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
@@ -854,6 +864,9 @@ def evict(ctx, dispatch=None, need_g=None, max_trees=None, own_tree=None,
     # strands cost a checkout, never a build -- they go first.
     if ctx.free_g(ctx.root) < want:
         n += len(wt_prune(ctx, keep_paths=s["own"]))
+    # ... then the trees of the runs without cargo: before any target (d82 platte).
+    if ctx.free_g(ctx.root) < want:
+        n += guest_prune(ctx, s)
     targets = warm_targets(ctx)
     warm = len(targets)
     main = os.path.join(ctx.root, "target")
@@ -918,7 +931,74 @@ def _evict_own_last(ctx, s, own_target, want, notes, cold_g):
         os.close(fd)
     _ws_changed(ctx, "target", own_target, "warm", "evicted", nbytes)
     notes.append("own-target-evicted %s %.1f G" % (_rel(ctx, own_target), nbytes / GIB))
+    _say_evicted(ctx, own_target, nbytes, free, want)
     return 1
+
+
+def _say_evicted(ctx, own_target, nbytes, free, want):
+    """d82 platte (#1683): the note above stayed in the guard's stderr, no receipt
+    named the 9 cold runs (leser-kaltbau). A marker beside the target hands it to
+    the run's executor, which says it once in its `hygiene_checked` and the receipt."""
+    if ctx.dry_run:
+        return
+    doc = {"target": own_target, "g": round(nbytes / GIB, 1), "free_g": round(free, 1),
+           "need_g": round(want, 1), "at": iso(ctx.clock())}
+    try:
+        with open(own_target + EVICTED_SUFFIX, "w") as fh:
+            json.dump(doc, fh, sort_keys=True)
+    except OSError as exc:
+        ctx.diag("own-target-evicted: no marker (%s)" % exc)
+
+
+# The worktrees of runs without cargo (`wt/<strand>`, lane_sync.sh layout): a
+# strand name may carry a slash, so a tree is a directory holding a `.git`
+# file, at most this deep under `wt/`.
+WT_TREE_DEPTH = 4
+
+
+def _wt_trees(base, depth=WT_TREE_DEPTH):
+    """Every worktree under `base` (a directory with a `.git` entry), sorted."""
+    out = []
+    for name in sorted(_listdir(base)):
+        p = os.path.join(base, name)
+        if not os.path.isdir(p) or os.path.islink(p):
+            continue
+        if os.path.exists(os.path.join(p, ".git")):
+            out.append(p)
+        elif depth > 1:
+            out.extend(_wt_trees(p, depth - 1))
+    return out
+
+
+def guest_prune(ctx, s):
+    """d82 platte (#1683, OR-W3-7/-40): the leftovers of the runs without cargo
+    -- the guests' worktrees `wt/<strand>` and the labs run in them -- before the
+    run's own warm target. 9 of 46 core runs built cold (300 to 400 s more),
+    mostly right after a soul2me run left the lane short (leser-kaltbau section 1);
+    a tree costs a checkout. Never one whose `<tree>.lock` is held (a pass runs
+    in it), never the run's own tree. The lane ref stays: the next pass of that
+    strand checks it out anew (lane_sync.sh push). The lock is taken, not
+    probed, and held over the walk and the removal (review B I1): a pass asking
+    meanwhile gets busy instead of losing its tree under a held lock. Returns the count."""
+    n = 0
+    for path in _wt_trees(os.path.join(ctx.root, "wt")):
+        if _is_own(path, s["own"]):
+            continue
+        fd = _take_lock(path + ".lock")
+        if fd is None:
+            continue
+        try:
+            nbytes = _sidecar_bytes(path)
+            if nbytes is None:
+                nbytes = tree_bytes(path)
+            _remove(ctx, path)
+            _ws_changed(ctx, "tree", path, "warm", "collected", nbytes, why="guest")
+        finally:
+            os.close(fd)
+        n += 1
+    if n and not ctx.dry_run and os.path.isdir(os.path.join(ctx.root, "meclaw.git")):
+        _bare_git(ctx, "worktree", "prune")
+    return n
 
 
 # --------------------------------------------------------------------------
@@ -965,30 +1045,68 @@ def wt_prune(ctx, done=(), merged_into="master", keep=(), keep_paths=()):
         path = os.path.join(ctx.root, "wt", name)
         if keep_paths and _is_own(path, keep_paths):
             continue
-        if lock_held(path + ".lock"):
-            continue
-        if name in (done or ()):
-            why = "closed"
-        elif name in refs and tip and _bare_git(
-                ctx, "rev-parse", "refs/heads/lane/" + name)[1].strip() != tip and _bare_git(
-                ctx, "merge-base", "--is-ancestor", "refs/heads/lane/" + name,
-                "refs/heads/" + merged_into)[0] == 0:
-            why = "merged"
-        else:
-            continue
         has_tree = os.path.isdir(path)
-        if not has_tree and name not in refs:
+        # D82 close (#1712, delta N1): only a tree that goes is locked -- a
+        # staying one held its lock over two git calls, and a gate's
+        # `lane.hold` (flock -n) ended ABORTED on it
+        if _wt_prune_why(ctx, name, has_tree, refs, done, tip, merged_into) is None:
             continue
-        nbytes = tree_bytes(path) if has_tree else 0
-        out.append({"name": name, "path": path, "bytes": nbytes, "why": why})
-        if has_tree:
-            _remove(ctx, path)
-            _ws_changed(ctx, "tree", path, "warm", "collected", nbytes, why=why)
-        if not ctx.dry_run and name in refs:
-            _bare_git(ctx, "update-ref", "-d", "refs/heads/lane/" + name)
+        lock = path + ".lock"
+        # A tree is removed under its own lock, taken -- not probed -- and held
+        # over the walk and the removal (the guest_prune gap, review B I1); a
+        # dry run and a ref without a tree only probe.
+        fd = None
+        made = False
+        if has_tree and not ctx.dry_run:
+            made = not os.path.lexists(lock)
+            fd = _take_lock(lock)
+            if fd is None:
+                continue
+        elif lock_held(lock):
+            continue
+        try:
+            row = _wt_prune_one(ctx, name, path, has_tree, refs, done, tip, merged_into)
+            if row is not None:
+                out.append(row)
+        finally:
+            if made:  # created only for this sweep: unlinked while still held
+                _remove(ctx, lock)
+            if fd is not None:
+                os.close(fd)
     if out and not ctx.dry_run:
         _bare_git(ctx, "worktree", "prune")
     return out
+
+
+def _wt_prune_why(ctx, name, has_tree, refs, done, tip, merged_into):
+    """Why the strand `name` goes ("closed", "merged"), or None when it stays."""
+    if name in (done or ()):
+        why = "closed"
+    elif name in refs and tip and _bare_git(
+            ctx, "rev-parse", "refs/heads/lane/" + name)[1].strip() != tip and _bare_git(
+            ctx, "merge-base", "--is-ancestor", "refs/heads/lane/" + name,
+            "refs/heads/" + merged_into)[0] == 0:
+        why = "merged"
+    else:
+        return None
+    if not has_tree and name not in refs:
+        return None
+    return why
+
+
+def _wt_prune_one(ctx, name, path, has_tree, refs, done, tip, merged_into):
+    """One strand of `wt_prune` under its lock: the row, or None when it stays
+    (asked again under the lock)."""
+    why = _wt_prune_why(ctx, name, has_tree, refs, done, tip, merged_into)
+    if why is None:
+        return None
+    nbytes = tree_bytes(path) if has_tree else 0
+    if has_tree:
+        _remove(ctx, path)
+        _ws_changed(ctx, "tree", path, "warm", "collected", nbytes, why=why)
+    if not ctx.dry_run and name in refs:
+        _bare_git(ctx, "update-ref", "-d", "refs/heads/lane/" + name)
+    return {"name": name, "path": path, "bytes": nbytes, "why": why}
 
 
 # --------------------------------------------------------------------------
@@ -1077,7 +1195,7 @@ def generations(ctx, target=None, keep_from=None, generation_g=None,
     size is <= generation_g * quota_factor (generation_g defaults to the
     kept set's size). Returns [{target, evicted_g, groups, bytes}].
     """
-    targets = [target] if target else warm_targets(ctx)
+    targets = [target] if target else warm_targets(ctx) + aux_targets(ctx)
     results = []
     for t in targets:
         t = os.path.abspath(t)
@@ -1120,6 +1238,86 @@ def generations(ctx, target=None, keep_from=None, generation_g=None,
                         "bytes": total - freed,
                         "generation_g": _g(gen)})
     return results
+
+
+# d82 platte (#1683, OR-W3-7/-40): rustc writes one session directory per
+# compile, `debug/incremental/<crate>-<hash>/s-<ts>-<rand>-<svh|working>` next
+# to its lock file `s-<ts>-<rand>.lock` (<ts> base36, the newer the larger).
+# `generations` never matched these names, so the old sessions stayed: build01
+# grew about 20 G an hour (OR-W3-7) until the reserve aborted the gate.
+SESSION_DIR_RE = re.compile(r"^s-(?P<ts>[0-9a-z]+)-(?P<rand>[0-9a-z]+)-(?P<tail>[0-9a-z]+)$")
+SESSION_LOCK_RE = re.compile(r"^s-(?P<ts>[0-9a-z]+)-(?P<rand>[0-9a-z]+)\.lock$")
+
+
+def aux_targets(ctx):
+    """The persistent targets under `<root>/aux/` (clippy, crate-isolation)."""
+    base = os.path.join(ctx.root, AUX_DIR)
+    return [p for p in (os.path.join(base, n) for n in sorted(_listdir(base)))
+            if os.path.isdir(p) and not os.path.islink(p)]
+
+
+def _session_lock_held(path):
+    """True when a compile holds the session's lock. rustc takes it with
+    flock on Linux (rustc_data_structures flock/linux.rs), and flock and POSIX
+    record locks do not see each other there, so the probe is a flock too
+    (review B M1). Fails closed."""
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def incremental_prune(ctx, targets=None):
+    """Keep only the newest finalized incremental session per crate directory.
+
+    Runs before every gate start (`check`) and in the watchdog, not only at
+    the reserve. Kept besides the newest: a session still in work (`-working`)
+    and one whose lock a compile holds. Returns the sessions removed; one
+    `workspace_changed` (warm -> warm, `sessions`) per target that lost some.
+    """
+    n_all = 0
+    for t in (targets if targets is not None else warm_targets(ctx) + aux_targets(ctx)):
+        t = os.path.abspath(t)
+        if not _generation_target_allowed(ctx, t):
+            continue
+        inc = os.path.join(t, "debug", "incremental")
+        freed, n = 0, 0
+        for crate in sorted(_listdir(inc)):
+            cdir = os.path.join(inc, crate)
+            if not os.path.isdir(cdir) or os.path.islink(cdir):
+                continue
+            names = _listdir(cdir)
+            done = []
+            for name in names:
+                m = SESSION_DIR_RE.match(name)
+                if m and m.group("tail") != "working" and os.path.isdir(os.path.join(cdir, name)):
+                    done.append((int(m.group("ts"), 36), m.group("ts"), m.group("rand"), name))
+            for _n, ts, rand, name in sorted(done)[:-1]:
+                lock = os.path.join(cdir, "s-%s-%s.lock" % (ts, rand))
+                if _session_lock_held(lock):
+                    continue
+                path = os.path.join(cdir, name)
+                nbytes = tree_bytes(path)
+                _remove(ctx, path)
+                _remove(ctx, lock)
+                freed += nbytes
+                n += 1
+        if n:
+            _ws_changed(ctx, "target", t, "warm", "warm", None,
+                        evicted_g=_g(freed), sessions=n)
+        n_all += n
+    return n_all
 
 
 def _generation_target_allowed(ctx, t):
@@ -1270,6 +1468,8 @@ def check(ctx, dispatch=None, reserve_g=None, expected_g=None, own_tree=None,
     # Expired benches.
     if not legacy:
         changes += collect_expired_benches(ctx)
+        # Old incremental sessions, at every gate start (d82 platte, #1683).
+        changes += incremental_prune(ctx)
 
     # Space.
     free = ctx.free_g(ctx.root)
@@ -1394,6 +1594,10 @@ class Watcher(threading.Thread):
         if self.fired:
             return self.fired
         now = self.ctx.clock()
+        # During the run too: a finalized compile leaves its predecessor behind
+        # (d82 platte, #1683) -- swept before the disk is judged.
+        if not legacy_lock_held(self.ctx):
+            incremental_prune(self.ctx)
         free = self.ctx.free_g(self.ctx.root)
         if free < self.reserve_g:
             return self._fire("disk", round(free, 2), self.reserve_g)

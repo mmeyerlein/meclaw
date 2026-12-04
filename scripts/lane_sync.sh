@@ -5,8 +5,8 @@
 #     scripts/lane_sync.sh digest                         the overlay hash of this tree
 #     scripts/lane_sync.sh push <ssh-target> <strand>     commit + overlay onto the host, prints `<rev> <hash> <browser>`
 #     scripts/lane_sync.sh fetch <ssh-target> <strand> <dir>
-#     scripts/lane_sync.sh check <ssh-target> <strand> [cargo check args]
-#                                                         (the cargo check of `strand.sh pre`, W4)
+#     scripts/lane_sync.sh clippy <ssh-target> <strand> [cargo clippy args]
+#                                                         (the lint of `strand.sh pre`, the gate station's switches, in aux/clippy)
 #     scripts/lane_sync.sh coverage <ssh-target> <strand> <deadline-s>   the instrumented run in `coverage/{tree,target}` (W6)
 #     scripts/lane_sync.sh test <ssh-target> <strand> <filterset> [nextest args]
 #                                                         (golden switches: see `cmd_test`)
@@ -361,7 +361,7 @@ target_path() {
 #                                engine) into a red test; measured without it
 #                                on build03, a driver SKIP graded GREEN
 #   MECLAW_TESTING_RULES_RULING  testing_bans (the owner ruling's register id)
-# The ONE list of the kit: `lane_env` here (`strand.sh test`, `pre`'s check,
+# The ONE list of the kit: `lane_env` here (`strand.sh test`, `pre`'s lint,
 # the gate's lane environment through `lane.env_for`), and on the Python side
 # `pipeline/lane.py verdict_env()` reads it from this line (flake_triage's
 # Python class, `measure`) and the coverage run. Keep it on one line.
@@ -1384,35 +1384,34 @@ cmd_test() {
     return "$rc"
 }
 
-# `check`: the `cargo check` of `strand.sh pre` (W4, GH #1118), in the build
-# path the push just checked out -- the same `build_path`/`target_path`, the
+# `clippy`: the lint of the gate station clippy on the lane (d82 platte), in
+# the build path the push just checked out -- the same `build_path`, the
 # floor and the lane's environment (`lane_env strand`: width, incremental,
 # sccache, linker) as a gate run, never paths of its own (review I2). The
-# check has no tier, so the host runs the ghost-binary guard of
-# `scripts/cargo-target.sh` in front of cargo: the shared target is synced
-# for this tree and `.gate-tree` names the build path BEFORE cargo fills it,
-# the order `scripts/test-tier.sh` keeps. A class `egon` lane is refused like
-# a gate (`MECLAW_LANE_EGON_GATE_OK` overrides). The lane hygiene runs
-# first, then the floor, as in `run` (W2): the check protects the run's own
-# target and exits 6 when the host has no room; the sweep after (`collect`)
-# stays with the gate. The library is sourced fail-closed like every kit
-# source (`|| exit 2`; test_lane_engstelle KitShellClass reads this string
-# too): a tree without it stops before cargo.
+# switches are the caller's words, unchanged: the caller asks the gate's own
+# plan for the station clippy's argv (`gate_plan.plan`), so this verb holds
+# no copy of them. Cargo writes into the lane's clippy target
+# `<lane root>/aux/clippy` (`meclaw_aux_target_dir` of
+# `scripts/cargo-target.sh`, GH #1419) -- the target the gate station fills,
+# so the lint warms it and never touches the shared target or its
+# `.gate-tree`. The caller reserves what the gate books for an aux target
+# (`MECLAW_LANE_EXPECTED_G` = `schedule.AUX_EXPECTED_G`). A class `egon`
+# lane is refused like a gate (`MECLAW_LANE_EGON_GATE_OK` overrides). The
+# lane hygiene runs first, then the floor, as in `run` (W2). The library is
+# sourced fail-closed like every kit source (`|| exit 2`; test_lane_engstelle
+# KitShellClass reads this string too). Its one argument is the lane root.
 # shellcheck disable=SC2016
-CHECK_ON_HOST='root=$PWD && { . "$root/scripts/cargo-target.sh" || exit 2; } && rev=$(git rev-parse HEAD) &&
-dirty=$(meclaw_dirty_files "$root") &&
-note=$(meclaw_tree_sync "$root" "$CARGO_TARGET_DIR" "$rev" "$dirty") &&
-{ [ -z "$note" ] || echo "=== tree-sync: $note"; } &&
-meclaw_write_stamp "$root" "$CARGO_TARGET_DIR" "$rev" "$dirty"'
+CLIPPY_ON_HOST='{ . "$PWD/scripts/cargo-target.sh" || exit 2; } &&
+CARGO_TARGET_DIR=$(meclaw_aux_target_dir "$CARGO_TARGET_DIR" clippy "$1") && export CARGO_TARGET_DIR'
 
-cmd_check() {
+cmd_clippy() {
     local target="$1" strand="$2"; shift 2
     local wt tdir args="" a envs
     wt=$(build_path "$strand") || exit 5
     tdir=$(target_path) || exit 5
     local_needs_egon "$target"
     if [ "$(lane_class)" = egon ] && [ -z "${MECLAW_LANE_EGON_GATE_OK:-}" ]; then
-        echo "lane_sync: a class egon lane runs 'test' only -- no check there" \
+        echo "lane_sync: a class egon lane runs 'test' only -- no clippy there" \
              "(MECLAW_LANE_EGON_GATE_OK=<reason> overrides)" >&2
         exit 2
     fi
@@ -1421,7 +1420,7 @@ cmd_check() {
     envs=$(lane_env strand) || exit $?
     for a in "$@"; do args+=" $(q "$a")"; done
     remote_long "$target" \
-        "export PATH=\"\$HOME/.cargo/bin:\$HOME/.local/bin:\$PATH\" && cd $(q "$wt") && export CARGO_TARGET_DIR=$(q "$tdir") && bash -c $(q "$CHECK_ON_HOST && exec env ${envs}nice -n 19 ionice -c3 cargo check$args")"
+        "export PATH=\"\$HOME/.cargo/bin:\$HOME/.local/bin:\$PATH\" && cd $(q "$wt") && export CARGO_TARGET_DIR=$(q "$tdir") && bash -c $(q "$CLIPPY_ON_HOST && exec env ${envs}nice -n 19 ionice -c3 cargo clippy$args") clippy $(q "$ROOT")"
 }
 
 # The identity of a machine: `/etc/machine-id`, then the host name, each on a
@@ -1913,10 +1912,10 @@ strand_name_ok() {   # <strand>
     fi
 }
 
-[ $# -ge 1 ] || die "expected files|digest|push|hold|check|coverage|test|fetch|status|fingerprint|browsers|env|hygiene|paths|guard|checked"
+[ $# -ge 1 ] || die "expected files|digest|push|hold|clippy|coverage|test|fetch|status|fingerprint|browsers|env|hygiene|paths|guard|checked"
 sub="$1"; shift
 case "$sub" in
-    push|hold|check|coverage|test|fetch|guard) [ $# -lt 2 ] || strand_name_ok "$2" ;;
+    push|hold|clippy|coverage|test|fetch|guard) [ $# -lt 2 ] || strand_name_ok "$2" ;;
     paths) [ $# -lt 1 ] || strand_name_ok "$1" ;;
 esac
 case "$sub" in
@@ -1926,7 +1925,7 @@ case "$sub" in
             digest_list | bash -c "$DIGEST" ;;
     push)   [ $# -eq 2 ] || die "push <ssh-target> <strand>"; cmd_push "$@" ;;
     hold)   [ $# -eq 2 ] || die "hold <ssh-target> <strand>"; cmd_hold "$@" ;;
-    check)  [ $# -ge 2 ] || die "check <ssh-target> <strand> [cargo check args]"; cmd_check "$@" ;;
+    clippy) [ $# -ge 2 ] || die "clippy <ssh-target> <strand> [cargo clippy args]"; cmd_clippy "$@" ;;
     coverage) { [ $# -ge 3 ] && [ $# -le 6 ]; } || die "coverage <ssh-target> <strand> <deadline-s> [<out-dir> [full [<sha>]|browser]]"
               cmd_coverage "$@" ;;
     test)   [ $# -ge 3 ] || die "test <ssh-target> <strand> <filterset> [nextest args]"; cmd_test "$@" ;;

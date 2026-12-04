@@ -177,12 +177,13 @@ fn figure_is_three_children_and_refs_simple_agent() {
     assert_eq!(tpl["name"], "figure");
     // The merge point numbers the version (a memory-hive fix moves figure's
     // third digit); the lock is the line, not a literal of one release. The
-    // move onto `simple-agent@2` is the break to line 2 (GH #1311): a branch
-    // carries 1.x until the merge point numbers it 2.0.0.
+    // move onto `simple-agent@2` was the break to line 2 (GH #1311); the move
+    // onto `simple-agent@3` (affinity 4, identity entries, #1713) is the break
+    // to line 3: a branch carries 2.x until the merge point numbers it 3.0.0.
     let version = tpl["version"].as_str().expect("version");
     let parts: Vec<&str> = version.split('.').collect();
     assert_eq!(parts.len(), 3, "{version}");
-    assert!(parts[0] == "1" || parts[0] == "2", "{version}");
+    assert!(parts[0] == "2" || parts[0] == "3", "{version}");
     assert!(parts.iter().all(|p| p.parse::<u32>().is_ok()), "{version}");
     let mut children = BTreeSet::new();
     for entry in std::fs::read_dir(repo("templates/figure")).expect("readable") {
@@ -203,9 +204,16 @@ fn figure_is_three_children_and_refs_simple_agent() {
     );
     let agent = figure("simple-agent/config.json");
     assert_eq!(agent["cell"]["type"], "ref", "the agent is referenced");
+    // The number is the living simple-agent's: the merge gives the major
+    // (kind break) and the cascade raises this pin with it.
+    let living = read_json(&repo("templates/simple-agent/template.json"))["version"]
+        .as_str()
+        .expect("a version")
+        .to_string();
     assert_eq!(
-        agent["cell"]["template"], "simple-agent@2.4.9",
-        "the agent is the colony's simple-agent@2, never a copy and never the frozen v1"
+        agent["cell"]["template"].as_str(),
+        Some(format!("simple-agent@{living}").as_str()),
+        "the agent is the colony's living simple-agent, never a copy and never the frozen v1"
     );
     // GH #1276: `world` caches its queue, open turn and call book
     // (resident); `phone` keeps nothing between messages (warm).
@@ -1010,7 +1018,7 @@ fn docked_lanes(
 /// R-SA-13: the figure holds no grant and no access, and its agent has none
 /// either -- the colony's access serves every key. Nothing under the figure
 /// names a grant, seeds one or carries a vault, and the agent it references
-/// is simple-agent@2, which has no `access` child (A1).
+/// is simple-agent@3, which has no `access` child (A1).
 #[test]
 fn figure2_has_no_grant_and_no_access() {
     if !shipped() {
@@ -1043,13 +1051,18 @@ fn figure2_has_no_grant_and_no_access() {
             "{cell}: the figure's ref sets no key and no grant"
         );
     }
-    // The template the ref resolves to: a 2.x ref names the living
+    // The template the ref resolves to: a 3.x ref names the living
     // directory (the frozen 1.x line is its own directory and is refused
     // here). A literal path: the export audit resolves every template a
     // test reads (R2b), a path built from the ref it cannot.
     let reference = agent["cell"]["template"].as_str().expect("a ref");
-    assert!(
-        reference.starts_with("simple-agent@2."),
+    let living = read_json(&repo("templates/simple-agent/template.json"))["version"]
+        .as_str()
+        .expect("a version")
+        .to_string();
+    assert_eq!(
+        reference,
+        format!("simple-agent@{living}"),
         "the figure refs the agent of a colony: {reference}"
     );
     let sa = repo("templates/simple-agent");
@@ -1142,7 +1155,8 @@ fn figure2_names_no_own_tool_family() {
 /// F3, figure -> member: no turn of the figure names a counterpart, so the
 /// agent's collector never asks the colony's affinity for a brief about the
 /// member; and the figure's ref leaves the enrolment's disclosures at the
-/// default (the figure's own AIeOS to the figure itself).
+/// default (the figure's own `entry:name` and `entry:core` to the figure
+/// itself).
 #[test]
 fn figure2_never_reads_the_member_entry() {
     if !shipped() {

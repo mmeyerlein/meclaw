@@ -341,29 +341,80 @@ fn store_answer(error_code: Option<&str>) -> Message {
         .build()
 }
 
+/// The store's answer to a READ the gate made: `hop.operation` `select`, the
+/// rows as the one turn's text, and the lane that asked carried back on the
+/// context (`aff_phase`, `aff_carry`), the way the edge from the store
+/// promotes them (GH #1552).
+fn read_answer(phase: &str, carry: Value, rows: Value) -> Message {
+    let mut hop = Map::new();
+    hop.insert("operation".into(), json!("select"));
+    let mut ctx = Map::new();
+    ctx.insert("aff_phase".into(), json!(phase));
+    ctx.insert("aff_carry".into(), json!(carry.to_string()));
+    MessageBuilder::new(Path::new("/sink"))
+        .hop(hop)
+        .context(ctx)
+        .body(Body::Inline(json!({"messages": [{
+            "origin": "tool", "type": "tool_result", "id": "", "text": rows.to_string(),
+        }]})))
+        .reply_to(Path::new("/drain"))
+        .build()
+}
+
+/// The store's answer to the writes of an act (GH #1728): one message for all
+/// of them, on the lane's phase `commit` and its carry; `refused` counts the
+/// writes the store refused (`hop.bundle_errors`).
+fn commit_answer(carry: Value, refused: u64) -> Message {
+    let mut hop = Map::new();
+    hop.insert("operation".into(), json!("bundle"));
+    hop.insert("bundle_errors".into(), json!(refused));
+    let mut ctx = Map::new();
+    ctx.insert("aff_phase".into(), json!("commit"));
+    ctx.insert("aff_carry".into(), json!(carry.to_string()));
+    MessageBuilder::new(Path::new("/sink"))
+        .hop(hop)
+        .context(ctx)
+        .body(Body::Inline(json!({"messages": []})))
+        .reply_to(Path::new("/drain"))
+        .build()
+}
+
 /// A stream that crosses every branch shape of the gate — accepted writes, a
 /// refusal, a silent echo that leaves through `sys.exit(0)`, a store error,
 /// unparsable arguments — and how many emissions it produces in total.
 fn gate_stream() -> (Vec<Message>, usize) {
-    let aieos = json!({
-        "standard": {"protocol": "AIEOS", "version": "1.1.0"},
-        "metadata": {"instance_id": "i-1"},
-        "identity": {"names": {"first": "Ada"}}
-    });
+    // GH #1553: the entity row holds no document; what is known about the
+    // person is entries (affinity 4.0.0).
+    // The lane of a `set_trust` whose write went to the store (GH #1728).
+    let trust_landed = json!({"op": "set_trust", "call_id": "c3", "actor": "member:alex",
+        "origin_round": "", "round_raw": "",
+        "done": {"extra": {"id": "trust:1"}, "subject": "trust:1",
+                 "detail": {"op": "set_trust"}, "notes": [], "pushes": true}});
     let stream = vec![
-        // 2 store ops + audit + ack + the push nudge (GH #1096)
+        // the read of the entity's newest row: `upsert_entity` reads before it
+        // writes since GH #1552 (the owner comes from that row)
         proposal(
-            json!({"op": "upsert_entity", "kind": "person", "display_name": "Ada", "aieos": aieos}),
+            json!({"op": "upsert_entity", "kind": "person", "display_name": "Ada",
+                   "mx": {"locale": "de-DE"}}),
         ),
-        // audit + ack (refused)
-        proposal(
-            json!({"op": "upsert_entity", "kind": "person", "display_name": "Ada", "aieos": {"bogus": 1}}),
+        // the store answers that read with no row: its two writes in one store
+        // message (GH #1728)
+        read_answer(
+            "entity",
+            json!({"op": "upsert_entity",
+                   "a": {"op": "upsert_entity", "kind": "person", "display_name": "Ada",
+                         "mx": {"locale": "de-DE"}},
+                   "call_id": "c1", "actor": "member:alex", "origin_round": "",
+                   "round_raw": "", "eid": "entity:ada"}),
+            json!([]),
         ),
+        // audit + ack (refused: `kind_unknown`)
+        proposal(json!({"op": "upsert_entity", "kind": "robot", "display_name": "Ada"})),
         // nothing: the echo of a write that worked
         store_answer(None),
         // one error
         store_answer(Some("query_failed")),
-        // 1 store op + audit + ack + the push nudge (GH #1096)
+        // its write in one store message (GH #1728)
         proposal(
             json!({"op": "set_trust", "entity_id": "entity:1", "audience": "*", "level": "known"}),
         ),
@@ -381,13 +432,18 @@ fn gate_stream() -> (Vec<Message>, usize) {
         },
         // audit + ack (refused: no subscriber on the edge)
         proposal(json!({"op": "subscribe", "subject": "entity:1"})),
-        // 1 store op + audit + ack + the push nudge (GH #1096)
+        // its write in one store message (GH #1728)
         proposal(
             json!({"op": "propose", "source_ref": "turn:1", "entity_ref": "entity:1",
-                        "field_path": "aieos.identity", "audience": "agent:x"}),
+                        "field_path": "mx.locale", "audience": "agent:x"}),
         ),
+        // the store took the writes of an act: audit + ack + the push nudge
+        // (GH #1096)
+        commit_answer(trust_landed.clone(), 0),
+        // the store refused one of them: audit + ack (refused) + one error
+        commit_answer(trust_landed, 1),
     ];
-    (stream, 5 + 2 + 1 + 4 + 2 + 2 + 4)
+    (stream, 1 + 1 + 2 + 1 + 1 + 2 + 2 + 1 + 3 + 3)
 }
 
 /// One emission with everything random (ids, timestamps) taken out: the lane,

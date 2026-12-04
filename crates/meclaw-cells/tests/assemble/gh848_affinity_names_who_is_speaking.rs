@@ -119,7 +119,9 @@ fn store_reply(asked: &Value, rows: Value) -> Value {
     })
 }
 
-/// A store holding `entities` and `disclosure` rows, answering the brief's reads.
+/// A store holding `entities` and `disclosure` rows, answering the brief's reads
+/// -- the `entries` read included, whose name entries it derives from each
+/// record's display name.
 struct Store {
     entities: Vec<Value>,
     disclosure: Vec<Value>,
@@ -154,6 +156,38 @@ impl Store {
                         .collect(),
                 )
             }
+            // The name entries of a record: its display name, first and last
+            // part, said in front of everybody (`audience_set ["*"]`) -- the
+            // disclosure row on `entry:name` (or `*`) decides who reads them.
+            ("select", "entries") => {
+                let want = wher["entity_ref"].as_str();
+                let classes = wher["class"]["in"].as_array().cloned().unwrap_or_default();
+                let mut rows = Vec::new();
+                if classes.contains(&json!("name")) {
+                    for e in self.entities.iter().filter(|e| {
+                        want.is_none_or(|w| e["entity_id"] == w) && e["status"] == "active"
+                    }) {
+                        let shown = e["display_name"].as_str().unwrap_or_default();
+                        let (first, last) = shown.split_once(' ').unwrap_or((shown, ""));
+                        for (part, text) in [("first", first), ("last", last)] {
+                            if text.is_empty() {
+                                continue;
+                            }
+                            rows.push(json!({
+                                "id": format!("en-{part}-{}", e["entity_id"].as_str().unwrap()),
+                                "entity_ref": e["entity_id"], "class": "name",
+                                "value": json!({"part": part, "text": text}).to_string(),
+                                "origin": "said", "status": "valid",
+                                "audience_set": json!(["*"]).to_string(),
+                                "release": "companion", "purpose": "[]",
+                                "supersedes": "", "superseded_by": "",
+                                "valid_from": "", "valid_until": "", "expires_at": "",
+                                "recorded_at": "2026-09-25T00:00:00Z"}));
+                        }
+                    }
+                }
+                Value::Array(rows)
+            }
             ("select", "trust") => json!([]),
             ("select", "disclosure") => Value::Array(self.disclosure.clone()),
             ("traverse", _) => json!([]),
@@ -184,7 +218,6 @@ fn walk(first: Value, store: &Store) -> (Vec<Value>, Value) {
 
 fn entity(id: &str, name: &str) -> Value {
     json!({"entity_id": id, "kind": "person", "display_name": name, "status": "active",
-           "aieos": json!({"identity": {"names": {"first": name}}}).to_string(),
            "mx": "{}"})
 }
 

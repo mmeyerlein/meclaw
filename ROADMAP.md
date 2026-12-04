@@ -101,6 +101,12 @@ worked examples listed in [`templates/README.md`](templates/README.md), where
 One line per release. Details in [CHANGELOG.md](CHANGELOG.md) and the
 [GitHub releases](https://github.com/mmeyerlein/meclaw/releases).
 
+- v0.92.0: 0.92.0 keeps what a colony knows about a person as one entry per fact, with a judge on the way in.
+  affinity 4.0.0 replaces the person document with entries that carry their class, origin, consent, validity and a
+  reference to the turn or the episode they were said in; only the judge decides a proposal, and the porter imports
+  a 3.x export. simple-agent and the builder's recipe enrol an agent with entries, and a member keeps the record's
+  entry lanes inside unless they are stamped for its rim. talky drops its second judge and its screen judge: the
+  decider's one call chooses the screen form.
 - v0.91.0: 0.91.0 gives the curator the memory and the code mode.
 - v0.90.3: 0.90.3 starts every greeted call as a new conversation, and the curator now tells it how the last one
   ended.

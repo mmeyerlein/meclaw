@@ -380,12 +380,14 @@ def edges(name):
     # GH #1314 -- `in_conversations` (GH #1309) stands last among the doors;
     # the route stamp, the three conversation events and `conversations`
     # follow `stats` among the exits, in the order the recipe draws them.
+    # GH #1552 -- the three entry lanes of the affinity record close the exits.
     inbound = ["in_turn", "in_recall", "in_brief", "in_propose",
                "in_build_result", "in_export", "in_conversations"]
     outbound = ["answer", "bundle", "ack", "reject", "error", "write",
                 "turn_write", "build", "close_report", "export_done",
                 "dump", "stats", "stamp", "opened", "closed",
-                "inner_silent", "conversations"]
+                "inner_silent", "conversations", "entry_proposed",
+                "entry_changed", "entries_result"]
     # The doors carry the member's own name as well (GH #478). `Edge.to` is a
     # static path, so a container with two members needs two addresses -- and
     # the guard is PERMISSIVE, because nothing promotes `context.member` today:

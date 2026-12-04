@@ -1,4 +1,4 @@
-# `presenter@2.1.2`
+# `presenter@2.1.3`
 
 When the decider is sure that something on the screen helps with what was just said,
 something is shown. Every turn with text becomes **one** call to a fast decider over the
@@ -235,8 +235,9 @@ other endpoint is refused (`model_refused`) and the registry records the refusal
 With `verdict_source: stamp` the talky has judged the turn already, and the presenter asks
 nobody. Its stamp arrives on `in_verdict` -- the parent's edge restamps the talky's
 `stamp` exit -- as `{stamp: {turn_id, audience_set, screen: {topic, confidence, lead,
-further}, screen_form}}`; with a screen judge the form comes as a second stamp of the same
-`turn_id` with `screen_form` alone. The verdict is read like the decider's: an unknown topic
+further}, screen_form}}`; the form comes only from the decider's stamp, as its product
+choice `screen_form` (talky has no screen judge since GH #1719). The verdict is read like the
+decider's: an unknown topic
 or candidate is no choice, `confidence` counts against the topic's threshold, and `further`
 stands beside the lead when that confidence reaches `also_threshold`. A turn the stamp never
 reaches ends at `budget_ms` as `timeout`; a stamp without `screen` (a `clarify` turn) opens

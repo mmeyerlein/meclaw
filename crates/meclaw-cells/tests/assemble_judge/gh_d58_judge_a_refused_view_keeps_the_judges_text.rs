@@ -20,8 +20,8 @@
 //! on the lane `in_view_ask` without a round; the later ones on a ledger
 //! answer of the phase `view-rows`, as the store hands it back with the
 //! phase promoted into the context), and its answer goes on `in_view` to
-//! `talky/route` (`judge_context` "1") and `talky/screen_judge`
-//! (`enabled` "1"). `TODAY_*` are what the route and the screen judge of
+//! `talky/route` (`judge_context` "1"; the screen judge left with w4 #1719,
+//! its text no longer has a reader). `TODAY_*` are what the route and the screen judge of
 //! master before the strand (abbbd811) sent with the answer the history of
 //! master gave in the same place (computed by running both scripts of that
 //! commit; the questions are the route's without a screen question). GH #1556
@@ -49,18 +49,10 @@ use history_view::{the_view, view_params};
 use serde_json::{Value, json};
 
 const ROUTE: &str = "templates/talky/route/config.json";
-const SCREEN_JUDGE: &str = "templates/talky/screen_judge/config.json";
 const TEXT: &str = "How is the weather tomorrow?";
-
-/// The door's refusal: the former turns ask gave no package, the turn went alone.
-const TODAY_DOOR: &str = "How is the weather tomorrow?";
 
 /// The route's text of the door's refusal since GH #1556: the turn under its label.
 const ROUTE_DOOR: &str = "The request now:\nHow is the weather tomorrow?";
-
-/// A refusal or a degraded read after the first ledger round: the package of
-/// now and place alone.
-const TODAY_LATER: &str = "On the screen right now:\n- nothing\n\nNow: Friday, 2026-10-30T02:00:00+01:00 (Europe/Berlin)\n\nPlace: Berlin\n\nThe request now:\nHow is the weather tomorrow?";
 
 /// The route's text of the same since GH #1556: now and place, no screen line.
 const ROUTE_LATER: &str = "Now: Friday, 2026-10-30T02:00:00+01:00 (Europe/Berlin)\n\nPlace: Berlin\n\nThe request now:\nHow is the weather tomorrow?";
@@ -144,20 +136,14 @@ fn on<'a>(out: &'a [Value], route: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {route} in {out:?}"))
 }
 
-/// What the route sends to `decide` and the screen judge to `screen_model`.
-fn judged(view: &Msg) -> (String, Value, String) {
+/// What the route sends to `decide`.
+fn judged(view: &Msg) -> (String, Value) {
     let knobs = [("judge_context", json!("1")), ("context_turns", json!(2))];
     let out = run_cell(ROUTE, &knobs, back(view)).0;
     let decide = on(&out, "decide")["decide"].clone();
-    let sj = run_cell(SCREEN_JUDGE, &[("enabled", json!("1"))], back(view)).0;
-    let screen = on(&sj, "screen_model")["messages"][0]["text"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
     (
         decide["state"].as_str().unwrap_or("").to_string(),
         decide["questions"].clone(),
-        screen,
     )
 }
 
@@ -172,16 +158,12 @@ fn gh_d58_judge_a_refused_view_keeps_the_judges_text() {
         Some(&json!("no_round")),
         "{door:?}"
     );
-    let (state, qs, screen) = judged(&door);
+    let (state, qs) = judged(&door);
     assert_eq!(
         state, ROUTE_DOOR,
         "a view refused at the door is no judge context: the turn alone under its label"
     );
     assert_eq!(qs, questions, "and the questions without a screen question");
-    assert_eq!(
-        screen, TODAY_DOOR,
-        "the screen judge's text is the turn alone too"
-    );
 
     for (name, view, flag, word) in [
         ("no round", later(&h, "", ""), "refused", "no_round"),
@@ -193,7 +175,7 @@ fn gh_d58_judge_a_refused_view_keeps_the_judges_text() {
         ),
     ] {
         assert_eq!(view.hop.get(flag), Some(&json!(word)), "{name}: {view:?}");
-        let (state, qs, screen) = judged(&view);
+        let (state, qs) = judged(&view);
         assert_eq!(
             state, ROUTE_LATER,
             "{name}: a refused or degraded view after the first round gives the \
@@ -202,10 +184,6 @@ fn gh_d58_judge_a_refused_view_keeps_the_judges_text() {
         assert_eq!(
             qs, questions,
             "{name}: the questions without a screen question"
-        );
-        assert_eq!(
-            screen, TODAY_LATER,
-            "{name}: the screen judge's text likewise"
         );
     }
 }

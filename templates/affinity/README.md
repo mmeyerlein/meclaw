@@ -1,4 +1,4 @@
-# `affinity@3.13.0`
+# `affinity@4.0.0`
 
 The curated record of the people and agents a colony knows -- as one hive of existing
 cell types. No new cell type, no Rust, and no model: every judgement in here is a
@@ -9,9 +9,9 @@ Six cells:
 
 | path | type | role |
 |---|---|---|
-| `store` | `store` | the domain: entities, relations, trust, disclosure, subscribers, proposals, audit -- plus `port_scratch`, which is not domain at all (§ The seed) |
+| `store` | `store` | the domain: entities, classes, entries, protected entries, relations, trust, disclosure, subscribers, proposals, audit -- plus `port_scratch`, which is not domain at all (§ The seed) |
 | `brief` | `code` | the only reader of the domain -- audience filter and pack rendering. Appends its own `audit` row per brief. Runs `warm` since 3.10.1 (#1021): one brief request is six runs in series (the request, then one per store phase), and it keeps no state between messages and reads stdin as text only |
-| `gate` | `code` | the only writer of the domain -- AIeOS validation, minting, audit. Runs `warm` since 3.6.0 (#852): it sits under every member door, keeps no state between messages and reads stdin as text only |
+| `gate` | `code` | the only writer of the domain -- the intake of proposed facts, the ops of the judge (§ Entries and the judge), minting, audit. Runs `warm` since 3.6.0 (#852): it sits under every member door, keeps no state between messages and reads stdin as text only |
 | `push` | `code` | push-on-change: hashes what a subscriber would get, and stays silent when it did not move. Writes that hash and `sent_at` back onto the subscriber row only when the pack's receipt comes back clean on `in_pack_ack` (GH #877); until then it resends on the next tick and then after a wait that doubles up to six hours, and a refused receipt parks the pack until it changes (`subscribers.retry`). A `query_timeout` from its clock or its store is transient: said on the error lane, and the resend watchdog is ordered again for the first wait. Plus an `audit` row per tick |
 | `clock` | `timer` | the resend watchdog of `push`: one one-shot for the earliest unconfirmed pack, re-armed by `push` (R-AG-1, no tick) |
 | `porter` | `code` | the transfer lane: walks the record out as a versioned document, takes one part back into a running hive. It transfers and decides nothing (§ Taking the record out) |
@@ -23,18 +23,19 @@ only affinity is quoted. Memory is allowed to be wrong; affinity has to have dec
 
 ## What it delivers
 
-- **Persons and agents in ONE vocabulary.** An entity row carries a whole
-  [AIeOS](https://aieos.org) 1.1.0 document in its `aieos` column -- unchanged, exactly as
-  the spec describes it. A member, a channel voice and an agent core are the same shape,
-  which is what lets `brief` answer *who am I* and *who am I talking to* out of one table.
-- **Relations as a table, not as prose.** AIeOS describes a character, never the
-  relationship of two entities: `history.family` has four free-text fields, which is prose
-  about a person and not an addressable edge. So relations live in their own table, cut
+- **Persons and agents in ONE vocabulary, one fact per row.** Since 4.0.0
+  ([#1552](https://github.com/mmeyerlein/meclaw/issues/1552)) an entity row holds no document:
+  it carries kind, display name, owner, status and `mx`, and what is known about somebody is
+  one `entries` row per fact, each with its class, its origin, its round and its history. A
+  member, a channel voice and an agent core are the same shape, which is what lets `brief`
+  answer *who am I* and *who am I talking to* out of one record (§ Entries and the judge).
+- **Relations as a table, not as prose.** A relationship of two entities is an addressable
+  edge, not a sentence about a person. So relations live in their own table, cut
   **exactly on the `traverse` signature** (`src`/`dst`/`kind`/`weight`). *Who is Sam to
   Alex* is therefore ONE store op over two hops, not a graph walk in a script.
 - **Visibility as rows, and fail-closed.** A field reaches an audience because a
   `disclosure` row named it -- never because no rule forbade it. An audience with no row at
-  all does not even cause the document to be read: the denial happens one read earlier, and
+  all does not even cause the record to be read: the denial happens one read earlier, and
   the only thing that leaves is an audit line.
 - **An audience is a SET, not a name** (GH #154). A fact that surfaced in a conversation is
   implicitly released to exactly the people who were there, and never beyond. So a row
@@ -139,7 +140,8 @@ only affinity is quoted. Memory is allowed to be wrong; affinity has to have dec
   that it was read from a context key nothing wrote, and every brief served after a store
   read left with an empty id -- which closes no fan-in, so the asking turn ended in its
   idle window while the audit table said `ok`.
-- **A correction never deletes.** A new document supersedes the active row by status; a
+- **A correction never deletes.** A new entity row supersedes the active one by status, a new
+  state of an entry is a new row that the old one points to (`superseded_by`); a
   withdrawn relation gets `status: retracted`; a narrowed release is a newer `disclosure`
   row that `brief` prefers. No branch of `gate` emits `delete` -- see the honest note below
   about what that promise is worth.
@@ -148,14 +150,13 @@ only affinity is quoted. Memory is allowed to be wrong; affinity has to have dec
 
 ```
 affinity/                     hive  -- scope marker, ten internal edges
-  store/                      store -- 7 domain tables + `port_scratch` + 2 store-owned alias tables
-    seed/{entities,relations,trust,disclosure,subscribers}.jsonl
+  store/                      store -- 10 domain tables + `port_scratch` + 2 store-owned alias tables
+    seed/{entities,classes,entries,relations,trust,disclosure,subscribers}.jsonl
   brief/                      code  -- read port: who -> trust -> disclosure -> traverse -> entity
   gate/                       code  -- write port: validate -> store ops -> audit -> ack
   push/                       code  -- change detector, renders nothing itself
   clock/                      timer -- the resend watchdog
   porter/                     code  -- transfer port: the record out as a document, one part back in
-  aieos.schema.json           the VENDORED AIeOS 1.1.0 skeleton (see below)
 ```
 
 A `code` cell has no `cell.db`, so a lane that needs several reads keeps its state on the
@@ -196,18 +197,18 @@ somebody else.
 ### The slots a request may ask for
 
 `slots` in the request body names what the pack carries. Four of them are **person** slots
--- projections of somebody's curated document, rendered here and read by a model -- and the
+-- projections of somebody's curated record, rendered here and read by a model -- and the
 fifth is the agent's own durable state:
 
 | slot | reads | lands in the recipient as |
 |---|---|---|
-| `identity` | the subject's AIeOS identity, motivations and summary | `system.identity`, one rendered leaf |
+| `identity` | the subject's names (released `name` entries), its kind and, for an agent, its valid `core` entries | `system.identity`, one rendered leaf |
 | `identity_short` | names and kind out of the `identity` the same request would render, never more, cut at a word boundary after `identity_short_max` characters (default 400; asked for explicitly, never by default) | `system.identity_short`, one rendered leaf |
-| `peer` | how the subject speaks, what it likes, where to reach it, and how far this record trusts it (`trust_level` and its `trust_rank`, § The write ops) -- in an answered brief only: a refusal carries neither, and a missing rank means no | `system.peer`, one rendered leaf |
+| `peer` | the subject's names, where to reach it (`mx.peer`), and how far this record trusts it (`trust_level` and its `trust_rank`, § The write ops) -- in an answered brief only: a refusal carries neither, and a missing rank means no | `system.peer`, one rendered leaf |
 | `relationship` | the relation walk from the asker to the subject | `system.relationship`, one rendered leaf |
 | `channel` | the channel persona for `channel` | `system.channel`, one rendered leaf |
 | `brain` | the reserved `mx.brain` subtree of the subject's own record ([#488](https://github.com/mmeyerlein/meclaw/issues/488)) | one `system.<family>` per family, one leaf per raw text below it -- see § The agent's own identity lives here |
-| `hints` | how the subject meant earlier requests ([#1279](https://github.com/mmeyerlein/meclaw/issues/1279)): the `accepted` proposals about the subject under `mx.hints.clarify` (the curator's clarify pairs), newest first, at most `hint_rows`, each only when the round asking is a subset of the row's `origin_round` (R-AF-3) -- no disclosure row is read for them: they are the agent's own observations in a round, not a release of the record | `system.hints`, one rendered leaf `{subject, hints}` (only when there is one), and on the tool lane the body list `hints: [{question, answer, class}]` -- an empty list too. Asked alone, the brief reads no document and no disclosure; asked beside other slots, it rides on the served brief only |
+| `hints` | how the subject meant earlier requests ([#1279](https://github.com/mmeyerlein/meclaw/issues/1279)): since 4.0.0 the valid `clarification` entries of the subject (the curator still proposes `mx.hints.clarify`; the gate turns it into such an entry on arrival), newest first, at most `hint_rows`, each only when the round asking is a subset of the entry's `audience_set` (R-AF-3) | `system.hints`, one rendered leaf `{subject, hints}` (only when there is one), and on the tool lane the body list `hints: [{question, answer, class}]` -- an empty list too. Asked alone, the brief reads no document and no disclosure; asked beside other slots, it rides on the served brief only |
 
 **The `peer` slot also carries an address, and only when a row released it.** An entity's own
 `mx.peer` holds two strings -- `name`, what a colony calls itself at its boundary, and `url`,
@@ -328,7 +329,7 @@ subscriber from `context.subscriber` on the edge and refuses a body that asserts
 ### The persona is a projection, not a copy
 
 The seed under `seed/entities.jsonl` is the **birth state** and nothing more. After birth
-the agent's own AIeOS document lives in this hive as one entity, and `out_push` delivers it
+the agent's own record lives in this hive as one entity with its entries, and `out_push` delivers it
 into the subscribing brain's `system.identity` slot whenever it changes. Changing the
 person is one write here; every brain that subscribed hears it in the same flow, and no
 file anywhere is edited. The brain holds a projection of a record, not a copy of a text.
@@ -352,7 +353,7 @@ to be re-written on every swap, and the brain that comes up after the swap would
 until somebody remembered to.
 
 **The seeded subscription ships INACTIVE.** `seed/subscribers.jsonl` ships exactly one row --
-the seeded agent's own document, addressed at the seeded agent's own brain, on every
+the seeded agent's own record, addressed at the seeded agent's own brain, on every
 channel (§ The seed) -- and it ships it with `status: "inactive"`
 ([#458](https://github.com/mmeyerlein/meclaw/issues/458)). A row is only half a
 subscription: the other half is an edge, and writing an edge is a mutation, so mutation
@@ -609,27 +610,184 @@ reference stays 8 characters), and a subject whose row lies further on reads as 
 said: a statement by one participant about another stays that participant's statement, next to
 the other's own, never a self-statement of the one it is about.
 
-## The AIeOS schema is vendored, and only vendored
+## Entries and the judge
 
-`aieos.schema.json` in this directory is a **copy** of the AIeOS 1.1.0 skeleton, pinned at
-that version. Nothing in this template opens it at runtime, and nothing in this template
-reaches `aieos.org` -- there is no network call, no API binding and no update path other
-than a human replacing the file and moving the version with it.
+Since 4.0.0 ([#1552](https://github.com/mmeyerlein/meclaw/issues/1552)) the record holds no
+document. What is known about somebody is one row per fact, and a fact enters the record only
+through the judge.
 
-What `gate` enforces is a literal list of mandatory paths (ruling L4, schema-only):
+### An entry
 
-1. `standard.protocol == "AIEOS"`,
-2. a `1.x` `standard.version`,
-3. a non-empty `metadata.instance_id`,
-4. at least one non-empty name in `identity.names`,
-5. and no top-level section the vendored 1.1.0 skeleton does not know.
+`entries` and `protected_entries` have the same columns; a class marked `protected` lives in the
+second table. Both are append-only: a new state of a fact is a new row, and the old row keeps its
+value and gains only a status and a successor.
 
-Everything else the spec describes is let **through untouched**. The value of AIeOS is that
-it is a foreign, stable vocabulary; that value is destroyed the moment we write into it. So
-everything meclaw needs and AIeOS does not have lives in a namespace of its own -- the `mx`
-column (`relations_summary`, `trust_default`, `channel_personas`, `provenance`,
-`redaction_rules`) and the `relations` / `trust` / `disclosure` tables. An upstream release
-of the spec is a file swap plus a version bump; our half never collides with it.
+| column | holds |
+|---|---|
+| `id` | `en-` plus 12 hex characters |
+| `entity_ref` | the entity the fact is about (for a reported fact: the third party) |
+| `class` | a name from `classes` |
+| `value` | JSON: `text` plus the fields of the class (a `marker` carries `kind`, `count`, `observed_at`) |
+| `origin` | `said`, `measured`, `interpreted`, `set` or `reported` -- required |
+| `status` | `hypothesis`, `valid`, `confirmed`, `superseded`, `revoked`, `forgotten` or `expired` |
+| `quote_ref` | `{turn_id, session_id, episode_id}` -- where the fact was said, never its text: a `turn_id` or an `episode_id` (the episode a memory hive keeps), at least one of them not empty, else `quote_ref_invalid`; an entry from before the episode carries none |
+| `told_by` | the teller of a `reported` fact |
+| `source_ref` | who proposed it (`counselor`, `speaker`, `seed`, ...) |
+| `purpose` | a list, defaulting to the class's; a new purpose never applies backwards |
+| `release` | `companion`, `matching` or `counterpart`; a protected class never goes past `companion` |
+| `audience_set` | the round the fact surfaced in (R-AF-3) |
+| `consent` | `{wording, at}` -- the question that was asked, not the answer -- or empty |
+| `valid_from`, `valid_until`, `expires_at` | validity; only the judge sets `expires_at` |
+| `supersedes`, `superseded_by` | the chain, both directions |
+| `proposal_id`, `decided_by`, `recorded_at` | where the verdict came from |
+
+### The classes
+
+`classes` is a seed table (`name`, `protected`, `purpose_default`, `speaker_only`, `internal`,
+`direct`). A new class is one seed row and nothing else; a class the table does not know is
+refused (`unknown_class`).
+
+| class | protected | immediate way only | internal | note |
+|---|---|---|---|---|
+| `allergy`, `medication`, `condition`, `limitation` | yes | yes | no | safety facts: only what the person said, confirmed out loud |
+| `important_person` | no | yes | no | a safety fact without a health reference |
+| `taboo`, `address_form`, `agreement` | no | no | no | a wish to be spared, a form of address, an agreement on form |
+| `name`, `core` | no | no | no | the names of every entity; the core sentences of an agent (origin `set`) |
+| `clarification` | no | no | no | how the person meant a name; `direct`: valid on arrival |
+| `hint`, `biography` | no | no | no | a hint, a life story |
+| `marker` | yes | no | yes | an observation about the bond, with a quote or a count; purpose `observation` |
+
+`speaker_only` means a fact of the class enters only through `assert_entry`; a role that
+proposes one is refused (`protected_only_by_the_person`). One door beside it: `set_entry` of origin
+`set` by the operator or by the owner of the entity when the owner is a member (the record says
+who, the actor comes from the edge) for a speaker-only class that is not `protected` -- the seed
+names the people around a member through the member's door, today `important_person`. An agent
+about itself and a role have no such door, not even for an entity they claimed and so own, a
+protected class stays refused for everybody but the judge, and a proposal of either kind too. A protected
+class needs the consent wording on `assert_entry` and on the new
+entry of `supersede_entry` alike (`missing_consent`). `internal` means no view of
+`brief` shows the class and no release `entry:<class>` is taken for it (`internal_class`);
+only the judge reads it, through `entries_query`. `direct` means a proposal of origin
+`said` is a valid entry the moment it arrives, with no verdict and no `entry_proposed`. Only
+`clarification` carries it: the curator still proposes `mx.hints.clarify`, the gate turns it
+into a `clarification` entry on arrival, and the `hints` view shows it in the next turn.
+
+### The judge
+
+The judge is the actor named in the gate's param `judge` (§ Settings). It is compared with the
+actor the edge promoted (`context.actor`), never with anything in the body, and an empty param
+means that nobody judges -- fail-closed, never everybody. A colony that runs a judge sets the
+param through `override_params` (a set names the actor of its `character`); the param is
+declared in `contract.settings`, which is what lets a set override it at all.
+
+A proposal of an entry is `open` until the judge decides it, whoever proposed it -- there is
+no `auto_accept` for entries. Every new proposal goes out once on `entry_proposed`
+(`{proposal}`, in the round it was made in). That message only wakes the judge: what waits is
+read with `open_proposals`, which also survives a rebirth and a lost message. It is sent only while
+the gate's knob `proposals_out` is `"1"` (§ Settings): a colony that wires no judge sends nothing
+and gets no dead letter, and whoever draws the edge to the judge sets the knob.
+
+### The ops of entries
+
+They arrive on `in_propose` like every write op, one `tool_call` per message.
+
+| op | who | fields | refused with |
+|---|---|---|---|
+| `propose` | any role with an edge; origin `set` only who may set it (`set_entry`) | `entity_ref`, `class`, `value`, `origin`, `quote_ref`, `quote`, `told_by`, `purpose`, optional `id` -- the key of the proposal: sent again, it is answered with the proposal that holds it (`unchanged`); without effect for a `direct` class of origin `said`, which writes its entry at once and keeps no proposal | `proposal_id_invalid`, `proposal_id_taken` for an id another entity or class holds, `unknown_class`, `missing_quote_ref` (not for a `marker` of origin `measured`: a count has no turn; not for origin `set`), `quote_ref_invalid` for a reference naming neither a turn nor an episode, `protected_only_by_the_person`, `told_by_missing` for `reported`, `no_round`, `not_allowed` for origin `set` from anybody else |
+| `decide_entry` | judge | `proposal_id`, `verdict` `accept` / `hypothesis` / `reject`, `reason`, `expires_at`, `run` | `not_judge`, `unknown_proposal`, `proposal_not_open` -- the verdict claims the proposal before it writes, so of two overlapping verdicts only the one that moved it writes an entry |
+| `assert_entry` | judge | an entry, `status` `valid` / `confirmed`, `consent` | `not_judge`, `missing_consent` for a protected class |
+| `set_entry` | judge; the owner of the entity, the operator (param `operator`) or an agent about itself only with origin `set` | an entry, `status` | `not_allowed` |
+| `replace_entries` | as `set_entry`, origin `set` only; it replaces what was set -- the current rows of origin `set`, never a `confirmed` one and, beside the judge, none the judge wrote; the same values in the same rounds as those rows write nothing (`replaced: 0`, `unchanged: true`) | `entity_ref`, `class`, `entries` | `not_allowed`, also for a protected class beside the judge, `entries: []` included |
+| `supersede_entry` | judge | `id`, a new entry or only a `status` (`superseded`, `expired`, `hypothesis`), `reason` | `not_judge`, `class_change` -- a supersede never changes the class |
+| `revoke_entry` | judge | `id`, `reason` | `not_judge` |
+| `forget_entry` | judge | `id`, `reason` -- the value and the consent wording are emptied, the row stays as a tombstone | `not_judge` |
+| `entries_query` | any caller with a round, cut per entry by the round rule and the release of its class (`entry:<class>`, `share`); a hypothesis and an interpreted entry, and an internal class, for the judge alone; newest first, at most `entries_query_rows` per table, and a cut read says `truncated: true` | `entity_ref`, `status[]`, `class[]`, `since` | `no_round`, `not_judge` for an internal class |
+| `open_proposals` | judge | `limit` -- the proposals without a verdict, with their quote, oldest first | `not_judge` |
+
+`entries_query` and `open_proposals` answer on `entries_result`; every other op answers on
+`ack`. Every op of this table but `propose` names who asks: without `context.actor` it is
+refused `actor_missing` ([#1728](https://github.com/mmeyerlein/meclaw/issues/1728)), so an edge
+that forgot to promote the asker is not read as an audience nobody holds and answered with
+nothing. A quote travels with its proposal only until the verdict: after any verdict the quote on
+the proposal row is empty. A `reported` fact keeps its teller and is never `confirmed`; a
+protected class above `companion` is refused (`protected_beyond_companion`). Every op writes
+one `audit` row, refusals included.
+
+**A change is announced without its value.** When an entry of a class that is not internal
+becomes `valid` or `confirmed`, or leaves that state, `entry_changed` (`{entity_ref, class}`)
+goes out on the route of that name, in the round of the entry. It carries no value; whoever hears
+it reads again with `entries_query`. An internal class announces nothing. Like `entry_proposed` it is
+sent only while its knob is on, `changes_out` `"1"` (§ Settings); off (shipped) nothing leaves.
+
+Several of these ops read before they write -- the class, the proposal a verdict names, the row a
+supersede moves -- so `./gate` runs them in phases, the pattern of `./brief`: the phase and the
+carry ride on the hop to the store and come back in `context.aff_phase` and
+`context.aff_carry`. The carry is a header, which the substrate never moves out as a blob and no
+mailbox cap counts, so it is capped ([#1728](https://github.com/mmeyerlein/meclaw/issues/1728)): an act
+whose carry would be larger than `carry_max_bytes` (§ Settings) is refused `carry_too_large`, the
+ack and the audit row name `bytes` and `limit`, and nothing of it is written. Every edge out of
+`./gate` but the one to the store clears both keys, the one to `./clock` included: the push
+debounce leaves in the run that answers the store, and without the clearing the lane state, the
+person's words of a `propose` with it, rode to the timer cell.
+
+**`accepted` means the writes landed** (GH #1728). `./gate` sends the writes of one act to the
+store as one message (a bundle when there are several) and nothing else with them; the store's
+answer brings the audit row, `entry_proposed` or `entry_changed`, the `accepted` and the push
+debounce. A refused write answers `rejected` with `store_error`: the audit row names the store's
+code (`detail.error_code`), nothing is announced, and the `error` route names the op. A bundle is
+no transaction, so a write ahead of the refused one stays. That is why the writes of an act leave
+in stages: the new rows first, and the updates that retire the rows they replace (`supersede_entry`,
+`replace_entries`, the `name` entry and the record of `upsert_entity`, `decide_proposal`) only
+once those landed. A refused new row leaves the old one current; a refused retirement leaves both
+standing, and the audit row says `stage: retire`. A fact never loses its current row to a refused
+write. The price is a short overlap: between the two stages the old and the new row are both current
+for one store round trip, and a `brief`, an `entries_query` or the read of a `replace_entries` that
+falls into it sees both. For `decide_proposal` the verdict row and its release are the new rows and
+the proposal is retired after them: when that retirement is refused, an `accepted` verdict stands
+beside the proposal it judged, still undecided, and a second verdict on it writes a second verdict row and
+release. Nothing is lost, and it is visible (`rejected`, the audit row with `stage: retire`). A
+subscription is the one exception: its new row keeps the id of the old one, so it is retired
+first, in the same bundle. A verdict of the judge hands its
+proposal back -- `open` again, with its words -- because the claim moved it before the entry was
+written; the words go only once the entry landed. When the store refuses that last write, the
+words stay on the decided proposal; that is said only on the `error` route, with no audit row of
+its own.
+
+### Releases of entries
+
+A release names `mx.<path>` or `entry:<class>`; the old document root is refused
+(`disclosure_field_unrooted`). Per entry two rules apply in this order: first the round rule on the
+entry's own `audience_set`, then the release of its class -- the intersection, nothing else.
+A protected class goes no further than the companion: its release is addressed to one agent and
+usable in no round that names `*` or a directory (otherwise `protected_beyond_companion`), and
+only a release of the class itself, addressed to the caller, opens it in `entries_query` --
+never `*`.
+
+### The entity row
+
+`upsert_entity` takes `kind`, `display_name`, `mx`, `owner_member` and `status` (`active` /
+`inactive`). A key outside that list -- a whole `aieos` document included -- is refused as
+`unknown_field` rather than dropped, so a caller of the old form is never told `accepted` while
+the facts it sent vanish. The owner carries over from the newest row of the entity, whatever its
+status: only the judge and the operator name another one, and anybody else may name only the
+owner on record or, for an entity nobody has heard of (never a row, no entry, no proposal),
+itself -- any other `owner_member` is refused `identity_from_body`, because the owner may set
+entries of origin `set` beside the judge. Retiring a record (`status: inactive`) is for its
+owner, the judge and the operator; anybody else is refused `not_allowed`. A new entity, or a new
+`display_name`, also writes a `name` entry: value `{part: "nickname", text: <display_name>}`,
+origin `set`, status `valid`, release `companion`, in the round of the call, `source_ref` and
+`decided_by` the actor of the edge. Only the owner of the entity (after this write), the
+operator, the judge and an agent about its own entity (`agent:<id>` for `entity:<id>`, so an
+enrolment can bring a changed name) write it. Anybody else may write a record without a name
+entry, but a change of the `display_name` of an existing record is refused `not_allowed`. The
+entry that carried a display name the record had before moves to `superseded` and names its
+successor; a call without a round writes no entry, and the next call with a round writes the
+missing one and supersedes the entry of the old name, the same name included; the same name again
+over a current `name` entry and none of an old name writes nothing. Seeded name parts stay as
+they are. A name entry that is due but refused (the class not seeded, or its rules refuse an entry
+of origin `set`) leaves the record written and is named: the ack and the audit row carry
+`name_entry` with the reason ([#1728](https://github.com/mmeyerlein/meclaw/issues/1728)). The 3.x
+form with its document lives on, frozen, as `templates/affinity@3.13.0/`.
 
 The store enforces **no** schema of any kind -- a column is `text`, `int` or `json` and
 nothing more. So `gate` is not the first line of validation, it is the only one.
@@ -715,20 +873,20 @@ All of them arrive as one `tool_call` turn whose `text` is the JSON below.
 
 | op | writes | refused when |
 |---|---|---|
-| `upsert_entity` | supersede the active row, insert the new one | a mandatory AIeOS path is missing, `kind` is not one of person/agent/org/group/pet, `display_name` is empty |
+| `upsert_entity` | insert the new row, then supersede the active one (§ Entries and the judge, `accepted` means the writes landed); the owner carries over from the newest row unless the judge or the operator names one | `owner_member` names somebody else than the owner on record (for an entity with no row, entry or proposal: than the caller) and the caller is neither the judge nor the operator (`identity_from_body`), `status: inactive` from anybody but the owner, the judge or the operator (`not_allowed`), a key outside `kind`, `display_name`, `mx`, `owner_member`, `status` -- an `aieos` document included (`unknown_field`), a status other than active/inactive (`entity_status_unknown`), `kind` is not one of person/agent/org/group/pet, `display_name` is empty |
 | `add_relation` | one `relations` row | an endpoint is empty, `kind` is not canonical `snake_case`, `weight` outside 0..100 |
 | `retract_relation` | `status: retracted` plus `valid_until` | the id is empty |
 | `set_trust` | one `trust` row (append-only, newest wins -- also inside one second, see below) | `entity_id` or `audience` is empty (`trust_target_empty`), or the level is not blocked/stranger/known/trusted/intimate (`trust_level_unknown`) |
-| `set_disclosure` | one `disclosure` row (append-only, newest wins) with the `audience_set` it was released in -- default the addressee alone | `entity_id`, `audience` or `field_path` is empty (`disclosure_target_empty`), the mode is not share/summarize/redact (`disclosure_mode_unknown`), the set is empty (`audience_set_empty`) |
+| `set_disclosure` | one `disclosure` row (append-only, newest wins) with the `audience_set` it was released in -- default the addressee alone | `entity_id`, `audience` or `field_path` is empty (`disclosure_target_empty`), the mode is not share/summarize/redact (`disclosure_mode_unknown`), the set is empty (`audience_set_empty`), the path is neither `*`, `mx`, `mx.<path>` nor `entry:<class>` (`disclosure_field_unrooted`), the class is unknown (`unknown_class`) or internal (`internal_class`), a protected class released past the companion (`protected_beyond_companion`) |
 | `subscribe` | deactivate the old row, insert the new one | in check order: `subject` is empty (`subscription_target_empty`), the body carries `cell_path` or `audience` at all (`identity_from_body`), the edge named no subscriber (`subscriber_not_on_edge`) or no actor (`actor_not_on_edge`) |
-| `propose` | one `proposals` row, **`status: accepted`** -- pass `auto_accept: false` for a row that waits, and an `audience` beginning with `directory:` always waits | source/entity/field reference incomplete |
-| `decide_proposal` | marks the judged row `superseded` and **appends** the verdict with `supersedes`; an `accepted` verdict that names an `audience` also writes the `disclosure` row it decides, in the same pass (see below) | the id is empty (`proposal_id_empty`), the status is neither (`proposal_status_unknown`), or the new row would carry no content (`proposal_incomplete`); and, for an accepted verdict with an audience, the field path is not rooted at `aieos.` or `mx.` (`disclosure_field_unrooted`), the mode is not share/summarize/redact (`disclosure_mode_unknown`) or the set is empty (`audience_set_empty`) -- a refusal writes neither the verdict nor the release |
+| `propose` (field form) | for operational data under `mx.<path>` only: one `proposals` row, **`status: accepted`** -- pass `auto_accept: false` for a row that waits, and an `audience` beginning with `directory:` always waits. A fact about a person is proposed as an entry (§ Entries and the judge) | source/entity/field reference incomplete (`proposal_incomplete`), a path outside `mx.` (`unknown_class`) |
+| `decide_proposal` | marks the judged row `superseded` and **appends** the verdict with `supersedes`; an `accepted` verdict that names an `audience` also writes the `disclosure` row it decides, in the same pass (see below) | the id is empty (`proposal_id_empty`), the status is neither (`proposal_status_unknown`), or the new row would carry no content (`proposal_incomplete`), a path outside `mx.` (`use_decide_entry` -- an entry is decided with `decide_entry`); and, for an accepted verdict with an audience, the field path names no field below `mx.` (`disclosure_field_unrooted`), the mode is not share/summarize/redact (`disclosure_mode_unknown`) or the set is empty (`audience_set_empty`) -- a refusal writes neither the verdict nor the release |
 
-**The proposal lane has no human gate** (R-AF-1). The system may and shall extend its
-picture of a person on its own -- good models judge people well, and the safety net is the
-substrate rather than a queue somebody has to work through: nothing is ever deleted and
-every addition is traceable. A counselor working deliberately passes `auto_accept: false`;
-that is the exception, not the default.
+**The field form of the proposal lane has no human gate** (R-AF-1). For operational data under
+`mx.` the system may and shall extend the record on its own: nothing is ever deleted and every
+addition is traceable. A caller working deliberately passes `auto_accept: false`; that is the
+exception, not the default. Since 4.0.0 this holds for `mx.*` alone: a fact about a person is
+an entry, and an entry is decided by the judge (§ Entries and the judge).
 
 **One audience is the exception, and it is not the caller's to waive** ([#617](https://github.com/mmeyerlein/meclaw/issues/617)).
 A proposal carries the audience it would be released to, and an audience beginning with
@@ -747,17 +905,15 @@ the verdict), `audience_set` defaults to the audience alone, `mode` comes from t
 release names the verdict that made it. The `ack` and the audit row's `detail` carry it as
 `disclosure`. The verdict never applies the proposed `value`, and the value is written by
 `upsert_entity`, by whoever applies it: `disclosure` has no value column, and changing the
-entity document needs a read of the active row that this single-pass cell does not make. A
+entity row needs a read of the active row that this single-pass cell does not make. A
 `rejected` verdict releases nothing, an accepted one that names no audience releases nothing,
 and a proposal accepted as it arrives -- R-AF-1, `auto_accept` left on -- never releases, or
-every memory-born guess would be a publication. A verdict releases one path below a root, so
-a field path that does not start with `aieos.` or `mx.` is refused as
-`disclosure_field_unrooted`. That covers two cases: a path under neither root
-(`interests.music`) could never match a field, because `brief` cuts a document as
-`{aieos, mx}`; `*` and a bare `aieos` or `mx` would match -- the whole record, a whole root --
-and are refused all the same, because a verdict names a path under a root, and a release that
-wide is a `set_disclosure`. An unknown mode is `disclosure_mode_unknown`. Both refusals write
-nothing at all, the verdict included.
+every memory-born guess would be a publication. Since 4.0.0 the old verdict judges the field form alone, so a
+path outside `mx.` is refused as `use_decide_entry`. A verdict releases one path below the root,
+so `mx.` with nothing below it is refused as `disclosure_field_unrooted`: `*` and a bare `mx`
+would match the whole record or the whole root, and a release that wide is a `set_disclosure`.
+An unknown mode is `disclosure_mode_unknown`. All three refusals write nothing at all, the
+verdict included.
 
 **A verdict appends** (R-AF-4). Deciding a proposal does not overwrite it: the judged row
 is marked `superseded` and the decision arrives as a new row pointing back at it -- and the
@@ -780,7 +936,7 @@ A `trust` row names one of five levels, lowest first; the position is its rank:
 `brief` reports both in the `peer` slot, `trust_level` and `trust_rank`, and the receipt line
 reads `trust <level> (<rank>)`, so a caller compares a number and not a word. Both ride in an
 answered brief only. `brief` answers once at least one field of the subject is released to the
-round; with nothing released it refuses before it reads the subject's document
+round; with nothing released it refuses before it reads the subject's record
 (`not_disclosed`, or `audience_not_subset` when the release went to a smaller round), and that
 refusal carries neither `trust_level` nor `trust_rank` -- a `blocked` pair with nothing
 released reads exactly like a `known` one. A caller that derives a permission from the rank
@@ -807,15 +963,17 @@ reason: a relation is a key, not prose, whatever language the turn was in.
 
 `store/seed/*.jsonl` ships four **generic placeholder** entities -- three persons (`Alex
 Kern`, `Robin Kern`, `Sam Kern`) and one agent (`Aiden`) -- plus their relations, trust and
-disclosure rows. No real person appears anywhere in this template. Every AIeOS document in
-the seed is built **from the vendored skeleton**, so a seed row cannot carry a section the
-pinned schema does not know.
+disclosure rows. No real person appears anywhere in this template. Since 4.0.0 the seed also
+ships `classes.jsonl` (the classes of § Entries and the judge) and `entries.jsonl`: the name
+parts of all four entities and two `core` sentences of `entity:aiden`, each of origin `set`,
+status `valid`, release `companion`. No seeded entity row carries a document.
 
 The seed is also the shape a caller can copy: `entity:alex` is a filled-in person, and
-`entity:aiden` is a filled-in agent, and they are the same document type. The relation
+`entity:aiden` is a filled-in agent, and they are the same row type. The relation
 chain `alex -parent_of-> robin -parent_of-> sam` is there so the two-hop question has an
 answer on the first boot, and the disclosure rows are deliberately **narrow**: `agent:aiden`
-sees names, text style, idiolect and a summary of the favourites, and nothing else. An
+sees the names of Alex and Robin (`entry:name`), Alex's `mx.relations`, and its own names, core
+and `mx.brain`, and nothing else. An
 audience that is not in that file is told nothing about anybody, which is the whole point.
 
 `entity:aiden` also carries the reserved `mx.brain` subtree as a worked example -- an
@@ -824,11 +982,10 @@ how it answers (§ The agent's own identity lives here) -- released to the agent
 `disc:aiden-self-brain` on the field path `mx.brain`. Without that release the subtree is
 read by nobody, the same as every other field in here.
 
-`seed/subscribers.jsonl` is the fifth table and the only one that is a **wiring** birth
+`seed/subscribers.jsonl` is the one table that is a **wiring** birth
 state rather than a data one: one **inactive** row, `entity:aiden` addressed at
 `./assistants/aiden/brain` on channel `*` in the `identity` slot, cut by the
-`disc:aiden-self-*` releases that name `aieos.identity.names`, `aieos.motivations` and
-`aieos.linguistics.text_style`. It ships inactive
+`disc:aiden-self-*` releases that name `entry:name`, `entry:core` and `mx.brain`. It ships inactive
 ([#458](https://github.com/mmeyerlein/meclaw/issues/458)) because a row alone is half a
 subscription and the edge behind it can only be drawn by a mutation: it is the **shape** a
 `subscribe` writes, not a delivery the template can keep. A fresh hive therefore stays
@@ -846,7 +1003,7 @@ part and the answer to the probe about what this store already holds meet under 
 because a `code` cell holds no state between hops and a store cannot return two result sets at
 once. It ships no seed file, `./porter` is the only cell that reads or writes it, and it never
 travels in an export: carrying it would restart another hive's half-finished import in a colony
-that never had one. Counting it, the store declares eight tables and creates two more of its own
+that never had one. Counting it, the store declares eleven tables and creates two more of its own
 (`entity_aliases`, `entity_rejected_pairs`) out of `params.canonical`.
 
 ## Taking the record out, putting it into another hive (#471)
@@ -909,13 +1066,13 @@ hive that holds it, never in a directory the machine shares. An absolute path vi
 `override_params` on `"affinity/store"` still works; collect the holders' directories into one
 place before `build_import.py`.
 
-Nine parts, one per table, each a whole JSON object. There is no monolithic file: the store
+Twelve parts, one per table, each a whole JSON object. There is no monolithic file: the store
 cannot return two result sets at once, so a part *is* one table.
 
 ```json
 {"format": "meclaw-affinity-export/1", "hive_template": "affinity",
  "export_id": "…", "exported_at": "…",
- "table": "disclosure", "part": 6, "of": 9, "final": false, "absent": false,
+ "table": "disclosure", "part": 9, "of": 12, "final": false, "absent": false,
  "key": ["id"], "schema": {"id": "text", "…": "…", "audience_set": "json"},
  "rows": [ {"…": "…"} ]}
 ```
@@ -924,8 +1081,9 @@ The header travels beside a receipt, so a drain can read it without parsing the 
 `hop.route == 'dump'`, `hop.port_hive == 'affinity'`, `hop.port_table`, `hop.export_part` of
 `hop.export_of`, `hop.export_final` (`"1"` on the last part) and `hop.rows_written`.
 
-The walk order is fixed -- `entity_aliases`, `entity_rejected_pairs`, `entities`, `relations`,
-`trust`, `disclosure`, `subscribers`, `proposals`, `audit` -- and load-bearing on the way **in**:
+The walk order is fixed -- `entity_aliases`, `entity_rejected_pairs`, `entities`, `classes`,
+`entries`, `protected_entries`, `relations`, `trust`, `disclosure`, `subscribers`, `proposals`,
+`audit` -- and load-bearing on the way **in**:
 the two alias families come first because `entities.canonical_name` is derived from them, so a
 document in this order needs no repair. Out of order it still lands right, but only because the
 final part triggers a `canonicalize` over `entities.display_name`. `format` is a version because
@@ -963,7 +1121,8 @@ channel, and `status`.
 A transfer is exactly where a row can lose what governs who may be told it, so the guard is
 fail-closed and refuses whole parts rather than single rows. A part whose declared `schema` does
 not carry those columns is rejected with `missing_audience` and nothing is written: `disclosure`
-needs `audience` and `audience_set`, `trust` needs `audience`, `subscribers` needs `audience`. A
+needs `audience` and `audience_set`, `trust` needs `audience`, `subscribers` needs `audience`,
+`entries` and `protected_entries` need `audience_set` and `release`. A
 row whose audience did not survive is a row that may be told to anyone, and an audience is not
 something anybody can reconstruct afterwards. An audience present but **empty** is written as it
 stands -- empty means invisible, the honest fate of such a row, and inventing one would *be* the
@@ -974,15 +1133,45 @@ whoever imports it), `import_format`,
 growing the schema is a template change, not something an import may do silently),
 `import_probe_failed` and `import_write_failed`.
 
+### An export of the old form is read, not refused (4.0.0)
+
+A part written by `affinity` 3.x is read on the way in, so the data of a rebirth survives the
+major ([#1552](https://github.com/mmeyerlein/meclaw/issues/1552)). An `entities` part whose
+schema still declares `aieos` and `aieos_version` is accepted; each entity row is inserted
+without its document, and the name parts of an active row become `name` entries (origin `set`,
+release `companion`, the round `["*"]`, id derived from entity and part, so applying the part
+twice leaves the same state). A `disclosure` row on `aieos.identity.names` becomes
+`entry:name` under its own id. A release of one name part (`aieos.identity.names.first`, ...)
+is not a release of the class and is dropped as `partial_name_release`
+([#1728](https://github.com/mmeyerlein/meclaw/issues/1728)); every other release under the old
+document root, and a whole
+`proposals` part of the old form, is dropped. The receipt counts what was dropped
+(`dropped`) and what was written as entries (`entries_written`). A live column of that name is
+never read: the old form is a schema, not a value.
+
 ### Idempotency, and why it needs a probe
 
 `params.schema` declares columns and types and no keys, so a repeated `insert` would duplicate a
 row. The importer asks first: it parks the part and the key columns the target already holds
 under one `port_scratch` key, reads both back in a single `select`, and inserts only what is not
-there. The keys are `entity_id` for `entities`, `id` for `relations`, `trust`, `disclosure`,
-`subscribers`, `proposals` and `audit`. **The same document applied twice leaves the same state**
+there. The keys are `entity_id` for `entities`, `name` for `classes`, `id` for `entries`,
+`protected_entries`, `relations`, `trust`, `disclosure`, `subscribers`, `proposals` and `audit`. **The same document
+applied twice leaves the same state**
 -- which makes the repair for any failure "send it again", with no compensating action to get
 wrong, and a partial import a state rather than a failure.
+
+**A key is decided over all its rows, never by the first one**
+([#1720](https://github.com/mmeyerlein/meclaw/issues/1720)). `entities` and `subscribers` keep their
+history under the key: a correction marks the active entity row `superseded` and appends the new
+one, a new subscription marks the old row `inactive`. A key the target does not carry yet gets
+all of its rows there, the current one and its history, nothing deleted; a second current row
+under one key (a broken source) is counted as `duplicate_key` and its old-form names are not
+entered twice. In every other keyed
+table a key names one row: the current one (not `superseded`, not `inactive`) is written and
+every other row is counted in `dropped`, with its reason in `dropped_reasons` --
+`superseded_history` for a row the source had already replaced, `duplicate_key` for a second
+current one, `old_form` for what the old form leaves behind, `partial_name_release` for an old
+release of one name part.
 
 ### Birth is a different act and uses no lane at all
 
@@ -1036,7 +1225,18 @@ other.
 | `traverse_depth` | 2 | hops the relationship slot walks (store cap 5) |
 | `traverse_nodes` | 200 | node bound of that walk (store cap 5000) |
 | `name_cap` | 64 | characters of `who.name`; a longer name is cut with the mark `…` ([#1225](https://github.com/mmeyerlein/meclaw/issues/1225)) |
-| `hint_rows` | 20 | proposals the `hints` slot reads, newest first, before R-AF-3 on their `origin_round` ([#1279](https://github.com/mmeyerlein/meclaw/issues/1279)) |
+| `hint_rows` | 20 | `clarification` entries the `hints` slot carries, newest first, after R-AF-3 on their `audience_set` ([#1279](https://github.com/mmeyerlein/meclaw/issues/1279)) |
+
+`./gate` (since 4.0.0, [#1552](https://github.com/mmeyerlein/meclaw/issues/1552)):
+
+| param | default | what it names |
+|---|---|---|
+| `judge` | `""` | the actor whose verdicts and judge ops are carried out (§ Entries and the judge); empty means nobody judges |
+| `operator` | `operator` | the actor that may write facts of origin `set` beside the judge, the owner of the entity and an agent about itself; empty means nobody |
+| `proposals_out` | `"0"` | `"1"` (or JSON `true`, `"true"`, `"on"`) sends every new proposal of an entry on `entry_proposed`; off, nothing leaves on that lane. Set it where the edge to the judge is drawn |
+| `changes_out` | `"0"` | `"1"` sends `entry_changed` for every change of a non-internal class; off, nothing leaves on that lane. Set it where the edge to a reader is drawn |
+| `carry_max_bytes` | 1048576 | the bytes of lane state an act may carry on its hop to the store and back; over it the act is refused `carry_too_large` and writes nothing ([#1728](https://github.com/mmeyerlein/meclaw/issues/1728)). The cap catches the pathological act, not a grown record: a read keeps at most `entries_query_rows` (500) rows per table, about 0.7 KB each, and 1 MiB lets the reads of both tables through whole |
+| `entries_rim` | `"0"` | `"1"` stamps `hop.entries_rim` "1" on `entry_proposed`, `entry_changed` and `entries_result`; the level holding this record (`member`) carries a stamped lane past its own rim, an unstamped one stays with its reader inside ([#1723](https://github.com/mmeyerlein/meclaw/issues/1723)). Set it where the judge or the reader sits outside that level |
 
 `./push`:
 
@@ -1051,8 +1251,10 @@ it ships no schedule. Every accepted write of `./gate` re-arms a retrigger watch
 subscriber as one pack a second after the last of them, and `./push` arms the clock's one watchdog (`affinity-push`, a
 one-shot with `rearm`) only while a pack is unconfirmed, for the earliest resend. The pack hash
 covers the newest trust verdict of the pair and the newest disclosure decision of the subject as
-well as the document, because `./brief` renders both: a `set_trust` reaches the subscriber like
-an `upsert_entity` does.
+well as the entity row and, since 4.0.0, the entry rows of the subject in both entry tables
+(id, status and stamp, newest first -- a revoke or a forget changes it too), because `./brief`
+renders all of them: a `set_trust` or a new entry reaches the subscriber like an
+`upsert_entity` does.
 
 **A knob that is not configured, or is `null`, or is a blank string, is the shipped default** —
 an operator who blanks a line in a config means the default, and there is no number in an empty
@@ -1069,9 +1271,11 @@ beside the old one.
   no model, and every judgement in it is a comparison. This is the one place where the
   north star *no question may be answered wrongly* and person data meet, and a model that
   decides on its own what is stored about a family member is not worth it. What is
-  decided is deterministic and it is decided here: a proposal is accepted as it arrives
-  (R-AF-1), `auto_accept: false` asks for a row that waits, and an audience beginning with
-  `directory:` gets one whether it asked or not.
+  decided is deterministic and it is decided here: a proposal of the field form (`mx.*`) is
+  accepted as it arrives (R-AF-1), `auto_accept: false` asks for a row that waits, and an
+  audience beginning with `directory:` gets one whether it asked or not. A proposed fact about a
+  person waits for the actor in `judge`, which may hold a model of its own outside this hive;
+  this hive only carries out its verdicts.
 - **No name resolution.** A `subject` is an entity_id. The store carries the canonical name
   binding (`display_name` -> `canonical_name`, normalising) and an FTS index over it, but
   nothing turns a free-text name into a subject. For a channel the brief answer IS the lookup

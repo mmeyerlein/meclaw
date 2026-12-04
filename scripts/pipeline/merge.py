@@ -37,10 +37,14 @@ is tested, not the branch):
        pure additions under `## [Unreleased]` of CHANGELOG.md (OR-TM-7: a list
        conflict cost a strand a full re-gate): both sides stay, master first,
        a section both open stands once, a heading twice stays two sections
-       (`unreleased_union`), and the merge says so in one line --
+       (`changelog_union`, a list of members: one strand or every strand of
+       a batch, D82 #1684), and the merge says so in one line --
        `merge: resolved ...`, `resolved` in the receipt and the
-       journal. A changed or dropped line, a conflict outside that body or in
-       any other file, and any conflict of a batch still refuse. Then every
+       journal. Has master cut a release since a strand's base (OR-W3-29),
+       the strand's entries follow into the new `[Unreleased]` and the
+       released section stays as master has it; a released line the strand
+       changes refuses `released_changed` by name. A changed or dropped
+       line, a conflict outside that body or in any other file still refuse. Then every
        released `## [x.y.z]` of CHANGELOG.md must read as on master
        (`keep_released`, OR-TM-12: a strand branched before a release cut
        merged without a conflict, and git set its lines into the released
@@ -98,11 +102,12 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
 from . import events, gitenv, lifted, schedule, store, turnaround, versions
-from .lane import GOLDEN_SWITCHES, python_argv
+from .lane import GOLDEN_SWITCHES, own_name, python_argv
 from .register import main_branch
 
 TTL_S = 7200
@@ -580,19 +585,7 @@ def preconditions(s, tip, no_pre=None):
         ok, why = pre_ok(s.root, s.branch, tip, gated)
         if not ok:
             missing.append(("pre_stamp", why))
-    verdict, why = turnaround.owner_check(s.root, "master..%s" % tip)
-    if verdict != "GREEN":
-        missing.append(("foreign_commits", why))
-    # VORGABEN § 5.4 (B4): the testing-rulings register is written by the owner
-    # or the coordinator on master alone; a strand that touches it is refused.
-    # Fail-closed: a git error is a refusal, not an empty diff (re-check tv-p0 B1).
-    reg = git(s.root, "diff", "--name-only", "master...%s" % tip, "--", TESTING_REGISTER)
-    if reg.returncode != 0:
-        missing.append(("testing_register", "cannot diff %s against master (git exit %d: %s)" % (
-            TESTING_REGISTER, reg.returncode, (reg.stderr or "").strip()[:200])))
-    elif reg.stdout.strip():
-        missing.append(("testing_register", "the branch changes %s -- only the owner or the "
-                        "coordinator commits the register, on master" % TESTING_REGISTER))
+    missing += branch_gaps(s.root, tip)
     why = lifted_problem(s, tip)
     if why:
         missing.append(("lifted_bans", why))
@@ -606,6 +599,31 @@ def preconditions(s, tip, no_pre=None):
             # B2 of the re-check: only a full strand gate on a clean tree
             # lets the queue plan from the tip (`turnaround.merge_gate_base`).
             "partial": turnaround.partial_receipt(doc, _plan_doc(path))}
+
+
+def branch_gaps(root, tip, unknown_owner_ok=False):
+    """[(code, why)] of what the merge refuses in the branch's own commits --
+    `foreign_commits` and `testing_register`; `preconditions` and
+    `strand.sh report` (D82 close #1712: it stands before the review) ask it.
+    `unknown_owner_ok`: a reader without an owner identity (the report in a
+    bare environment) leaves `foreign_commits` to the merge."""
+    gaps = []
+    rng = "master..%s" % tip
+    if not (unknown_owner_ok and turnaround.foreign_commits(root, rng)[0] is None):
+        verdict, why = turnaround.owner_check(root, rng)
+        if verdict != "GREEN":
+            gaps.append(("foreign_commits", why))
+    # VORGABEN § 5.4 (B4): the testing-rulings register is written by the owner
+    # or the coordinator on master alone; a strand that touches it is refused.
+    # Fail-closed: a git error is a refusal, not an empty diff (re-check tv-p0 B1).
+    reg = git(root, "diff", "--name-only", "master...%s" % tip, "--", TESTING_REGISTER)
+    if reg.returncode != 0:
+        gaps.append(("testing_register", "cannot diff %s against master (git exit %d: %s)" % (
+            TESTING_REGISTER, reg.returncode, (reg.stderr or "").strip()[:200])))
+    elif reg.stdout.strip():
+        gaps.append(("testing_register", "the branch changes %s -- only the owner or the "
+                     "coordinator commits the register, on master" % TESTING_REGISTER))
+    return gaps
 
 
 def lifted_problem(s, tip):
@@ -919,10 +937,19 @@ def _abandon(db, repo, strand):
 
 def dequeue(db, repo, strand, at=None):
     """`merge --dequeue`: drop the queued rows of `strand`; an offer to it passes
-    on to the next queued merge (or the lease goes). Returns the rows dropped."""
+    on to the next queued merge (or the lease goes). Its train request goes
+    too (`withdrawn`, D82 close #1712): an open one, and a `riding` one no
+    live train holds; a live train keeps its riders. Returns the rows dropped."""
     at = at or store.now()
     res = resource(repo)
     with store.tx(db):
+        # review Minor: asked inside the transaction -- a train starting in
+        # between kept no riding row from `withdrawn`
+        rides = train_rides(db, repo)
+        states = REQUEST_SHOWN + (() if rides else ("riding",))
+        reqs = db.execute("UPDATE merge_requests SET state='withdrawn', reason='dequeued',"
+                          " updated_at=? WHERE repo=? AND strand=? AND state IN (%s)"
+                          % ",".join("?" * len(states)), (at, repo, strand) + states).rowcount
         ids = _abandon(db, repo, strand)
         row = db.execute("SELECT * FROM leases WHERE resource=?", (res,)).fetchone()
         nxt = None
@@ -942,7 +969,7 @@ def dequeue(db, repo, strand, at=None):
         # V2-A10: a dropped row moves every merge behind it up the queue, and
         # an offer passed on moves the next one to the head (re-check f+g).
         _ring(db)
-    return len(ids)
+    return len(ids) + reqs
 
 
 def release_tree(db, repo, holder, at=None):
@@ -1261,11 +1288,12 @@ def lane_room(host=None):
                 "; ".join("free %s with `%s`" % (n, _hygiene_cmd(n)) for n, _ in low)))], []
 
 
-def gaps_of(root, strands, base, no_pre=None, host=None):
+def gaps_of(root, strands, base, no_pre=None, host=None, lanes=True):
     """`[(strand, code, text)]` and notes: every gap a merge of `strands` would
     be refused at before its candidate, read-only, no lease. The order is the
     merge's: `review_first`, then plan-only or `preconditions`, then
-    `migration_order` against the open strands; the E-DT line beside them."""
+    `migration_order` against the open strands; the E-DT line beside them.
+    `lanes` False leaves the lanes' reserve out (a train request: the form only)."""
     gaps, tips = [], {}
     for s in strands:
         try:
@@ -1302,7 +1330,7 @@ def gaps_of(root, strands, base, no_pre=None, host=None):
         why = edt_problem(s) if s.head is not None else None
         if why:
             gaps.append((s.name, "no_edt", why))
-    lane_gaps, notes = lane_room(host)
+    lane_gaps, notes = lane_room(host) if lanes else ([], [])
     return gaps + lane_gaps, notes
 
 
@@ -1361,6 +1389,505 @@ def check(names, start=None, wave=None, host=None, no_pre=None, out_=None, err=N
     return REFUSE_EXIT if gaps else 0
 
 
+# --- the train's queue (D82 zug, #1684) ---------------------------------------------------
+#
+# `merge <S>` files a request and returns: the row lives in the store
+# (`merge_requests`, store migration 5) and outlasts the session that filed
+# it; `merge --queue` lists the open requests in queue order with the state of
+# each. A request whose form fails (`gaps_of` without the lanes: the receipt
+# covers the head, review, title, ...) stands `blocked` with its first reason
+# and every text beside it; the train takes only the `waiting` ones. A request
+# again for an open strand keeps its place and reads head and state anew, as
+# `--queue` does for every open request.
+
+REQUEST_OPEN = ("waiting", "blocked")
+# D82 zug, Auftrag 3: a culprit a red train handed back stands `returned` with
+# its station and log path -- shown by `merge --queue`, taken by no train,
+# until its requester files it anew (`merge <S>`, at the end of the queue).
+REQUEST_SHOWN = REQUEST_OPEN + ("returned",)
+# Fix round 1 (I2, minor): `merge --queue` lists the riders of a train too.
+REQUEST_LISTED = REQUEST_SHOWN + ("riding",)
+
+
+def request_queue(db, repo, states=REQUEST_OPEN):
+    """The requests of `repo` in `states` (the open ones) in queue order (filed
+    first, first)."""
+    return [dict(r) for r in db.execute(
+        "SELECT * FROM merge_requests WHERE repo=? AND state IN (%s) ORDER BY at, rowid"
+        % ",".join("?" * len(states)), (repo,) + tuple(states))]
+
+
+def request_state(root, name, wave, base):
+    """`(wave, head, state, reason, text)` of a request for `name` now."""
+    try:
+        s = Strand(root, name, wave)
+    except Refused as exc:
+        return wave, "", "blocked", exc.reason, exc.text
+    head = out(root, "rev-parse", "--verify", "--quiet", "%s^{commit}" % s.branch)
+    gaps, _ = gaps_of(root, [s], base, lanes=False)
+    if not gaps:
+        return os.path.basename(s.wdir), head, "waiting", None, None
+    return (os.path.basename(s.wdir), head, "blocked", gaps[0][1],
+            " | ".join(t for _, _, t in gaps))
+
+
+def file_request(db, repo, name, state, at, reopen=False):
+    """Write `state` (`request_state`) into the open request of `name`, or a
+    new one at the end of the queue; `(id, created)`. With `reopen` (a new
+    `merge <S>`) a `returned` request of `name` is filed anew at the end."""
+    wave, head, verdict, reason, text = state
+    with store.tx(db):
+        # D82 close (#1712): `riding` is read in the same transaction -- a
+        # train that took the row between the caller's look and this write
+        # made a second row of the same head (vorlauf, mr-5bd88e43f781).
+        row = db.execute("SELECT id, state FROM merge_requests WHERE repo=? AND strand=? AND state"
+                         " IN (?, ?, ?, ?) ORDER BY at DESC LIMIT 1",
+                         (repo, name) + REQUEST_SHOWN + ("riding",)).fetchone()
+        if row and row["state"] == "riding":
+            return row["id"], False
+        if row and row["state"] == "returned" and reopen:
+            db.execute("UPDATE merge_requests SET wave=?, head=?, state=?, reason=?, text=?,"
+                       " at=?, updated_at=? WHERE id=?",
+                       (wave, head, verdict, reason, text, at, at, row["id"]))
+            return row["id"], False
+        if row and row["state"] != "returned":
+            db.execute("UPDATE merge_requests SET wave=?, head=?, state=?, reason=?, text=?,"
+                       " updated_at=? WHERE id=?", (wave, head, verdict, reason, text, at, row["id"]))
+            return row["id"], False
+        rid = "mr-%s" % uuid.uuid4().hex[:12]
+        db.execute("INSERT INTO merge_requests (id, repo, strand, wave, head, state, reason, text,"
+                   " at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                   (rid, repo, name, wave, head, verdict, reason, text, at, at))
+    return rid, True
+
+
+def _request_line(state):
+    _, _, verdict, reason, text = state
+    return verdict if verdict == "waiting" or not reason else "%s [%s] %s" % (verdict, reason, text)
+
+
+# --- the one train (D82 zug, fix round 1: I1, I2) -----------------------------------------
+#
+# One train at a time: a train holds the lease `train:<repo>` from its start
+# -- through a wait in a cut -- to its end. Its holder names host, pid and a
+# nonce (`train_holder`); a holder whose process on this host is gone holds
+# nothing (`holder_alive`), so a killed train neither blocks the next one
+# nor keeps its riders: the next train takes the lease over and settles every
+# request still `riding` (`settle_riders`).
+
+def train_resource(repo):
+    """The lease of the one train of `repo`."""
+    return "train:%s" % repo
+
+
+def train_holder():
+    """`<host>:<pid>:<nonce>` -- one per train, even within one process."""
+    return "%s:%d:%s" % (own_name(), os.getpid(), uuid.uuid4().hex[:8])
+
+
+def holder_alive(holder):
+    """False only when `holder` (`train_holder`) names a process of this host
+    that is gone; a holder of another host or of another form counts as alive
+    (fail closed: never a second train)."""
+    host, _, rest = (holder or "").partition(":")
+    pid = rest.partition(":")[0]
+    if host != own_name() or not pid.isdigit():
+        return True
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def take_train(db, repo, holder, at):
+    """Take the train lease of `repo` for `holder`; False while a live
+    holder has it (a dead one's is taken over)."""
+    res = train_resource(repo)
+    with store.tx(db):
+        row = db.execute("SELECT holder FROM leases WHERE resource=?", (res,)).fetchone()
+        if row is not None and row["holder"] != holder and holder_alive(row["holder"]):
+            return False
+        db.execute("INSERT OR REPLACE INTO leases (resource, holder, run, taken_at, ttl_s,"
+                   " offered_to) VALUES (?,?,NULL,?,NULL,NULL)", (res, holder, at))
+    return True
+
+
+def train_rides(db, repo):
+    """The holder of the riding train of `repo`, or None (none, or a dead one)."""
+    holder = (store.lease_who(db, train_resource(repo)) or {}).get("holder")
+    return holder if holder and holder_alive(holder) else None
+
+
+def landed_merge(db, root, repo, row):
+    """The merge commit that landed request `row` (fix round 1, I3): a
+    `merges` row of its strand in state `merged` whose `merge_sha` is on
+    master and carries the request's head -- else None. Nothing else counts
+    as landed, least of all the absence of a refusal."""
+    head = row.get("head")
+    if not head:
+        return None
+    for m in db.execute("SELECT merge_sha FROM merges WHERE repo=? AND strand=? AND state='merged'"
+                        " AND merge_sha IS NOT NULL ORDER BY at DESC, rowid DESC",
+                        (repo, row["strand"])):
+        sha = m["merge_sha"]
+        if git(root, "merge-base", "--is-ancestor", head, sha).returncode == 0 \
+                and git(root, "merge-base", "--is-ancestor", sha, "master").returncode == 0:
+            return sha
+    return None
+
+
+def settle_riders(db, root, repo, at, out_):
+    """Every request still `riding` once a train holds the lease belongs to a
+    train that is gone: landed with its merge commit, else waiting again."""
+    for row in request_queue(db, repo, ("riding",)):
+        if landed_merge(db, root, repo, row):
+            _set_requests(db, [row["id"]], "landed", at)
+            continue
+        _set_requests(db, [row["id"]], "waiting", at)
+        out_.write("TRAIN takes back %s -- its train ended without landing it\n" % row["strand"])
+
+
+def request(names, repo="meclaw", start=None, wave=None, db=None, out_=None, clock=None,
+            starter=None, db_path=None):
+    """`merge <S> ...`: one request per strand into the queue, then return (0).
+    No lease, no candidate, no gate: the train does that (D82 zug). With
+    `starter` (the CLI: `spawn_train`) a train starts in the background when
+    none rides; a riding one takes the request on its next round."""
+    out_, clock = out_ or sys.stdout, clock or store.now
+    root = main_root(start or os.getcwd())
+    base = out(root, "rev-parse", "master")
+    own_db = db is None
+    db = db or store.open()
+    try:
+        filed = [strand_name(n) for n in names]
+        for name in filed:
+            # fix round 1 (minor): a strand that rides keeps its one row
+            if any(r["strand"] == name for r in request_queue(db, repo, ("riding",))):
+                out_.write("REQUESTED %s riding -- its train has it\n" % name)
+                continue
+            state = request_state(root, name, wave, base)
+            file_request(db, repo, name, state, clock(), reopen=True)
+            out_.write("REQUESTED %s %s\n" % (name, _request_line(state)))
+        if starter:
+            if train_rides(db, repo):
+                out_.write("TRAIN rides -- %s takes the next one\n" % ",".join(filed))
+            else:
+                log = starter(repo=repo, wave=wave, start=root, db_path=db_path)
+                out_.write("TRAIN started%s\n" % (" (log %s)" % log if log else ""))
+        return 0
+    finally:
+        if own_db:
+            store.close(db)
+
+
+def show_queue(repo="meclaw", start=None, wave=None, db=None, out_=None, clock=None):
+    """`merge --queue`: every open request, its state read anew, and every
+    returned one as the train left it (reason, station, log), one line each:
+    `QUEUE <n> <S> <state> <head> since <at>[ [<reason>] <text>]`."""
+    out_, clock = out_ or sys.stdout, clock or store.now
+    root = main_root(start or os.getcwd())
+    base = out(root, "rev-parse", "master")
+    own_db = db is None
+    db = db or store.open()
+    try:
+        rows = request_queue(db, repo, REQUEST_LISTED)
+        for n, row in enumerate(rows, 1):
+            if row["state"] in ("returned", "riding"):
+                state = (row["wave"], row["head"], row["state"], row["reason"], row["text"] or "")
+            else:
+                state = request_state(root, row["strand"], row["wave"] or wave, base)
+                file_request(db, repo, row["strand"], state, clock())
+            line = _request_line(state)
+            verdict, _, rest = line.partition(" ")
+            out_.write("QUEUE %d %s %s %s since %s%s\n" % (
+                n, row["strand"], verdict, (state[1] or "-")[:9], row["at"],
+                " " + rest if rest else ""))
+        if not rows:
+            out_.write("QUEUE empty\n")
+        return 0
+    finally:
+        if own_db:
+            store.close(db)
+
+
+def _set_requests(db, ids, state, at, reasons=None):
+    """Set the train's own state (`riding`, `landed`, `returned`, `waiting`) of
+    the requests `ids`; `reasons` maps an id to `(reason, text)`."""
+    with store.tx(db):
+        for rid in ids:
+            reason, text = (reasons or {}).get(rid, (None, None))
+            db.execute("UPDATE merge_requests SET state=?, reason=?, text=?, updated_at=?"
+                       " WHERE id=?", (state, reason, text, at, rid))
+
+
+def _refusals_since(db, seq):
+    """`{strand: (reason, text)}` of every `merge_refused` journaled after `seq`
+    (the text of a red culprit names its station and the gate log)."""
+    got = {}
+    for row in db.execute("SELECT data FROM journal WHERE event='merge_refused' AND seq>?"
+                          " ORDER BY seq", (seq,)):
+        data = json.loads(row["data"])
+        got[data.get("strand")] = (data.get("reason"), data.get("text"))
+    return got
+
+
+def train(repo="meclaw", start=None, wave=None, host=None, close=True, db=None, out_=None,
+          err=None, clock=None, sleep=None, wait=False):
+    """`merge --train` (D82 zug, #1684): every request waiting at the start whose
+    form is green (`request_state`, read anew) rides one train -- one candidate
+    with one merge commit per member in queue order, one gate planned from
+    master over their union, the tree lease for the whole ride (`merge` with
+    `train=True`). Requests filed during the ride take the next train, which
+    starts by itself once this one has landed. Returns 0, 1 (a member refused)
+    or 3 (the tree is held: the requests wait on; `wait` waits for it instead).
+
+    Auftrag 4: while a release cut is open (`cut_open`, between
+    `merge --release` and `publish`) the train waits without the tree,
+    looking again every `cut_poll_s` (`sleep`), and rides by itself once the
+    cut is out. A master move during the ride with paths no gate reads keeps
+    the verdict (`follow_master` in `land`)."""
+    out_, err = out_ or sys.stdout, err or sys.stderr
+    clock = clock or store.now
+    root = main_root(start or os.getcwd())
+    own_db = db is None
+    db = db or store.open()
+    me = train_holder()
+    try:
+        # fix round 1, I1: one train at a time, through its wait in a cut too
+        if not take_train(db, repo, me, clock()):
+            out_.write("TRAIN rides already (%s) -- it takes the queue\n"
+                       % train_rides(db, repo))
+            return 0
+        settle_riders(db, root, repo, clock(), out_)
+        n, rc, said = 0, 0, None
+        sleep = sleep or time.sleep
+        while True:
+            cut = cut_open(root)
+            if cut:
+                if cut != said:
+                    out_.write("TRAIN waits: the release cut %s is open (merge --release .. "
+                               "publish)\n" % cut)
+                    out_.flush()
+                    said = cut
+                sleep(cut_poll_s())
+                continue
+            base = out(root, "rev-parse", "master")
+            members = []
+            for row in request_queue(db, repo):
+                # D82 close (#1712): a strand already on master (the direct
+                # path, an old second row) is landed, never ridden again
+                if landed_merge(db, root, repo, row):
+                    _set_requests(db, [row["id"]], "landed", clock())
+                    continue
+                state = request_state(root, row["strand"], row["wave"] or wave, base)
+                file_request(db, repo, row["strand"], state, clock())
+                if state[2] == "waiting":
+                    # its wave and head as read now (fix round 1, I3)
+                    members.append(dict(row, wave=state[0], head=state[1]))
+            if not members:
+                # a request filed while this train still held the lease
+                # started none: look once more after letting go
+                store.lease_release(db, train_resource(repo), me)
+                if not request_queue(db, repo, ("waiting",)) \
+                        or not take_train(db, repo, me, clock()):
+                    if not n:
+                        out_.write("TRAIN empty\n")
+                    return rc
+                continue
+            n += 1
+            ids = [r["id"] for r in members]
+            names = [r["strand"] for r in members]
+            _set_requests(db, ids, "riding", clock())
+            out_.write("TRAIN %d %s\n" % (n, ",".join(names)))
+            out_.flush()
+            seq = db.execute("SELECT COALESCE(MAX(seq), 0) FROM journal").fetchone()[0]
+            got = merge(names, repo=repo, start=root,
+                        wave={r["strand"]: r["wave"] or wave for r in members},
+                        host=host, close=close, db=db, out_=out_, err=err, clock=clock,
+                        train=True, wait=wait)
+            if got == QUEUED_EXIT:
+                _set_requests(db, ids, "waiting", clock())
+                return QUEUED_EXIT
+            refused = _refusals_since(db, seq)
+            # Auftrag 3: the culprit goes back to its requester with the
+            # reason, the red station and the gate log. Fix round 1, I3: a
+            # member landed only with its merge commit on master; one that
+            # has neither a commit nor a refusal goes back too.
+            landed, back = [], {}
+            for r in members:
+                if landed_merge(db, root, repo, r):
+                    landed.append(r["id"])
+                elif r["strand"] in refused:
+                    back[r["id"]] = refused[r["strand"]]
+                else:
+                    back[r["id"]] = ("not_landed", "train %d ended (exit %s) without a merge "
+                                     "commit of %s on master" % (n, got, r["strand"]))
+            _set_requests(db, list(back), "returned", clock(), back)
+            _set_requests(db, landed, "landed", clock())
+            if got != 0 or back:
+                rc = REFUSE_EXIT
+    finally:
+        store.lease_release(db, train_resource(repo), me)
+        if own_db:
+            store.close(db)
+
+
+# --- D82 zug, Auftrag 4: a move no gate reads, the cut ---------------------------------
+
+# How many times a train follows master's plans-only moves before the
+# fast-forward decides (`master_moved` as today): a move between the last
+# look and the ref update is caught there.
+FOLLOW_ROUNDS = 5
+
+
+def no_gate_reads(path, wave=None):
+    """The allowlist of a master move a train follows (`turnaround.offending`
+    with its reader rules on top): plans and reports under `plans/` -- the
+    corridor fixtures, `plans/adr/` and every path a test or script names
+    fail the reader rules, fail closed."""
+    parts = path.split("/")
+    return (len(parts) >= 2 and parts[0] == "plans"
+            and not any(c in ("", ".", "..") for c in parts))
+
+
+def plans_only_move(root, base, now):
+    """`(paths, bad)` of master's move `base..now`: `bad` (`{path: why}`)
+    names every path some gate reads; empty `bad` = the move is plans-only."""
+    try:
+        paths = turnaround.changed(root, base, now)
+    except ValueError as exc:
+        return [], {"?": str(exc)}
+    return paths, turnaround.offending(paths, root, allow=no_gate_reads)
+
+
+def rebase_candidate(cand, base, now, head, paths):
+    """Set the candidate's commits `base..head` (first parent: the members'
+    merge commits, the goldens, a cut) on `now`: each again with its own tree
+    plus master's move of `paths`, its other parents, author and message.
+    Returns `{old: new}`. A path the candidate writes as well is no plans-only
+    follow: Refused `master_moved`."""
+    try:
+        both = sorted(set(turnaround.changed(cand, base, head)) & set(paths))
+    except ValueError as exc:
+        raise Refused("master_moved", "master moved %s..%s: %s" % (base[:9], now[:9], exc))
+    if both:
+        raise Refused("master_moved", "master moved %s..%s on paths the train writes too: %s"
+                      % (base[:9], now[:9], ", ".join(both[:5])))
+    revs = out(cand, "rev-list", "--first-parent", "--reverse", "%s..%s" % (base, head)).split()
+    moved = {}
+    for p in paths:
+        entry = out(cand, "ls-tree", now, "--", p)
+        moved[p] = entry.split("\t", 1)[0].split() if entry else None
+    tmp = tempfile.mkdtemp(prefix="train-rebase-")
+    env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, "index"))
+    mapped = {base: now}
+    try:
+        for rev in revs:
+            git(cand, "read-tree", rev, check=True, env=env)
+            for p, entry in moved.items():
+                if entry:
+                    git(cand, "update-index", "--add", "--cacheinfo",
+                        "%s,%s,%s" % (entry[0], entry[2], p), check=True, env=env)
+                else:
+                    git(cand, "update-index", "--force-remove", "--", p, check=True, env=env)
+            tree = git(cand, "write-tree", check=True, env=env).stdout.strip()
+            parents = out(cand, "rev-list", "--parents", "-n", "1", rev).split()[1:]
+            who = out(cand, "log", "-1", "--format=%an%x00%ae%x00%aI", rev).split("\0")
+            msg = os.path.join(tmp, "msg")
+            with open(msg, "w", encoding="utf-8") as fh:
+                fh.write(git(cand, "log", "-1", "--format=%B", rev).stdout)
+            argv = ["commit-tree", tree]
+            for par in parents:
+                argv += ["-p", mapped.get(par, par)]
+            cenv = dict(os.environ, GIT_AUTHOR_NAME=who[0], GIT_AUTHOR_EMAIL=who[1],
+                        GIT_AUTHOR_DATE=who[2]) if len(who) == 3 else None
+            mapped[rev] = git(cand, *(argv + ["-F", msg]), check=True, env=cenv).stdout.strip()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return mapped
+
+
+def follow_master(ctx, cand, base, head, per):
+    """Before the ref update of a train: has master moved since `base` only
+    with paths no gate reads (`plans_only_move`), the candidate is set on the
+    new master (`rebase_candidate`) and the verdict stays -- the gated code
+    tree is the landed one. `per` (member -> merge commit, ...) follows in
+    place; returns `(head, base)`. Any other move: Refused `master_moved`."""
+    root = ctx["root"]
+    for _ in range(FOLLOW_ROUNDS):
+        now = out(root, "rev-parse", "master")
+        if not now or now == base:
+            break
+        paths, bad = plans_only_move(root, base, now)
+        if bad:
+            raise Refused("master_moved", "master moved %s..%s under the lease with paths a "
+                          "gate reads: %s" % (base[:9], now[:9], turnaround.describe(bad)))
+        mapped = rebase_candidate(cand, base, now, head, paths)
+        for name, row in list(per.items()):
+            per[name] = (mapped.get(row[0], row[0]),) + tuple(row[1:])
+        ctx["err"].write("merge: master moved %s..%s with paths no gate reads (%s) -- the "
+                         "candidate is set on %s, the verdict stays\n" % (
+                             base[:9], now[:9], ", ".join(paths[:5]), now[:9]))
+        got = ctx.setdefault("rebased", {"from": base, "paths": []})
+        got["onto"] = now
+        got["paths"] = sorted(set(got["paths"]) | set(paths))
+        base, head = now, mapped.get(head, head)
+    return head, base
+
+
+def cut_open(root):
+    """The version x.y.z of an open release cut, else None: master's workspace
+    version has its released `## [x.y.z]` section (`merge --release`) and no
+    tag `vx.y.z` yet (`release.sh publish` tags it, after its fast-forward
+    of master). Between the two a train waits (D82 zug, Auftrag 4)."""
+    cargo = git(root, "show", "master:Cargo.toml")
+    ws = versions.workspace_version(cargo.stdout) if cargo.returncode == 0 else None
+    if not ws:
+        return None
+    log = git(root, "show", "master:%s" % CHANGELOG)
+    if log.returncode != 0 or ws not in (_released(log.stdout) or {}):
+        return None
+    if git(root, "rev-parse", "-q", "--verify", "refs/tags/v%s" % ws).returncode == 0:
+        return None
+    return ws
+
+
+def cut_poll_s():
+    """Seconds between two looks of a train waiting through a cut
+    (`MECLAW_TRAIN_CUT_POLL_SECS`, default 60)."""
+    try:
+        return max(1, int(os.environ.get("MECLAW_TRAIN_CUT_POLL_SECS", "60")))
+    except ValueError:
+        return 60
+
+
+def spawn_train(repo="meclaw", wave=None, start=None, db_path=None):
+    """Start `merge --train --wait` in the background (its own session) and
+    return its log path: the requester returns at once, the train rides and
+    waits for a held tree instead of exit 3."""
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    log = os.path.join(state_dir(), "merge", "train-%s-%s.log" % (stamp, uuid.uuid4().hex[:6]))
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "pipeline.py")
+    argv = [sys.executable, script, "merge", "--train", "--wait", "--repo", repo]
+    argv += ["--wave", wave] if wave else []
+    argv += ["--db", db_path] if db_path else []
+    with open(log, "ab") as fh:
+        subprocess.Popen(argv, cwd=start or os.getcwd(), stdin=subprocess.DEVNULL, stdout=fh,
+                         stderr=subprocess.STDOUT, start_new_session=True)
+    return log
+
+
+def self_start():
+    """The CLI's starter of a request (`spawn_train`), or None when
+    `MECLAW_TRAIN_SELF_START=0` (the kit's tests)."""
+    return None if os.environ.get("MECLAW_TRAIN_SELF_START", "1") == "0" else spawn_train
+
+
 def _event(db, name, mid, strand, base, **extra):
     data = {"merge": mid, "strand": strand, "base": base}
     data.update({k: v for k, v in extra.items() if v is not None})
@@ -1405,17 +1932,21 @@ def close_candidate(root, path):
 
 def merge_into(cand, refs):
     """`git merge --no-ff --no-commit` of `refs`; the corpus is regenerated, never merged,
-    a conflict of pure additions under `## [Unreleased]` of CHANGELOG.md keeps both
-    sides (`unreleased_union`, OR-TM-7), and every released `## [x.y.z]` stays master's
-    (`keep_released`, OR-TM-12). Returns the resolution line, or None."""
+    a conflict under `## [Unreleased]` of CHANGELOG.md is resolved by `changelog_union`
+    (OR-TM-7; any number of refs, across a release cut of master, D82 #1684), and every
+    released `## [x.y.z]` stays master's (`keep_released`, OR-TM-12). Returns the
+    resolution line, or None."""
     res = git(cand, "merge", "--no-ff", "--no-commit", *refs)
     if res.returncode == 0:
         return keep_released(cand)
+    if len(refs) > 1:
+        return _batch_union(cand, refs, res)
     conflicts = out(cand, "diff", "--name-only", "--diff-filter=U").split()
     union = None
-    if conflicts and len(refs) == 1 and CHANGELOG in conflicts:
-        union = unreleased_union(*(_stage(cand, n, CHANGELOG) for n in (1, 2, 3)))
-    if (conflicts and len(refs) == 1 and all(c in CORPUS or c == CHANGELOG for c in conflicts)
+    if conflicts and CHANGELOG in conflicts:
+        union = _union_or_abort(cand, _stage(cand, 2, CHANGELOG),
+                                [(_stage(cand, 1, CHANGELOG), _stage(cand, 3, CHANGELOG))])
+    if (conflicts and all(c in CORPUS or c == CHANGELOG for c in conflicts)
             and (union or CHANGELOG not in conflicts)):
         for c in conflicts:
             if c == CHANGELOG:
@@ -1427,8 +1958,83 @@ def merge_into(cand, refs):
         moved = keep_released(cand)
         return "; ".join(x for x in ((union or (None, None))[1], moved) if x) or None
     git(cand, "merge", "--abort")
-    raise Refused("batch_conflict" if len(refs) > 1 else "merge_conflict",
+    raise Refused("merge_conflict",
                   "conflict in %s" % (", ".join(conflicts) or res.stderr.strip()[:200]))
+
+
+def _union_or_abort(cand, ours, members):
+    """`changelog_union`; its refusal aborts the merge in `cand` first."""
+    try:
+        return changelog_union(ours, members)
+    except Refused:
+        git(cand, "merge", "--abort")
+        git(cand, "reset", "-q", "--hard", "HEAD")
+        raise
+
+
+def _batch_union(cand, refs, failed):
+    """The octopus of `refs` failed (it leaves no stages and takes no merge driver).
+    Merge once more with each ref's CHANGELOG.md set to master's, so git merges
+    every other file as the batch would; then the merge of the real refs takes that
+    tree and CHANGELOG.md is `changelog_union` of master and every member (its
+    text and its merge base with master). A conflict anywhere else refuses
+    `batch_conflict`, as before."""
+    git(cand, "merge", "--abort")
+    git(cand, "reset", "-q", "--hard", "HEAD")
+
+    def refuse(why):
+        git(cand, "merge", "--abort")
+        git(cand, "reset", "-q", "--hard", "HEAD")
+        raise Refused("batch_conflict", "conflict in %s" % why)
+
+    first = failed.stderr.strip()[:200]
+    blob = out(cand, "rev-parse", "--verify", "-q", "HEAD:%s" % CHANGELOG)
+    ours = _show(cand, "HEAD", CHANGELOG)
+    if not blob or ours is None:
+        refuse(first)
+    members, alias = [], []
+    for ref in refs:
+        mb = out(cand, "merge-base", "HEAD", ref)
+        members.append((_show(cand, mb, CHANGELOG) if mb else None, _show(cand, ref, CHANGELOG)))
+        alias.append(_with_changelog(cand, ref, blob))
+        if alias[-1] is None:
+            refuse(first)
+    if git(cand, "merge", "--no-ff", "--no-commit", *alias).returncode != 0:
+        refuse(first)
+    tree = out(cand, "write-tree")
+    git(cand, "merge", "--abort")
+    git(cand, "reset", "-q", "--hard", "HEAD")
+    union = _union_or_abort(cand, ours, members)
+    if union is None:
+        refuse(CHANGELOG)
+    git(cand, "merge", "--no-ff", "--no-commit", "-s", "ours", *refs, check=True)
+    git(cand, "read-tree", "-u", "--reset", tree, check=True)
+    with open(os.path.join(cand, CHANGELOG), "w", encoding="utf-8") as fh:
+        fh.write(union[0])
+    git(cand, "add", "--", CHANGELOG, check=True)
+    moved = keep_released(cand)
+    return "; ".join(x for x in (union[1], moved) if x)
+
+
+def _show(cand, rev, rel):
+    res = git(cand, "show", "%s:%s" % (rev, rel))
+    return res.stdout if res.returncode == 0 else None
+
+
+def _with_changelog(cand, ref, blob):
+    """A dangling commit on `ref` whose CHANGELOG.md is the blob `blob`, or None."""
+    index = os.path.join(out(cand, "rev-parse", "--absolute-git-dir"), "changelog-union.index")
+    env = dict(os.environ, GIT_INDEX_FILE=index)
+    try:
+        if (git(cand, "read-tree", ref, env=env).returncode != 0
+                or git(cand, "update-index", "--add", "--cacheinfo",
+                       "100644,%s,%s" % (blob, CHANGELOG), env=env).returncode != 0):
+            return None
+        tree = git(cand, "write-tree", env=env).stdout.strip()
+    finally:
+        if os.path.exists(index):
+            os.remove(index)
+    return out(cand, "commit-tree", tree, "-p", ref, "-m", "changelog union") or None
 
 
 CHANGELOG = "CHANGELOG.md"
@@ -1524,17 +2130,51 @@ def _entries(lines):
     return sum(1 for line in lines if line.startswith(("- ", "* ")))
 
 
-def unreleased_union(base, ours, theirs):
-    """`(text, line)` of CHANGELOG.md with both sides' additions under
-    `## [Unreleased]` (OR-TM-7, K15: a list conflict cost a full strand re-gate),
-    or None. Everything outside that body must be untouched by one side; each
-    side keeps every line of the base body in its `### ` section, a section
-    being a heading and its occurrence (`_sections`: a heading twice is two
-    sections, none lost); a section both add stands once. `line` names the file
-    and the entries each side added."""
+def changelog_union(ours, members):
+    """`(text, line)` of CHANGELOG.md: master's text `ours` with the additions of every
+    member under `## [Unreleased]` (OR-TM-7, K15: a list conflict cost a full strand
+    re-gate; D82 #1684: any number of members, W2 batch_conflict), or None.
+    `members` is a list of `(base, text)`: a member's CHANGELOG.md and the one it
+    branched from; they fold into master one after the other, in order (`_fold`).
+    Has master cut a release since a member's base (OR-W3-29: 0.90.3 cut, every
+    waiting strand pulled master and gated again), the member's entries follow
+    into the new `[Unreleased]` and the released section stays as master has it;
+    a member that changes or drops a line master released refuses
+    `released_changed`, naming the version and the line. `line` names the
+    file, a cut, and the entries each side added."""
+    text, master, added, cuts = ours, None, [], []
+    for base, theirs in members:
+        step = _fold(base, text, theirs)
+        if step is None:
+            return None
+        text, ours_added, theirs_added, cut = step
+        master = ours_added if master is None else master
+        added.append(theirs_added)
+        cuts += [v for v in cut if v not in cuts]
+    strands = ("strand +%d" % added[0] if len(added) == 1
+               else "strands %s" % ", ".join("+%d" % n for n in added))
+    if cuts:
+        return text, "%s [Unreleased]: master cut [%s], %s entries follow into the new [Unreleased]" % (
+            CHANGELOG, "], [".join(cuts), strands)
+    return text, "%s [Unreleased]: %s kept, master +%d, %s entries" % (
+        CHANGELOG, "both sides" if len(added) == 1 else "all sides", master or 0, strands)
+
+
+def _fold(base, ours, theirs):
+    """One member into `ours`: `(text, ours_added, theirs_added, cut)` -- entry
+    counts and the versions master released since `base` --, or None. Without a
+    cut every line of the base body stays where it is, both sides' additions
+    around it (master first); outside that body at most one side changes. Across
+    a cut `_follow` takes the member's additions."""
     parts = [_unreleased(t) for t in (base, ours, theirs)]
     if None in parts:
         return None
+    rel = _released(base), _released(ours)
+    if None in rel:
+        return None
+    cut = [v for v in rel[1] if v not in rel[0]]
+    if cut:
+        return _follow(base, ours, theirs, parts, cut)
     (bh, bb, bt), (oh, ob, ot), (th, tb, tt) = parts
     outside = [(bh, bt), (oh, ot), (th, tt)]
     if outside[1] != outside[0] and outside[2] != outside[0] and outside[1] != outside[2]:
@@ -1559,8 +2199,79 @@ def unreleased_union(base, ours, theirs):
         secs.append((k, joined[0]))
         added[0], added[1] = added[0] + joined[1], added[1] + joined[2]
     text = "\n".join(head + _body((pre[0], secs)) + tail)
-    return text, "%s [Unreleased]: both sides kept, master +%d, strand +%d entries" % (
-        CHANGELOG, _entries(added[0]), _entries(added[1]))
+    return text, _entries(added[0]), _entries(added[1]), []
+
+
+def _follow(base, ours, theirs, parts, cut):
+    """A member from before master's cut of `cut`: master's text, its pure additions
+    to the base body taken into master's `[Unreleased]` (`_take`). A base line
+    the member changes or drops, now released by master, refuses
+    `released_changed` by name; so does a member's change of a released section
+    of its base. Any other change outside the body: None."""
+    (bh, bb, bt), (oh, ob, ot), (th, tb, tt) = parts
+    if (th, tt) != (bh, bt):
+        mine, yours = _released(base), _released(theirs)
+        for version, lines in (mine or {}).items():
+            if yours is not None and yours.get(version) != lines:
+                raise Refused(RELEASED_CHANGED, _changed_line(
+                    version, lines, yours.get(version, [])))
+        return None
+    docs = [_sections(b) for b in (bb, ob, tb)]
+    if None in docs:
+        return None
+    (bp, bs), into, (tp, ts) = docs
+    known, moved = dict(bs), []
+    for key, b_lines, t_lines in [(None, bp, tp)] + [
+            (k, known.get(k, []), lines) for k, lines in ts]:
+        gaps = _gaps(b_lines, t_lines)
+        if gaps is None:
+            released = _released(ours)
+            line = _first_dropped(b_lines, t_lines)
+            version = next((v for v in cut if line in released[v]), cut[0])
+            raise Refused(RELEASED_CHANGED, "%s [%s] has `%s` released; the strand changes it, "
+                          "a merge moves only its additions to [Unreleased]"
+                          % (CHANGELOG, version, line))
+        moved.append((key, sum(gaps, [])))
+    dropped = [k for k, _ in bs if k not in dict(ts)]
+    if dropped:
+        raise Refused(RELEASED_CHANGED, "%s [%s] has `%s` released; the strand drops it"
+                      % (CHANGELOG, cut[0], dropped[0][0]))
+    moved = [(k, lines) for k, lines in moved if lines]
+    text = "\n".join(oh + _body(_take(into, moved)) + ot)
+    return text, _entries(ob), _entries(sum((x for _, x in moved), [])), cut
+
+
+def _first_dropped(base, side):
+    """The first line of `base` that `side` does not keep in order."""
+    k = 0
+    for line in side:
+        if k < len(base) and line == base[k]:
+            k += 1
+    return base[k] if k < len(base) else ""
+
+
+def _changed_line(version, master, cand):
+    """The refusal text of a released section `[version]` the strand changed: the
+    first line of master's section it does not keep."""
+    line = _first_dropped(master, cand) or next(
+        (a for a, b in zip(master, cand) if a != b), master[0] if master else "")
+    return ("%s [%s] differs from master at `%s`; a merge moves only pure additions of a "
+            "released section to [Unreleased]" % (CHANGELOG, version, line))
+
+
+def _take(doc, moved):
+    """`doc` (`_sections` of an `[Unreleased]` body) with `moved` -- `[(key, lines)]`,
+    key None for the lines above the first `### ` -- taken in: into the section of
+    the same heading and occurrence, a new one at the end, an entry it carries
+    already once."""
+    pre, secs = list(doc[0]), [(h, list(lines)) for h, lines in doc[1]]
+    for heading, lines in moved:
+        into = pre if heading is None else next((x for h, x in secs if h == heading), None)
+        if into is None:
+            into = []
+            secs.append((heading, into))
+        into += [line for line in lines if not line.strip() or line not in into]
+    return pre, secs
 
 
 RELEASED_CHANGED = "released_changed"
@@ -1651,9 +2362,10 @@ def keep_released(cand):
             theirs.get(v) == lines for v, lines in ours.items()):
         return None
 
-    def refuse(what, why=None):
+    def refuse(what, why=None, line=None):
         git(cand, "merge", "--abort")
-        raise Refused(RELEASED_CHANGED, "%s %s differs from master; a merge moves only pure "
+        raise Refused(RELEASED_CHANGED, line if line is not None else
+                      "%s %s differs from master; a merge moves only pure "
                       "additions of a released section to [Unreleased]" % (CHANGELOG, what)
                       if why is None else "%s %s: the strand's additions cannot move, %s"
                       % (CHANGELOG, what, why))
@@ -1666,7 +2378,7 @@ def keep_released(cand):
             continue
         added = _added(lines, theirs[version]) if version in theirs else None
         if added is None:
-            refuse("[%s]" % version)
+            refuse("[%s]" % version, line=_changed_line(version, lines, theirs.get(version, [])))
         moved += added
         versions_.append(version)
     chunks = _chunks(text.split("\n"))
@@ -1674,14 +2386,7 @@ def keep_released(cand):
     doc = _sections(chunks[at[0]][1:]) if len(at) == 1 else None
     if doc is None:
         refuse("[%s]" % "], [".join(versions_), _no_target(chunks, at))
-    pre, secs = doc[0], [(h, list(lines)) for h, lines in doc[1]]
-    for heading, lines in moved:
-        into = pre if heading is None else next((x for h, x in secs if h == heading), None)
-        if into is None:
-            into = []
-            secs.append((heading, into))
-        into += [line for line in lines if not line.strip() or line not in into]
-    chunks[at[0]] = chunks[at[0]][:1] + _body((pre, secs))
+    chunks[at[0]] = chunks[at[0]][:1] + _body(_take(doc, moved))
     chunks = [ours[_released_key(c)] if _released_key(c) in versions_ else c for c in chunks]
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(sum(chunks, [])))
@@ -1828,9 +2533,12 @@ def golden_lane(db, ctx):
     merge G-a 12:15): `pipeline.py test` binds to a held lease of the gate
     holder, and the merge holds none -- its gate gets its lane from the
     admission. So the merge point leases one for the generator from the same
-    armed pool (`--host`, else a lane the pool leaves it), with no queue place
-    (as its gate, kit find (h)), never past the token (no
-    MECLAW_STRAND_TOKEN_SKIP). Returns the holder to give back after the merge
+    armed pool (`--host`, else a lane the pool leaves it), never past the token
+    (no MECLAW_STRAND_TOKEN_SKIP). At a full pool it waits for its place, as
+    the merge gate behind it waits for its admission
+    (`schedule.lease_take_waiting`, a place of class merge; W3 kit find
+    OR-W3-150, d82 lease): `queue=False` refused the merge (golden_failed)
+    there. A wait that ends without a lane still refuses it. Returns the holder to give back after the merge
     gate (`golden_give_back`); None when the holder -- or the member a batch
     speaks for (`golden_speaker`) -- already holds its lane (the strand's own
     lease stays its own) or the pool is not armed (the generator's own check
@@ -1842,8 +2550,8 @@ def golden_lane(db, ctx):
     # pid: the merge process uses the lease from the generator through the
     # merge gate -- its life is the lease's; no `tree`: the candidate tree is
     # the merge's own and goes away, a lane tree it is not (re-check RC-GK2 M2).
-    res = schedule.lease_take(db, holder, lane=ctx.get("host") or None, pid=os.getpid(),
-                              queue=False)
+    res = schedule.lease_take_waiting(db, holder, lane=ctx.get("host") or None,
+                                      pid=os.getpid())
     if res.code != 0:
         raise Refused("golden_failed", "no lane for the generator (not judged): %s"
                       % (res.err or res.out).strip())
@@ -1997,45 +2705,74 @@ def build_candidate(root, base, strands, label, extra_kinds=None):
     """Merge, number, cascade and commit; returns `(path, sha, result, satellites)`."""
     cand = open_candidate(root, base, label)
     try:
-        tips = [out(root, "rev-parse", s.branch) for s in strands]
-        resolved = merge_into(cand, tips)
-        changed = out(cand, "diff", "--name-only", "--cached", base).split()
-        kinds = {}
-        for s in strands:
-            for name, kind in s.doc["kind"].items():
-                rank = versions.KINDS.index
-                if name not in kinds or rank(kind) > rank(kinds[name]):
-                    kinds[name] = kind
-        kinds.update(extra_kinds or {})
-        own = candidate_versions(cand)
-        try:
-            result = own.assign(cand, base, changed, kinds, repo=root,
-                                before_round=regenerate_corpus,
-                                history={"issues": [i for s in strands for i in s.issues]})
-            repos = [p for p in os.environ.get("MECLAW_SATELLITE_REPOS", "").split(os.pathsep)
-                     if p]
-            moved = {n: (v["from"], v["to"]) for n, v in result["versions"].items()}
-            satellites = own.satellite_pins(repos, moved)
-            own.add_changelog(cand, own.changelog_line(
-                result, [i for s in strands for i in s.issues]))
-        except own.VersionError as exc:
-            if own is versions:
-                raise
-            # the caller knows the running kit's class, not the candidate's
-            raise versions.VersionError(str(exc)) from exc
-        clean_roadmap(cand, [i for s in strands for i in s.issues])
-        if resolved:
-            result["resolved"] = resolved
-        # V2-A17: what the merge point itself wrote (numbers, cascade, corpus,
-        # changelog) -- the working tree against the merged index.
-        result["merge_point"] = out(cand, "diff", "--name-only").split()
-        git(cand, "add", "-u", check=True)
-        # The secret guard (pre-commit hook) runs on the candidate commit too.
-        git(cand, "commit", "-q", "-m", message(strands, result, satellites), check=True)
-        return cand, out(cand, "rev-parse", "HEAD"), result, satellites
+        return (cand,) + _merge_point(root, cand, base, strands, extra_kinds)
     except BaseException:
         close_candidate(root, cand)
         raise
+
+
+def build_train(root, base, strands, label):
+    """D82 zug (#1684): the candidate of a train -- one merge commit per member,
+    in queue order, each numbered on the one before (versions, pins, changelog
+    line, roadmap of that member alone). Returns `(path, [(strand, sha, result,
+    satellites)])`; a member that does not merge raises `Refused` with
+    `.strand` naming it."""
+    cand = open_candidate(root, base, label)
+    try:
+        chain, prev = [], base
+        for s in strands:
+            try:
+                sha, result, sats = _merge_point(root, cand, prev, [s])
+            except Refused as exc:
+                exc.strand = s.name
+                raise
+            chain.append((s, sha, result, sats))
+            prev = sha
+        return cand, chain
+    except BaseException:
+        close_candidate(root, cand)
+        raise
+
+
+def _merge_point(root, cand, base, strands, extra_kinds=None):
+    """Merge `strands` into `cand` (at `base`), number, cascade and commit;
+    returns `(sha, result, satellites)`."""
+    tips = [out(root, "rev-parse", s.branch) for s in strands]
+    resolved = merge_into(cand, tips)
+    changed = out(cand, "diff", "--name-only", "--cached", base).split()
+    kinds = {}
+    for s in strands:
+        for name, kind in s.doc["kind"].items():
+            rank = versions.KINDS.index
+            if name not in kinds or rank(kind) > rank(kinds[name]):
+                kinds[name] = kind
+    kinds.update(extra_kinds or {})
+    own = candidate_versions(cand)
+    try:
+        result = own.assign(cand, base, changed, kinds, repo=root,
+                            before_round=regenerate_corpus,
+                            history={"issues": [i for s in strands for i in s.issues]})
+        repos = [p for p in os.environ.get("MECLAW_SATELLITE_REPOS", "").split(os.pathsep)
+                 if p]
+        moved = {n: (v["from"], v["to"]) for n, v in result["versions"].items()}
+        satellites = own.satellite_pins(repos, moved)
+        own.add_changelog(cand, own.changelog_line(
+            result, [i for s in strands for i in s.issues]))
+    except own.VersionError as exc:
+        if own is versions:
+            raise
+        # the caller knows the running kit's class, not the candidate's
+        raise versions.VersionError(str(exc)) from exc
+    clean_roadmap(cand, [i for s in strands for i in s.issues])
+    if resolved:
+        result["resolved"] = resolved
+    # V2-A17: what the merge point itself wrote (numbers, cascade, corpus,
+    # changelog) -- the working tree against the merged index.
+    result["merge_point"] = out(cand, "diff", "--name-only").split()
+    git(cand, "add", "-u", check=True)
+    # The secret guard (pre-commit hook) runs on the candidate commit too.
+    git(cand, "commit", "-q", "-m", message(strands, result, satellites), check=True)
+    return out(cand, "rev-parse", "HEAD"), result, satellites
 
 
 # --- the gate ---------------------------------------------------------------------------
@@ -2184,11 +2921,28 @@ def run_gate(tree, ctx):
                MECLAW_GATE_CACHE_FROM=",".join(ctx.get("cache_from") or []))
     env.pop("MECLAW_GATE_STRAND_RUN", None)
     env.pop("MECLAW_GATE_WAVE", None)
+    # D82 close (#1712, lease review A M8): the admission wait ends while
+    # tree:master still holds (TTL_S, renewed before the gate only) -- half of
+    # it for the wait, the rest for the gate; a longer wait lost the tree to a
+    # second merge and ended lease_lost after the whole gate.
+    # Review Minor: a broken value is the default with a line (it raised here),
+    # and below 1 s the wait is 1 (`int` made "0", which the gate refuses).
+    try:
+        wait = schedule.wait_secs(os.environ, "MECLAW_ADMISSION_WAIT_SECS", "14400")
+    except schedule.ScheduleError as exc:
+        print("merge: %s -- the default 14400 s holds" % exc, file=sys.stderr)
+        wait = 14400.0
+    env["MECLAW_ADMISSION_WAIT_SECS"] = str(max(1, int(min(wait, TTL_S // 2))))
     if ctx.get("wave"):  # the detached merge tree names its wave: full_pass (#1165)
         env["MECLAW_GATE_WAVE"] = ctx["wave"]
     # w1 stapelmerge (#1603): a batch whose stack receipt covers it speaks like ONE strand.
     if ctx.get("strand_run") and (len(ctx.get("strands") or []) == 1 or ctx.get("stack")):
         env["MECLAW_GATE_STRAND_RUN"] = ctx["strand_run"]
+    elif ctx.get("train"):
+        # D82 zug: the train plans from master like a strand gate of the union
+        # of its members (the gate reads MECLAW_GATE_TRAIN; until it does, the
+        # merge mode floors it -- more, never less).
+        env["MECLAW_GATE_TRAIN"] = "1"
     else:
         env["MECLAW_GATE_NARROW"] = "0"
     t0 = datetime.datetime.now()
@@ -2590,6 +3344,18 @@ def land_plan_only(db, ctx, s, base):
 MERGE_GATE_SKIPPED = "merge_gate: skipped (release gate follows)"
 
 
+def culprit_text(verdict):
+    """The refusal text of a gate that was not GREEN: its line, the red
+    stations and the log path (D82 zug, Auftrag 3: the culprit goes back to its
+    requester with station and log)."""
+    parts = [verdict["line"]]
+    if verdict.get("red"):
+        parts.append("red: %s" % "; ".join(verdict["red"]))
+    if verdict.get("log"):
+        parts.append("log %s" % verdict["log"])
+    return " -- ".join(parts)
+
+
 def land(db, ctx, strands, base, depth=0):
     """Candidate -> gate -> fast-forward for `strands`; bisects a red batch.
 
@@ -2600,25 +3366,41 @@ def land(db, ctx, strands, base, depth=0):
     steps = steps_of(ctx)
     steps.at("candidate")
     try:
-        cand, sha, result, sats = build_candidate(root, base, strands, label)
+        if ctx.get("train"):
+            cand, chain = build_train(root, base, strands, label)
+        else:
+            cand, sha, result, sats = build_candidate(root, base, strands, label)
+            chain = [(s, sha, result, sats) for s in strands]
     except Refused as exc:
         steps.fail()
+        bad = getattr(exc, "strand", None)
+        if bad and len(strands) > 1:
+            # D82 zug: the member that does not merge into the train goes back
+            # with its reason, the others ride on (the return is Auftrag 3).
+            rest = [s for s in strands if s.name != bad]
+            return [(bad, "refused", exc.reason, exc.text)] + land(db, ctx, rest, base, depth)
         if exc.reason == "batch_conflict" or len(strands) == 1:
             return [(s.name, "refused", exc.reason, exc.text) for s in strands]
         raise
     except versions.VersionError as exc:
         steps.fail()
         return [(s.name, "refused", "version_conflict", str(exc)) for s in strands]
-    resolved = result.get("resolved")
+    per = {s.name: (msha, mres, msats) for s, msha, mres, msats in chain}
+    sha = chain[-1][1]
+    resolved = "; ".join(dict.fromkeys(
+        r["resolved"] for _, _, r, _ in chain if r.get("resolved"))) or None
     if resolved:
         ctx["err"].write("merge: resolved %s\n" % resolved)
     gctx = {"rev": sha, "base": base, "label": label, "strands": [s.name for s in strands],
             "cache_from": [ctx["receipts"][s.name]["run"] for s in strands],
-            "strand_run": (ctx["receipts"][strands[0].name]["run"] if len(strands) == 1
-                           else None),
+            "strand_run": (ctx["receipts"][strands[0].name]["run"]
+                           if len(strands) == 1 and not ctx.get("train") else None),
             "host": ctx.get("host"), "wave": os.path.basename(strands[0].wdir.rstrip("/")),
             "holder": gate_holder(strands), "wait": bool(ctx.get("wait"))}
-    hits = golden_hits(cand, result.get("merge_point") or [])
+    if ctx.get("train"):
+        gctx["train"] = True
+    hits = golden_hits(cand, list(dict.fromkeys(
+        p for _, _, r, _ in chain for p in r.get("merge_point") or [])))
     goldens = None
     if hits:
         # V2-A17: the goldens follow the merge point's own writes, in the
@@ -2628,6 +3410,8 @@ def land(db, ctx, strands, base, depth=0):
         try:
             hold_tree(db, repo, ctx["holder"])
             sha, goldens = follow_goldens(cand, gctx, hits, ctx["err"], db=db)
+            last = chain[-1][0].name   # the goldens amend the last merge commit
+            per[last] = (sha,) + per[last][1:]
         except Refused as exc:
             steps.fail()
             close_candidate(root, cand)
@@ -2646,7 +3430,16 @@ def land(db, ctx, strands, base, depth=0):
         # fix round on the same tip before any further merge
         # (docs/development-rules.md section 7).
         follows = bool((ctx.get("release") or {}).get("gate_follows"))
-        if not follows:
+        if not follows and ctx.get("train"):
+            # D82 zug (#1684): one plan from master over the union of the
+            # members -- the plan a strand gate of that union gets. Master's
+            # move up to `base` was gated by the train that landed it.
+            gctx["gate_base"] = base
+            gctx["gate_reuse"] = ("train: from master over %d members (%s) -- the union "
+                                  "of the members, master's move is gated" % (
+                                      len(strands), ", ".join(s.name for s in strands)))
+            ctx["err"].write("merge: gate base %s -- %s\n" % (base[:9], gctx["gate_reuse"]))
+        elif not follows:
             gctx["gate_base"], gctx["gate_reuse"] = gate_base(root, base, strands, ctx,
                                                               resolved=resolved)
             if len(strands) > 1 and gctx["gate_base"] != base:
@@ -2656,10 +3449,11 @@ def land(db, ctx, strands, base, depth=0):
             ctx["err"].write("merge: gate base %s -- %s\n" % (
                 (gctx["gate_base"] or "?")[:9], gctx["gate_reuse"]))
         for s in strands:
-            _set_merge(db, mids[s.name], state="gating", versions=result["versions"],
-                       pins=result["pins"])
-            _event(db, "merge_gated", mids[s.name], s.name, base, merge_sha=sha,
-                   versions=result["versions"], resolved=resolved,
+            msha, mres, _ = per[s.name]
+            _set_merge(db, mids[s.name], state="gating", versions=mres["versions"],
+                       pins=mres["pins"])
+            _event(db, "merge_gated", mids[s.name], s.name, base, merge_sha=msha,
+                   versions=mres["versions"], resolved=resolved,
                    gate="SKIPPED" if follows else None)
         steps.done()
         steps.at("gate")
@@ -2709,7 +3503,7 @@ def land(db, ctx, strands, base, depth=0):
                 done = land(db, ctx, strands[:half], base, depth + 1)
                 now = out(root, "rev-parse", "master")
                 return done + land(db, ctx, strands[half:], now, depth + 1)
-            return [(s.name, "refused", reason, verdict["line"]) for s in strands]
+            return [(s.name, "refused", reason, culprit_text(verdict)) for s in strands]
         else:
             steps.done()
         head, cut_date = sha, None
@@ -2721,6 +3515,9 @@ def land(db, ctx, strands, base, depth=0):
             steps.done()
         steps.at("ref-update")
         hold_tree(db, repo, ctx["holder"])
+        if ctx.get("train"):
+            # D82 zug, Auftrag 4: a plans-only move of master keeps the verdict.
+            head, base = follow_master(ctx, cand, base, head, per)
         aside = fast_forward(root, base, head)
         steps.done()
     except Refused as exc:
@@ -2733,6 +3530,7 @@ def land(db, ctx, strands, base, depth=0):
     if cut_date:
         ctx["out"].write("release-cut: %s %s %s\n" % (ctx["release"]["version"], head, cut_date))
     for s in strands:
+        sha, result, sats = per[s.name]
         ctx.setdefault("landed", {})[s.name] = {
             "merge": sha, "cut": (ctx["release"]["version"], head, cut_date) if cut_date else None}
         _set_merge(db, mids[s.name], state="merged", merge_sha=sha)
@@ -2762,11 +3560,16 @@ def land(db, ctx, strands, base, depth=0):
                                   "date": cut_date}
         if resolved:
             doc["resolved"] = resolved
+        if ctx.get("train"):
+            doc["train"] = [x.name for x in strands]
+            if ctx.get("rebased"):
+                doc["rebased"] = dict(ctx["rebased"])
         merge_receipt(ctx, s.wdir, "merge-%s" % s.name, sha, doc)
-    ctx["out"].write("%s\n" % versions.version_line(result))
-    ctx["out"].write("%s\n" % versions.pins_line(result))
-    ctx["out"].write("%s\n" % versions.left_line(result))
-    return [(s.name, "merged", None, sha) for s in strands]
+    for result in {id(r): r for _, _, r, _ in chain}.values():
+        ctx["out"].write("%s\n" % versions.version_line(result))
+        ctx["out"].write("%s\n" % versions.pins_line(result))
+        ctx["out"].write("%s\n" % versions.left_line(result))
+    return [(s.name, "merged", None, per[s.name][0]) for s in strands]
 
 
 def waited(db, repo, mids, fresh):
@@ -2787,8 +3590,11 @@ def waited(db, repo, mids, fresh):
 
 def merge(names, repo="meclaw", start=None, wave=None, host=None, no_pre=None, close=True,
           db=None, out_=None, err=None, wait=False, clock=None, release=None, intro=None,
-          today=None, release_gate_follows=False):
+          today=None, release_gate_follows=False, train=False):
     """`pipeline.py merge`: returns the exit code (0 merged, 1 refused, 3 queued).
+
+    `train` (D82 zug, `train()`): the members ride as a train -- one merge commit
+    each in their order, the gate planned from master over all of them.
 
     `wait` (`--wait`) blocks in the queue instead of exit 3 (`take_tree_waiting`).
     `clock` is the kit clock (`store.now`) of the queue row and the lease take:
@@ -2811,7 +3617,9 @@ def merge(names, repo="meclaw", start=None, wave=None, host=None, no_pre=None, c
     taken = False
     steps = None
     try:
-        strands = [Strand(root, n, wave) for n in names]
+        # a train passes each member's wave (fix round 1, I3)
+        strands = [Strand(root, n, wave.get(n) if isinstance(wave, dict) else wave)
+                   for n in names]
         for s in strands:
             mids[s.name], new = pick_row(db, repo, s.name, base, clock, wait)
             if new:
@@ -2911,7 +3719,7 @@ def merge(names, repo="meclaw", start=None, wave=None, host=None, no_pre=None, c
         ctx = {"root": root, "repo": repo, "host": host, "mids": mids, "out": out_,
                "receipts": {}, "holder": holder, "err": err, "steps": steps, "wait": wait,
                "wait_s": waited(db, repo, mids, created if not said else set()),
-               "release": rel}
+               "release": rel, "train": train}
         ready, plans_only, tips = [], [], {}
         steps.at("preconditions")
         for s in strands:
@@ -2952,6 +3760,11 @@ def merge(names, repo="meclaw", start=None, wave=None, host=None, no_pre=None, c
             except Refused as exc:
                 _refuse(db, mids[s.name], s.name, base, exc.reason, exc.text, err)
         steps.done(None if len(ready) + len(plans_only) == len(strands) else "RED")
+        # OR-D82-187: the members a stack carries close with its merge -- read
+        # before the landing, after it their heads are on master.
+        named = {s.name for s in strands}
+        members = {s.name: [m for m in contained_strands(root, s.wdir, s.branch)
+                            if m not in named] for s in ready + plans_only}
         results = []
         for s in plans_only:
             results += land_plan_only(db, ctx, s, base)
@@ -2971,14 +3784,18 @@ def merge(names, repo="meclaw", start=None, wave=None, host=None, no_pre=None, c
                     # master has moved: a close that fails is a note for
                     # `strand.sh close`, never a refusal of a done merge.
                     s = next(x for x in strands if x.name == name)
-                    try:
-                        if close_issues(s, do=True, out_=out_, err=err,
-                                        landed=ctx.get("landed", {}).get(name)):
-                            err.write("merge: %s merged, the issue close failed -- run "
-                                      "strand.sh close\n" % name)
-                    except Refused as exc:
-                        err.write("merge: %s merged, close refused (%s): %s\n"
-                                  % (name, exc.reason, exc.text))
+                    wave_of = os.path.basename(s.wdir.rstrip("/"))
+                    for one in [name] + members.get(name, []):
+                        try:
+                            c = s if one == name else Strand(root, one, wave_of)
+                            if close_issues(c, do=True, out_=out_, err=err,
+                                            landed=ctx.get("landed", {}).get(name)
+                                            if one == name else None):
+                                err.write("merge: %s merged, the issue close failed -- "
+                                          "run strand.sh close\n" % one)
+                        except Refused as exc:
+                            err.write("merge: %s merged, close refused (%s): %s\n"
+                                      % (one, exc.reason, exc.text))
         steps.done()
         for path in ctx.get("receipt_files", ()):
             receipt_steps(path, steps.rows)
@@ -3001,7 +3818,7 @@ def merge(names, repo="meclaw", start=None, wave=None, host=None, no_pre=None, c
 def _refuse(db, mid, strand, base, reason, text, err, quiet=False):
     if mid:
         _set_merge(db, mid, state="refused")
-        _event(db, "merge_refused", mid, strand, base, reason=reason)
+        _event(db, "merge_refused", mid, strand, base, reason=reason, text=text)
     if not quiet:
         err.write("merge: %s refused (%s): %s\n" % (strand, reason, text))
 
@@ -3374,7 +4191,32 @@ def close_issues(s, do=False, out_=None, err=None, gh=None, landed=None):
 # --- CLI --------------------------------------------------------------------------------
 
 def _cmd_merge(args):
-    names = [strand_name(n) for n in (args.batch or args.strand or "").split(",") if n]
+    db = (lambda: store.open(args.db)) if args.db else (lambda: None)
+    if args.train:
+        if args.queue or args.names or args.strand or args.batch or args.check \
+                or args.dequeue or args.release or args.now:
+            print("merge: --train stands alone -- it takes the queue", file=sys.stderr)
+            return 2
+        return train(repo=args.repo, wave=args.wave, host=args.host,
+                     close=not args.no_close, db=db(), wait=args.wait)
+    if args.now and (len(args.names) != 1 or args.queue or args.strand or args.batch):
+        print("merge: --now merges one strand at once (merge <S> --now)", file=sys.stderr)
+        return 2
+    if args.queue or (args.names and not args.now):
+        named = [o for o, v in (("--strand", args.strand), ("--batch", args.batch),
+                                ("--check", args.check), ("--dequeue", args.dequeue),
+                                ("--release", args.release)) if v]
+        if named or (args.queue and args.names):
+            print("merge: %s stands alone -- not beside %s" % (
+                "--queue" if args.queue else "a request (merge <S> ...)",
+                ", ".join(named or ["a strand name"])), file=sys.stderr)
+            return 2
+        if args.queue:
+            return show_queue(repo=args.repo, wave=args.wave, db=db())
+        return request(args.names, repo=args.repo, wave=args.wave, db=db(),
+                       starter=self_start(), db_path=args.db)
+    names = [strand_name(n) for n in (args.batch or args.strand or ",".join(args.names))
+             .split(",") if n]
     if not names:
         print("merge: name the strand (--strand <S>) or the batch (--batch <S1,S2>)",
               file=sys.stderr)
@@ -3454,6 +4296,16 @@ def _cmd_close(args):
 
 def register(sub):
     p = sub.add_parser("merge", help="merge a strand (or a batch) into master over the tree lease")
+    p.add_argument("names", nargs="*", metavar="S",
+                   help="file a request per strand into the train's queue and return (D82 zug)")
+    p.add_argument("--queue", action="store_true",
+                   help="list the train's queue, the state of each request read anew")
+    p.add_argument("--train", action="store_true",
+                   help="run the train: every waiting request with a green form in one "
+                        "candidate and one gate; the next train follows by itself")
+    p.add_argument("--now", action="store_true",
+                   help="merge <S> --now: this one strand alone and at once, before the next "
+                        "train (a tool fix of a running wave)")
     p.add_argument("--strand")
     p.add_argument("--batch", help="S1,S2,... in one candidate; a red batch bisects")
     p.add_argument("--wave")

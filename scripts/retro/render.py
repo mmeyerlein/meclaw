@@ -60,7 +60,7 @@ def retro_md(wave: str, rows, evidence: dict, spec: dict,
     """The wave's own retro, capped at 40 lines."""
     runs = evidence["runs"]
     red = sum(1 for r in runs if r["verdict"] == "RED")
-    total, form = evidence["findings"]
+    found = evidence["findings"]
     breaches = _breaches(rows)
     out = [
         f"# Retro — {wave}",
@@ -74,7 +74,8 @@ def retro_md(wave: str, rows, evidence: dict, spec: dict,
          if provisional else "") +
         f"Quellen: {len(evidence['strands'])} Strang-Berichte · "
         f"{len(runs)} Strang-Gate-Läufe ({red} rot) · "
-        f"{total} Review-Funde ({form} Form) · "
+        f"{sum(found.values())} Review-Funde ({found['form']} Form, "
+        f"{found['content']} Inhalt, {found['unmarked']} ohne Marke) · "
         f"{len(evidence['orchestrators'])} Sitzungen mit "
         f"{len(evidence['agents'])} Agenten ({len(evidence['builders'])} Bauer).",
         "",
@@ -189,9 +190,11 @@ def readme(spec: dict) -> str:
         "* A missing source is `n/a` with its reason, never a red verdict and "
         "never an abort. The exit code is always 0; `--check <wave>` returns 1 "
         "only when the wave has no `retro.md` at all.",
-        "* Q5 splits form from substance over a wording vocabulary. That is a "
-        "heuristic meant to move with the share a human review would find, not "
-        "to reproduce it.",
+        "* Q5 counts the reviewer's mark, set on every finding as `[Form]` or "
+        "`[Inhalt]` (in square brackets, in the finding's heading, table row or "
+        "text), in the first review section only; a fix round or a checked-ok "
+        "list after it does not count. A finding without a mark, or with both, "
+        "is counted apart and never classified from its words.",
         "* Q2 reads the section under a run's own summary line, which ends "
         "where the next run begins, and asks two questions of it: does it "
         "name a drift, a measured flake or a foreign session, and does it "

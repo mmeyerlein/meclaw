@@ -1,7 +1,7 @@
-# `figure@2.1.12`
+# `figure@3.0.0`
 
 A character in a shared world, built as an onion: inside, an unchanged
-[`simple-agent@2`](../simple-agent/), the agent of a colony (one model behind a curator, a
+[`simple-agent@3`](../simple-agent/), the agent of a colony (one model behind a curator, a
 memory, the turn door; affinity, access and the llm-registry are the colony's); around it, two
 adapters. `world` speaks the world's lanes, `phone` speaks to a
 colony exactly the way a human channel does. The world stands beside the figure, never inside
@@ -18,7 +18,7 @@ agent's contract lanes to the figure's rim (below).
 |---|---|---|
 | `world` | `code`, resident | the world adapter and the ONLY sender into the agent's turn door: every turn (world, phone, interview) runs through it, one at a time |
 | `phone` | `code`, warm | the handset: turns a message of the figure into a human-channel `turn`, and an `answer` on that channel into a phone turn |
-| `simple-agent` | ref [`simple-agent@2`](../simple-agent/) | the agent itself, referenced, never copied |
+| `simple-agent` | ref [`simple-agent@3`](../simple-agent/) | the agent itself, referenced, never copied |
 
 No model cell and no memory of its own: both are the agent's. No grant, no `access` and no
 `affinity`: those are the colony's, in the figure as in the agent. The frozen 1.x
@@ -57,7 +57,7 @@ arrives.
 A world turn whose model answers in text alone, without a single world call, has moved nothing
 in the world. The agent then asks once more: the world turn names its menu and `phone_message`
 as `hop.required_tools` with `required_mode: "any"` (one call of any of them is enough) and the
-words of the follow-up as `required_ask`, and the door of `simple-agent@2` sends one follow-up
+words of the follow-up as `required_ask`, and the door of `simple-agent@3` sends one follow-up
 turn in the same session with the same menu, asking the model to choose one action from the
 world's tools. In mode `any` the follow-up's first model call must call a tool
 (`tool_choice: "required"`, on the Anthropic wire `{"type": "any"}`); the calls after a result
@@ -163,17 +163,20 @@ of the figure.
 
 ## Identity
 
-The figure's identity is its own entry `entity:<agent_id>` in the colony's affinity: the AIeOS
-document of `simple-agent/enrol` (`identity`), written by the agent's enrolment on a commit
-receipt that concerns it (a boot, a manifest), through the figure's rim (`affinity_propose`
-with `context.sa_enrol`, back on `in_propose_ack`). The pack of that entry reaches the agent on
-`in_pack`. Keep `simple-agent/door` and `simple-agent/enrol` on the same `agent_id`, and keep it
-the figure's id.
+The figure's identity is its own entry `entity:<agent_id>` in the colony's affinity: the name and
+core entries of `simple-agent/enrol` (`identity_entries`, a list of `{class, value}` with class
+`name` or `core`), written by the agent's enrolment as the agent itself (one `replace_entries`
+per class, origin `set`) on a commit receipt that concerns it (a boot, a manifest), through the
+figure's rim (`affinity_propose` with `context.sa_enrol`, back on `in_propose_ack`). No document
+travels: the figure's name comes from its `name` entries, its self-image from its `core`
+entries. The pack of that entry reaches the agent on `in_pack`. Keep `simple-agent/door` and
+`simple-agent/enrol` on the same `agent_id`, and keep it the figure's id.
 
 The figure reads no one else's entry. Its turns name no counterpart, so the agent asks the
-colony's affinity for no brief, and the enrolment discloses one field, the figure's own AIeOS,
-to the figure itself (the default of `enrol/disclose`; the figure's ref sets nothing else). A
-colony keeps it that way: no disclosure of the member's entry to the figure.
+colony's affinity for no brief, and the enrolment releases the figure's own two classes,
+`entry:name` and `entry:core`, to the figure itself (the default of `enrol/disclose`; the
+figure's ref sets nothing else). A colony keeps it that way: no disclosure of the member's entry
+to the figure.
 
 ## Tools
 
@@ -183,7 +186,7 @@ tools; the world's tools stay client tools of each turn and never become the age
 
 ## The colony's lanes
 
-The figure is sealed. It carries every contract lane of `simple-agent@2` on its own rim, one
+The figure is sealed. It carries every contract lane of `simple-agent@3` on its own rim, one
 level deeper (the agent's README, "Embedding one level deeper"): a lane that docks inside the
 agent docks at the same cells under `./simple-agent`, and what is required of the agent is
 required of the figure. The colony's manifest draws them; the figure draws none outward.
@@ -221,7 +224,7 @@ shipped value whole (no deep merge), so `phone` is given as a whole object.
 | `world` | `phone` | `{enabled, speaker, contact}`: `enabled` offers `phone_message` (human-sim only), `speaker` is the switch above, `contact` the name a phone turn names its sender with |
 | `world` | `phone_replies_max` | `4`: answers on the handset that open a phone turn per world day; over it `phone_capped` |
 | `world` | `extra_tools` | `[]`: client tools offered on every turn beside the world's menu (above) |
-| `simple-agent/<cell>` | every `simple-agent@2` param | addressed by the cell's path inside the agent, e.g. `simple-agent/brain` (`model`, `reasoning_effort`, `x_title`, `http_referer`), `simple-agent/door` (`agent_id`, `start_memories`), `simple-agent/enrol` (`agent_id`, `identity`), every model cell and `simple-agent/tools/web_search` (`credential_grant_id`, at birth), `simple-agent/door` and `simple-agent/collector/assemble` (`round_idle_ms`, both the same value) |
+| `simple-agent/<cell>` | every `simple-agent@3` param | addressed by the cell's path inside the agent, e.g. `simple-agent/brain` (`model`, `reasoning_effort`, `x_title`, `http_referer`), `simple-agent/door` (`agent_id`, `start_memories`), `simple-agent/enrol` (`agent_id`, `identity_entries`), every model cell and `simple-agent/tools/web_search` (`credential_grant_id`, at birth), `simple-agent/door` and `simple-agent/collector/assemble` (`round_idle_ms`, both the same value) |
 
 The app attribution is the agent's: every model cell of `simple-agent` and its embedder
 (`simple-agent/memory-hive/embed`, since GH #1315) carry `x_title` and `http_referer`, and an instance names its origin there (`<product> <colony>`).
@@ -247,7 +250,7 @@ reads its runs out of the message log; the exits delete them.
 ## Pins
 
 `crates/meclaw-cells/tests/figure/figure_template.rs`: three children and the ref to
-`simple-agent@2`, the world and phone lanes, the contract lanes of the agent one level deeper,
+`simple-agent@3`, the world and phone lanes, the contract lanes of the agent one level deeper,
 no grant and no access, no own tool family, no counterpart on any turn, the extra tools, no old
 names and no product names, the required role and its two frames, and the adapters' answers to
 each lane. `crates/meclaw-cells/tests/figure/figure_turns.rs`: the turns in a colony with the

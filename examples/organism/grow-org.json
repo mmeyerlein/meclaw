@@ -4,7 +4,7 @@
     "add_nodes": [
       {
         "name": "acme",
-        "template": "org@2.2.34"
+        "template": "org@2.3.0"
       }
     ],
     "add_edges": [
@@ -137,6 +137,21 @@
         "from": "./acme",
         "to": ".",
         "condition": "has(hop.route) && hop.route == 'conversations'"
+      },
+      {
+        "from": "./acme",
+        "to": ".",
+        "condition": "has(hop.route) && hop.route == 'entry_proposed'"
+      },
+      {
+        "from": "./acme",
+        "to": ".",
+        "condition": "has(hop.route) && hop.route == 'entry_changed'"
+      },
+      {
+        "from": "./acme",
+        "to": ".",
+        "condition": "has(hop.route) && hop.route == 'entries_result'"
       }
     ]
   }

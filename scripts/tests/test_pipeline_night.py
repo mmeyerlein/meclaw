@@ -52,12 +52,19 @@ _ENV = mock.patch.dict(os.environ, {"MECLAW_PIPELINE_METRICS_URL": "", "MECLAW_G
                                     "MECLAW_LANES_FILE": os.devnull})
 
 
+# d82 vollauf (#1688): the report runs the night's full passes; the machine's own
+# trees (core, soul2me, orga) never reach a test -- a test names its trees.
+_NO_TREES = mock.patch.object(night, "full_repos", return_value=[])
+
+
 def setUpModule():
     store_isolation.isolate()
     _ENV.start()
+    _NO_TREES.start()
 
 
 def tearDownModule():
+    _NO_TREES.stop()
     _ENV.stop()
     store_isolation.restore()
 
@@ -916,6 +923,419 @@ class NightLaneIsFreeTest(unittest.TestCase):
         self.assertIsNone(night.lane_name(db, now=NOW))
         # an expired lease frees its lane
         self.assertEqual("lane-a", night.lane_name(db, now="2026-10-08T02:00:00Z"))
+
+
+class _GitRunner(FakeRunner):
+    """Answers `git rev-parse` per tree from `tips` {path: (branch, sha, head)};
+    every other argv (a gate, a build) is recorded and ends with `rc`."""
+
+    def __init__(self, tips, rc=0):
+        super().__init__()
+        self.tips, self.rc = tips, rc
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(list(argv))
+        if argv[:2] == ["git", "-C"] and "rev-parse" in argv:
+            branch, sha, head = self.tips.get(argv[2], (None, None, None))
+            if argv[-1] == "HEAD":
+                return subprocess.CompletedProcess(argv, 0 if head else 128, (head or "") + "\n", "")
+            ok = branch and argv[-1] == "refs/heads/%s" % branch
+            return subprocess.CompletedProcess(argv, 0 if ok else 1, (sha + "\n") if ok else "", "")
+        return subprocess.CompletedProcess(argv, self.rc, "", "")
+
+    def gates(self):
+        return [c for c in self.calls if "gate" in c]
+
+
+def _full_run(db, run, repo, rev, verdict="GREEN", cache="off", full=True, at="2026-10-07T10:00:00Z",
+              mode="integration"):
+    data = {"run": run, "mode": mode, "repo": repo, "rev": rev, "base": "b",
+            "stations": [], "reason": {}, "cache_known": 0, "dirty": False}
+    if cache:
+        data["cache"] = cache
+    if full:
+        data["full_pass"] = {"why": "--full", "since": None, "run": None}
+    events.emit(db, "pass_planned", "status", data, run=run, at=at)
+    events.emit(db, "pass_ended", "status",
+                {"run": run, "verdict": verdict, "secs": 60, "lane_seconds": 120,
+                 "critical_path_s": 50, "rounds": 1, "cache_hits": 0, "stations": {}},
+                run=run, at=at)
+
+
+def _arm_pool(test, db, lanes):
+    from scripts.pipeline import schedule
+    hosts = pathlib.Path(tempfile.mkdtemp())
+    test.addCleanup(__import__("shutil").rmtree, hosts, True)
+    path = hosts / "lanes"
+    path.write_text("".join("%s ssh %s.invalid\n" % (n, n) for n in lanes.split(",")))
+    test.assertEqual(0, schedule.lease_init(db, lanes=lanes, lanes_file=str(path)).code)
+    for name in lanes.split(","):
+        db.execute("INSERT OR REPLACE INTO runners (name, state) VALUES (?, 'on')", (name,))
+    return schedule
+
+
+REPOS3 = (("meclaw", "/t/core"), ("soul2me", "/t/soul2me"), ("orga", "/t/orga"))
+TIPS3 = {"/t/core": ("master", "c1", "c1"), "/t/soul2me": ("main", "s2", "s2"),
+         "/t/orga": ("master", "o1", "o1")}
+
+
+class NightFullPassTest(unittest.TestCase):
+    """d82 vollauf (#1688): once a night, per repo whose master or main moved
+    since its last GREEN full pass, one pass without cache, selection or equality
+    rule -- the plan is pinned, never the hour."""
+
+    def test_a_full_strand_gate_is_no_full_pass(self):
+        # D82 close (#1712, vorlauf Teil 2 M2): `strand.sh gate --full` (strand
+        # mode, cache off) on the tip read as the night's full pass, and the
+        # night skipped a suite the run never ran; release and integration count
+        db, _tmp = _store(self)
+        _full_run(db, "run-c", "meclaw", "c1", mode="strand")
+        plans, _ = night.plan_full_passes(db, _GitRunner(TIPS3), repos=REPOS3)
+        self.assertIn("meclaw", [p["repo"] for p in plans])
+        _full_run(db, "run-r", "meclaw", "c1", mode="release")
+        plans, _ = night.plan_full_passes(db, _GitRunner(TIPS3), repos=REPOS3)
+        self.assertNotIn("meclaw", [p["repo"] for p in plans])
+
+    def test_the_pool_and_the_lane_lease_of_the_coverage_build_differ(self):
+        # D82 close (#1712, vorlauf Teil 2 M5 tried and kept): the pool's
+        # reconcile keeps every live row of `schedule.COVERAGE_HOLDER`; under
+        # one name the released pool lease held the lane until its TTL
+        from scripts.pipeline import coverage, schedule
+        self.assertEqual(schedule.COVERAGE_HOLDER,
+                         coverage._lease_holder(types.SimpleNamespace(strand="coverage")))
+        self.assertNotEqual(schedule.COVERAGE_HOLDER, night.COVERAGE_HOLDER)
+
+    def test_a_refused_pool_lease_names_its_last_line(self):
+        # D82 close (#1712, vorlauf Teil 2 M4): the line said "['...']"
+        from scripts.pipeline import schedule
+        db, _tmp = _store(self)
+        _arm_pool(self, db, "lane-p")
+        res = types.SimpleNamespace(code=3, lane=None, err="first\nlast words", out="")
+        with mock.patch.object(schedule, "lease_take", return_value=res):
+            lane, why = night.pool_lane(db, night.COVERAGE_HOLDER)
+        self.assertEqual((None, "no pool lane by lease (exit 3): last words"), (lane, why))
+
+    def test_the_night_runs_one_full_pass_per_moved_repo(self):
+        db, _tmp = _store(self)
+        _full_run(db, "run-c", "meclaw", "c1")                 # core: GREEN full pass on its tip
+        _full_run(db, "run-s", "soul2me", "s1")                # soul2me moved since s1
+        _full_run(db, "run-s2", "soul2me", "s2", verdict="RED")  # a red one on the tip counts not
+        _full_run(db, "run-o", "orga", "o1", cache=None)       # with the cache: no full pass
+        plans, lines = night.plan_full_passes(db, _GitRunner(TIPS3), repos=REPOS3)
+        self.assertEqual(["soul2me", "orga"], [p["repo"] for p in plans])
+        self.assertEqual({"soul2me": "s2", "orga": "o1"}, {p["repo"]: p["rev"] for p in plans})
+        self.assertEqual("main", plans[0]["branch"])
+        self.assertTrue(any("meclaw" in ln and "c1" in ln and "not moved" in ln for ln in lines),
+                        lines)
+        # a tree not checked out on its tip is never planned from (the gate plans the tree)
+        tips = dict(TIPS3, **{"/t/orga": ("master", "o2", "o-old")})
+        plans, lines = night.plan_full_passes(db, _GitRunner(tips), repos=REPOS3)
+        self.assertEqual(["soul2me"], [p["repo"] for p in plans])
+        self.assertTrue(any("orga" in ln and "not on" in ln for ln in lines), lines)
+
+    def test_the_full_pass_takes_nothing_from_the_cache(self):
+        db, _tmp = _store(self)
+        plans, _lines = night.plan_full_passes(db, _GitRunner(TIPS3), repos=REPOS3)
+        self.assertEqual(3, len(plans))
+        for p in plans:
+            argv = p["argv"]
+            self.assertIn("gate", argv)
+            sat = p["repo"] != "meclaw"
+            # the full suite / every lab directory; the core plans the release
+            # gate's stations (d82 L4, `test_the_night_full_pass_runs_the_release_stations`)
+            self.assertEqual("integration" if sat else "release", argv[argv.index("gate") + 1])
+            self.assertIn("--full", argv)               # no narrowing, no equality rule
+            self.assertEqual("off", argv[argv.index("--cache") + 1])
+            self.assertEqual(p["path"], argv[argv.index("--repo") + 1])
+            self.assertEqual("off", p["env"]["MECLAW_GATE_CACHE"])
+            # the satellites' switch (d82 satkit #1695): no selection, no store
+            self.assertEqual("1" if sat else None, p["env"].get("MECLAW_SATELLITE_FULL"))
+
+    def test_the_night_full_pass_runs_the_release_stations(self):
+        # d82 L4 (delta-w3 § 5): the core's night pass plans the release gate's
+        # station set, export tree included, so no station runs for the first
+        # time in a cut. It is a pass, never a release: no release.py, no tag,
+        # no push, its holder no release class (`schedule._release_class`).
+        from scripts.pipeline import plan as plan_mod, schedule
+        db, _tmp = _store(self)
+        plans, _lines = night.plan_full_passes(db, _GitRunner(TIPS3), repos=REPOS3)
+        core = next(p for p in plans if p["repo"] == "meclaw")
+        argv = core["argv"]
+        mode = argv[argv.index("gate") + 1]
+        self.assertEqual("release", mode)
+        self.assertIn("--full", argv)
+        self.assertFalse(any("release.py" in str(a) for a in argv), argv)
+        self.assertFalse(any(w in argv for w in ("--tag", "--push", "--now")), argv)
+        # D82 close (#1712, delta 01c860b70d): the mode the gate asks with
+        self.assertFalse(schedule._release_class(core["holder"], "", mode=night.NIGHT_CORE_MODE))
+        gp = plan_mod._gp()
+        names = {s.name for s in gp.plan(["README.md"], mode, repo=str(REPO))}
+        names_i = {s.name for s in gp.plan(["README.md"], "integration", repo=str(REPO))}
+        release_only = {"export-tree-tests", "crate-isolation", "deny-advisories"}
+        self.assertTrue(release_only <= names, sorted(names))
+        self.assertFalse(release_only & names_i, sorted(names_i))
+        # the satellites keep their integration with the full switch
+        for p in plans:
+            if p["repo"] != "meclaw":
+                self.assertEqual("integration", p["argv"][p["argv"].index("gate") + 1])
+
+    def test_the_night_run_takes_only_pool_lanes(self):
+        db, _tmp = _store(self)
+        schedule = _arm_pool(self, db, "lane-p")
+        # lane-x is on and free, but not in the armed pool (OR-W3-46: build03)
+        db.execute("INSERT INTO runners (name, state) VALUES ('lane-x', 'on')")
+        self.assertEqual("lane-p", night.lane_name(db))
+        held = []
+
+        class Holding(_GitRunner):
+            def __call__(self, argv, **kwargs):
+                if "gate" in argv:   # what the pool says while the night's gate runs
+                    held.extend((h["strand"], h.get("lane"))
+                                for h in schedule._load(db)["holders"])
+                return super().__call__(argv, **kwargs)
+
+        runner = Holding({"/t/core": ("master", "c1", "c1")})
+        # the lane tree is empty after the pass: the release's probe says so
+        with mock.patch.object(schedule, "_lane_tree_procs", return_value=[]):
+            lines = night.run_full_passes(db, runner, repos=REPOS3[:1])
+        gates = runner.gates()
+        self.assertEqual(1, len(gates), lines)
+        self.assertEqual("lane-p", gates[0][gates[0].index("--host") + 1])
+        # by lease from the pool, in the program class, given back after the pass
+        holder = night.NIGHT_WAVE + "/vollauf-meclaw"
+        self.assertEqual([(holder, "lane-p")], held)
+        self.assertFalse(schedule._release_class(holder))
+        self.assertEqual([], schedule._load(db)["holders"], lines)
+        # while a wave holds the one pool lane, lane-x stays out for the map too
+        self.assertEqual(0, schedule.lease_take(db, "w3/s", tree="").code)
+        self.assertIsNone(night.lane_name(db))
+
+    def test_the_night_run_yields_to_a_wave(self):
+        db, _tmp = _store(self)
+        schedule = _arm_pool(self, db, "lane-p,lane-q")
+        self.assertEqual(0, schedule.lease_take(db, "w3/s", tree="").code)  # lane-p
+        self.assertEqual(0, schedule.lease_take(db, "w3/t", tree="").code)  # lane-q
+        self.assertEqual(3, schedule.lease_take(db, "w3/u", tree="").code)  # waits
+        self.assertEqual(0, schedule.lease_release(db, "w3/t", force=True).code)
+        # lane-q is free again, but a wave's strand waits for it
+        runner = _GitRunner({"/t/core": ("master", "c1", "c1")})
+        lines = night.run_full_passes(db, runner, repos=REPOS3[:1])
+        self.assertEqual([], runner.gates(), lines)
+        self.assertTrue(any("yields" in ln for ln in lines), lines)
+        self.assertIsNone(night.lane_name(db))
+        # a live run of a wave on a pool lane: the night yields as well
+        db2, _tmp2 = _store(self)
+        _arm_pool(self, db2, "lane-p,lane-q")
+        db2.execute("INSERT INTO items (id, key, type, state, doc) VALUES ('wp-1', 'w3/s', "
+                    "'workpackage', 'active', ?)",
+                    (json.dumps({"run": "run-1", "lane": "lane-p",
+                                 "deadline_at": "2099-10-08T03:00:00Z"}),))
+        runner = _GitRunner({"/t/core": ("master", "c1", "c1")})
+        lines = night.run_full_passes(db2, runner, repos=REPOS3[:1])
+        self.assertEqual([], runner.gates(), lines)
+        self.assertIsNone(night.lane_name(db2))
+
+    def test_a_red_full_pass_marks_the_wave(self):
+        from scripts.pipeline import full_pass
+        db, _tmp = _store(self)
+        _live(self, ("d82-2026-10-07", "Running since 2026-10-07"))
+        _workpackage(db, "d82", "2026-10-07T09:00:00Z")
+        _workpackage(db, night.NIGHT_WAVE, "2026-10-07T10:00:00Z")  # the night's own pass
+        core = {"/t/core": ("master", "c1", "c1")}
+        lines = night.run_full_passes(db, _GitRunner(core, rc=1), repos=REPOS3[:1])
+        self.assertTrue(any("RED" in ln and "d82" in ln for ln in lines), lines)
+        mark = full_pass.pending(db, "d82", "any-strand")      # binds every strand ...
+        self.assertIsNotNone(mark, lines)
+        self.assertEqual(full_pass.INTEGRATION, mark["scope"])   # ... cleared by a full suite
+        self.assertIsNone(full_pass.pending(db, night.NIGHT_WAVE))
+        # a GREEN full pass clears the night's mark -- a new row, never a DELETE
+        n = db.execute("SELECT COUNT(*) FROM journal").fetchone()[0]
+        lines = night.run_full_passes(db, _GitRunner(core, rc=0), repos=REPOS3[:1])
+        self.assertIsNone(full_pass.pending(db, "d82"), lines)
+        self.assertLess(n, db.execute("SELECT COUNT(*) FROM journal").fetchone()[0])
+        # a mark the wave set itself stands: only the wave's own full pass clears it
+        full_pass.mark(db, "d82", "FLAKY tests", "run-w", full_pass.INTEGRATION)
+        night.run_full_passes(db, _GitRunner(core, rc=1), repos=REPOS3[:1])
+        night.run_full_passes(db, _GitRunner(core, rc=0), repos=REPOS3[:1])
+        self.assertIsNotNone(full_pass.pending(db, "d82"))
+
+    def test_a_red_full_pass_marks_every_open_wave(self):
+        # OR-d82.rahmen.3 (review A-2 I3): two waves run side by side -- the red
+        # night marks both, whatever the newest workpackage is; a built wave
+        # gets no mark, and the GREEN night clears both marks again.
+        from scripts.pipeline import full_pass
+        db, _tmp = _store(self)
+        _live(self, ("wa-2026-01-01", "Running since 2026-01-02"),
+              ("wb-2026-01-01", "Running since 2026-01-01"),
+              ("wc-2026-01-01", "Built 2026-01-01"))
+        _workpackage(db, "wc", "2026-10-07T09:00:00Z")
+        _workpackage(db, "no/wave", "2026-10-07T10:00:00Z")   # newest: no wave name
+        core = {"/t/core": ("master", "c1", "c1")}
+        lines = night.run_full_passes(db, _GitRunner(core, rc=1), repos=REPOS3[:1])
+        self.assertIsNotNone(full_pass.pending(db, "wa", "s"), lines)
+        self.assertIsNotNone(full_pass.pending(db, "wb", "s"), lines)
+        self.assertIsNone(full_pass.pending(db, "wc", "s"), lines)
+        self.assertTrue(any("wa, wb" in ln for ln in lines), lines)
+        lines = night.run_full_passes(db, _GitRunner(core, rc=0), repos=REPOS3[:1])
+        self.assertIsNone(full_pass.pending(db, "wa", "s"), lines)
+        self.assertIsNone(full_pass.pending(db, "wb", "s"), lines)
+
+    def test_a_pool_lane_that_is_not_up_builds_no_map_elsewhere(self):
+        # review A-2 I1: the map holds a pool lease; when `coverage build` on that
+        # lane ends in exit 3 (a wave run started there, not up, leased), the night
+        # builds no map -- never on the local lane outside the pool.
+        db, _tmp = _store(self)
+        schedule = _arm_pool(self, db, "lane-p")
+        calls = []
+
+        def fake(argv, **kw):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 3, "", "coverage: lane lane-p runs w3/s -- skipped\n")
+        with mock.patch.object(night, "local_lane", return_value="lane-local"), \
+                mock.patch.object(schedule, "_lane_tree_procs", return_value=[]):
+            line = night.build_on_a_lane(db, "/x/pipeline.py", fake)
+        self.assertEqual(["lane-p"], [c[c.index("--lane") + 1] for c in calls], line)
+        self.assertIn("skipped on lane lane-p (exit 3)", line)
+        self.assertIn("no map tonight", line)
+        self.assertNotIn("lane-local", line)
+
+    def test_the_full_pass_has_a_deadline_and_names_its_run(self):
+        # D82 close (#1712, vorlauf Teil 2 M3): no outer deadline, and the wave
+        # mark carried run=None (capture_output swallowed the run id)
+        db, _tmp = _store(self)
+        seen = {}
+
+        class Gate(_GitRunner):
+            def __call__(self, argv, **kwargs):
+                if "gate" in argv:
+                    seen["timeout"] = kwargs.get("timeout")
+                    _full_run(db, "run-night", "meclaw", "c1", verdict="RED", mode="release")
+                return super().__call__(argv, **kwargs)
+        with mock.patch.object(night, "mark_wave", return_value="") as mark:
+            lines = night.run_full_passes(db, Gate({"/t/core": ("master", "c1", "c1")}, rc=1),
+                                          repos=REPOS3[:1])
+        self.assertGreater(seen["timeout"], night.FULL_LEASE_MIN * 60)
+        self.assertEqual("run-night", mark.call_args.kwargs.get("run"), mark.call_args)
+        self.assertTrue(any("run-night" in ln for ln in lines), lines)
+
+        class Hangs(_GitRunner):
+            def __call__(self, argv, **kwargs):
+                if "gate" in argv:
+                    raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+                return super().__call__(argv, **kwargs)
+        lines = night.run_full_passes(db, Hangs({"/t/core": ("master", "c1", "c1")}),
+                                      repos=REPOS3[:1])
+        self.assertTrue(any("timed out" in ln for ln in lines), lines)
+
+    def test_the_full_pass_deadline_stops_the_gate_with_sigterm(self):
+        # D82 close review (Minor): `subprocess.run(timeout=)` killed the driver
+        # with SIGKILL -- its SIGTERM way (#1710: stop the scope, free the lease)
+        # never ran and the pass on the lane went on. The deadline is a SIGTERM
+        # (coreutils `timeout`, KILL after a grace), exit 124 reads timed out.
+        db, _tmp = _store(self)
+        seen = {}
+
+        class Gate(_GitRunner):
+            def __call__(self, argv, **kwargs):
+                if "gate" in argv:
+                    seen["argv"] = list(argv)
+                    seen["timeout"] = kwargs.get("timeout")
+                    return subprocess.CompletedProcess(argv, 124, "", "")
+                return super().__call__(argv, **kwargs)
+        with mock.patch.object(night, "mark_wave", return_value=""):
+            lines = night.run_full_passes(db, Gate({"/t/core": ("master", "c1", "c1")}),
+                                          repos=REPOS3[:1])
+        argv = seen["argv"]
+        self.assertEqual(["timeout", "--signal=TERM"], argv[:2], argv)
+        self.assertIn("--kill-after=%d" % night.FULL_PASS_GRACE_S, argv)
+        self.assertIn(str(night.FULL_PASS_TIMEOUT_S), argv)
+        self.assertGreater(seen["timeout"], night.FULL_PASS_TIMEOUT_S + night.FULL_PASS_GRACE_S)
+        self.assertTrue(any("timed out" in ln for ln in lines), lines)
+
+    def test_the_night_report_stands_before_the_full_passes(self):
+        # D82 close (#1712, vorlauf Teil 2 M3): the report was written hours
+        # later, after every full pass -- a dead unit left none
+        db, tmp = _store(self)
+        _run(db, "run-1", "2026-10-07T10:00:00Z", "GREEN", [])
+        out = tmp / "nacht"
+        before = []
+
+        class Gate(_GitRunner):
+            def __call__(self, argv, **kwargs):
+                if "gate" in argv:
+                    before.append(sorted(p.name for p in out.glob("*.md")))
+                return super().__call__(argv, **kwargs)
+        with mock.patch.object(night, "coverage_due", return_value=(False, "fresh")):
+            path = night.report(db, now=NOW, out_root=out, runner=Gate(
+                {"/t/core": ("master", "c1", "c1")}, rc=1), date=DAY, repos=REPOS3[:1])
+        self.assertEqual([[path.name]], before)
+        self.assertRegex(path.read_text(), r"(?m)^full pass meclaw c1 \(master\): RED")
+
+    def test_the_night_report_runs_the_full_passes_and_the_map_takes_its_lease(self):
+        db, tmp = _store(self)
+        _run(db, "run-1", "2026-10-07T10:00:00Z", "GREEN", [])
+        schedule = _arm_pool(self, db, "lane-p")
+        held = []
+
+        class Holding(_GitRunner):
+            def __call__(self, argv, **kwargs):
+                if "gate" in argv or "coverage" in argv:
+                    held.append(("gate" if "gate" in argv else "coverage",
+                                 [(h["strand"], h.get("lane"))
+                                  for h in schedule._load(db)["holders"]]))
+                return super().__call__(argv, **kwargs)
+
+        runner = Holding({"/t/core": ("master", "c1", "c1")}, rc=1)
+        with mock.patch.object(schedule, "_lane_tree_procs", return_value=[]), \
+                mock.patch.object(night, "coverage_due", return_value=(True, "due")), \
+                mock.patch.object(night, "carry_coverage", return_value=(None, "no carry")), \
+                mock.patch.object(night, "coverage_cli", return_value="/x/pipeline.py"), \
+                mock.patch.object(night, "local_lane", return_value=None):
+            path = night.report(db, now=NOW, out_root=tmp / "nacht", runner=runner, date=DAY,
+                                repos=REPOS3[:1])
+        # the map holds its own pool lease while it builds, the full pass its own after it
+        self.assertEqual([("coverage", [(night.COVERAGE_HOLDER, "lane-p")]),
+                          ("gate", [(night.NIGHT_WAVE + "/vollauf-meclaw", "lane-p")])], held)
+        self.assertEqual([], schedule._load(db)["holders"])
+        text = path.read_text()
+        self.assertRegex(text, r"(?m)^full pass meclaw c1 \(master\): RED on lane lane-p")
+        # while a wave holds the pool lane, neither the map nor the full pass runs --
+        # not even on the local lane
+        db, tmp = _store(self)
+        _run(db, "run-1", "2026-10-07T10:00:00Z", "GREEN", [])
+        schedule = _arm_pool(self, db, "lane-p")
+        self.assertEqual(0, schedule.lease_take(db, "w3/s", tree="").code)
+        runner = _GitRunner({"/t/core": ("master", "c1", "c1")})
+        with mock.patch.object(night, "coverage_due", return_value=(True, "due")), \
+                mock.patch.object(night, "carry_coverage", return_value=(None, "no carry")), \
+                mock.patch.object(night, "coverage_cli", return_value="/x/pipeline.py"), \
+                mock.patch.object(night, "local_lane", return_value="lane-local"):
+            path = night.report(db, now=NOW, out_root=tmp / "nacht2", runner=runner, date=DAY,
+                                repos=REPOS3[:1])
+        self.assertEqual([], [c for c in runner.calls if "coverage" in c or "gate" in c])
+        text = path.read_text()
+        self.assertRegex(text, r"(?m)^coverage: skipped, no free pool lane")
+        self.assertRegex(text, r"(?m)^full pass meclaw c1: skipped, no free pool lane")
+
+
+def _live(test, *rows):
+    """A plans/README.md with section Live naming `rows` ((dir, state)) for the
+    night to read its open waves from (`night.LIVE_README`)."""
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    path = pathlib.Path(tmp.name) / "README.md"
+    path.write_text("# Plans\n\n## Live\n\n| Path | What it is |\n|---|---|\n"
+                    + "".join("| `%s/` | **%s:** a wave |\n" % r for r in rows)
+                    + "\n## Archive\n")
+    patcher = mock.patch.object(night, "LIVE_README", path)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return path
+
+
+def _workpackage(db, wave, at):
+    store.item_create(db, "workpackage", "pass", at=at,
+                      doc={"repo": "meclaw", "mode": "strand", "strand": "s", "wave": wave})
 
 
 if __name__ == "__main__":

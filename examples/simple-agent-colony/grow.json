@@ -9,7 +9,7 @@
         "add_nodes": [
           {
             "name": "agent",
-            "template": "simple-agent@2.4.9",
+            "template": "simple-agent@3.0.0",
             "override_params": {
               "brain": {
                 "credential_grant_id": "grant:openrouter@colony-example/ava/brain",
@@ -51,24 +51,32 @@
               },
               "enrol": {
                 "agent_id": "ava",
-                "identity": {
-                  "standard": {
-                    "protocol": "AIEOS",
-                    "version": "1.1.0"
-                  },
-                  "metadata": {
-                    "instance_id": "ava-1"
-                  },
-                  "identity": {
-                    "names": {
-                      "first": "Ava",
-                      "last": "Quill"
+                "identity_entries": [
+                  {
+                    "class": "name",
+                    "value": {
+                      "part": "first",
+                      "text": "Ava"
                     }
                   },
-                  "motivations": {
-                    "core_drive": "to keep the lighthouse"
+                  {
+                    "class": "name",
+                    "value": {
+                      "part": "last",
+                      "text": "Quill"
+                    }
+                  },
+                  {
+                    "class": "core",
+                    "value": {
+                      "text": "I keep the lighthouse."
+                    }
                   }
-                }
+                ],
+                "disclose": [
+                  "entry:name",
+                  "entry:core"
+                ]
               },
               "tool_gate": {
                 "tools_enabled": [

@@ -92,7 +92,7 @@
         },
         {
           "route": "mutation_committed",
-          "because": "the graph moved: handed on to the agent, which asks for its tools again and enrols itself on a receipt that concerns it (simple-agent@2 `enrol`)"
+          "because": "the graph moved: handed on to the agent, which asks for its tools again and enrols itself on a receipt that concerns it (simple-agent@3 `enrol`, its `identity_entries`)"
         },
         {
           "route": "in_pack",
@@ -100,7 +100,7 @@
             "./simple-agent/curator"
           ],
           "required": true,
-          "because": "the figure's identity and `instructions` from the colony's affinity, pushed to the subscription of the figure's entry `entity:<agent_id>`. A V-LANE docking at the agent's curator, as at the agent; the embedder's edge promotes `hop.pack_sub` and `hop.pack_hash` into context. Required"
+          "because": "the figure's identity (its name and core entries) and `instructions` from the colony's affinity, pushed to the subscription of the figure's entry `entity:<agent_id>`. A V-LANE docking at the agent's curator, as at the agent; the embedder's edge promotes `hop.pack_sub` and `hop.pack_hash` into context. Required"
         },
         {
           "route": "in_sealed",
@@ -140,7 +140,7 @@
         },
         {
           "route": "in_conversations",
-          "because": "a reader asks the agent's memory for whole conversations (simple-agent@2), handed on unchanged; answered on `conversations`"
+          "because": "a reader asks the agent's memory for whole conversations (simple-agent@3), handed on unchanged; answered on `conversations`"
         }
       ],
       "emits": [
@@ -573,8 +573,8 @@
     }
   },
   "description": {
-    "purpose": "A character in a shared world: a world adapter and a handset around a referenced simple-agent@2, the agent of the colony; the world's tools are client tools of each turn.",
-    "use_when": "Instantiate once per character in a colony with `override_params` {\"world\": {\"figure_id\", \"world_id\", \"role\", \"phone\"}, \"simple-agent/door\": {\"agent_id\"}, \"simple-agent/enrol\": {\"agent_id\", \"identity\"}, the grant ids of the agent's model cells, ...}, draw the world's lanes to its path and the contract lanes to the colony's access, affinity and llm-registry.",
+    "purpose": "A character in a shared world: a world adapter and a handset around a referenced simple-agent@3, the agent of the colony; the world's tools are client tools of each turn.",
+    "use_when": "Instantiate once per character in a colony with `override_params` {\"world\": {\"figure_id\", \"world_id\", \"role\", \"phone\"}, \"simple-agent/door\": {\"agent_id\"}, \"simple-agent/enrol\": {\"agent_id\", \"identity_entries\"}, the grant ids of the agent's model cells, ...}, draw the world's lanes to its path and the contract lanes to the colony's access, affinity and llm-registry.",
     "not_in_scope": "No world knowledge, no deadline of its own, no copy of the agent, no grant and no access.",
     "examples": [
       "obs {turn_id: 't1', kind: 'contact', text, tools: [look, say]} -> call look -> call_result -> intent {turn_id: 't1', done: true, text}"

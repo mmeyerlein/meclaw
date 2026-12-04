@@ -9,8 +9,11 @@ workspace (`fixtures/pipeline_w3/`); `cargo metadata` is the fixture JSON.
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -99,9 +102,11 @@ class PlanShape(PlanCase):
     def test_needs_cargo_only_for_target_lock_stations(self):
         doc = self.plan(["Cargo.lock"], "release")
         rows = self.by_name(doc)
-        for name in ("fmt", "doctests", "deny", "deny-advisories",
-                     "unwrap-budget", "build"):
+        for name in ("doctests", "deny", "deny-advisories", "build"):
             self.assertEqual(rows[name]["needs"]["cargo"], 1, name)
+        # d82 vorlauf (#1689): `fmt` builds nothing; `unwrap-budget` lints in
+        # clippy's aux target (PreludeBookings below)
+        self.assertEqual(rows["fmt"]["needs"]["cargo"], 0)
         # GH #1419 L3: clippy and crate-isolation build in a target of their own
         # and book the `cargo_aux` slot instead (IsolationAndClippy below).
         for name in sorted(pl.AUX_TARGETS):
@@ -277,16 +282,45 @@ class PlanShape(PlanCase):
         for nproc in (24, 12):
             run = ex._Run.__new__(ex._Run)
             run.cap = {k: float(ex.RUN_SLOTS.get(k, 0)) for k in ex.DIMS}
-            run.cap.update(cpu=nproc * schedule.CPU_OVERBOOK, cargo=1.0, export=1.0)
+            # d82 buchung (#1682): the booking is the cap, a light station overbooks it
+            run.cap.update(cpu=float(nproc), cargo=1.0, export=1.0)
+            run.overbook, run.used_light = schedule.CPU_OVERBOOK, 0.0
             run.used = {k: 0.0 for k in ex.DIMS}
             tests = dict(pl.NEEDS["tests"], cpu=pl.resolve_cpu(pl.NEEDS["tests"]["cpu"], nproc))
             run.used.update({k: float(v) for k, v in tests.items()})
             st = {"name": "export-tree-kit",
                   "needs": dict(pl.NEEDS["export-tree-kit"], cpu=pl.resolve_cpu(kit, nproc))}
-            self.assertTrue(run._fits(ex._needs(st)), (nproc, st["needs"]))
+            self.assertTrue(run._fits(ex._needs(st), light=True), (nproc, st["needs"]))
             # the old booking of 16 queued behind `tests` on both lanes
             old = {"name": "export-tree-kit", "needs": dict(st["needs"], cpu=min(16, nproc))}
-            self.assertFalse(run._fits(ex._needs(old)), nproc)
+            self.assertFalse(run._fits(ex._needs(old), light=True), nproc)
+
+    def test_the_light_stations_are_marked_light(self):
+        # d82 buchung (#1682): the executor overbooks cpu only for a station the
+        # plan declares `light`; every other station stays within the run's
+        # booking. Light: clippy, browser:display, export-tree-kit, gate-selftest
+        # and the stations that build no cargo and run Python or scripts only.
+        light = {"clippy", "browser:display", "export-tree-kit", "gate-selftest",
+                 "precheck", "roadmap-anchors", "adr-anchors", "claims", "tree-rules",
+                 "test-bans-inventory", "test-bans", "corpus-committed", "corpus",
+                 "catalogue", "shellcheck", "display-lab", "llm-conformance",
+                 "guide-selftest", "corridor", "recall-harness", "persona-cases",
+                 "export-selftest"}
+        self.assertEqual(light, {n for n, v in pl.NEEDS.items() if v.get("light")})
+        for name in light:
+            # what NEEDS names light is a station of the table, never a stray key
+            self.assertIn(name, gp.STATION_ORDER)
+        doc = self.plan(["Cargo.lock", "docs/guide.md", "templates/display/csp.json"],
+                        "release")
+        rows = self.by_name(doc)
+        self.assertTrue(light & set(rows), sorted(rows))
+        for name, st in rows.items():
+            self.assertIs(name in light, st.get("light", False), name)
+            self.assertEqual(set(st["needs"]), NEEDS_KEYS, name)
+        # a heavy station keeps its booking: no cargo build, no colony is light
+        for name in ("build", "tests", "doctests", "unwrap-budget", "scenarios:memory",
+                     "export-tree-tests", pl.ALONE):
+            self.assertNotIn(name, light)
 
     def test_isolation_and_clippy_leave_the_cargo_slot(self):
         # GH #1419 L3 (relgate-0800, build04): the cargo slot (capacity 1, one
@@ -295,7 +329,8 @@ class PlanShape(PlanCase):
         # of their own (`aux_target`, the executor sets CARGO_TARGET_DIR), book
         # `cargo_aux` (capacity 1: they serialize only with each other) and run
         # beside `tests`; their edges stay as they were.
-        self.assertEqual({"crate-isolation": "iso", "clippy": "clippy"}, pl.AUX_TARGETS)
+        self.assertEqual({"crate-isolation": "iso", "clippy": "clippy",
+                          "unwrap-budget": "clippy"}, pl.AUX_TARGETS)
         from scripts.pipeline import schedule
         for mode in ("strand", "release"):
             doc = self.plan(["crates/meclaw-core/src/lib.rs"], mode)
@@ -315,8 +350,9 @@ class PlanShape(PlanCase):
         rows = self.by_name(self.plan(["crates/meclaw-core/src/lib.rs"], "release"))
         self.assertIn("build", rows["crate-isolation"]["after"])
         self.assertNotIn("crate-isolation", rows["clippy"]["after"])
-        self.assertNotIn("aux_target", rows["unwrap-budget"])
-        self.assertEqual(1, rows["unwrap-budget"]["needs"]["cargo"])
+        # d82 vorlauf (#1689): unwrap-budget lints in clippy's target, not the shared one
+        self.assertEqual("clippy", rows["unwrap-budget"]["aux_target"])
+        self.assertEqual(0, rows["unwrap-budget"]["needs"]["cargo"])
 
     def test_release_plans_the_full_suite_whatever_narrows_its_row(self):
         # KR-TB-1 (d), GH #1162 OR-TB.S4.39: a one-file release plans all() from the
@@ -369,8 +405,7 @@ class PlanShape(PlanCase):
             # recall-harness plans in integration only for its own diffs (R-P2).
             self.assertLessEqual(set(pl.AUDIT_READS) - reads,
                                  set() if mode == "release" else {"recall-harness"}, mode)
-            also = set(pl.AUDIT_AFTER_ALSO) & set(names)
-            self.assertEqual(set(audit["after"]), reads | also, mode)
+            self.assertEqual(set(audit["after"]), reads, mode)
             self.assertNotIn("tests", audit["after"], mode)
             pos = {n: i for i, n in enumerate(names)}
             for name in audit["after"]:
@@ -386,7 +421,8 @@ class PlanShape(PlanCase):
             if "build:browser" in names:
                 self.assertEqual(rows["build"]["when"], {"outcome": "any"}, mode)
                 self.assertEqual(rows["build:browser"]["when"], {"outcome": "success"}, mode)
-            self.assertIn("export-selftest", audit["after"])
+            # d82 vorlauf (#1689): the audit reads no verdict of its selftest
+            self.assertNotIn("export-selftest", audit["after"])
             if mode == "release":
                 self.assertIn("export-selftest", rows["export-tree-tests"]["after"])
                 self.assertEqual(rows["export-tree-tests"]["needs"]["export"], 1)
@@ -622,6 +658,414 @@ def setUpModule():
 
 def tearDownModule():
     store_isolation.restore()
+
+
+class PlanLine(PlanCase):
+    """d82 vorlauf (#1689): the plan line names the graph's seconds and the
+    prelude's seconds apart (`graph_build` from the narrowing, `prelude_s`
+    the plan's own time without the graph)."""
+
+    def test_the_plan_line_splits_graph_and_prelude(self):
+        doc = self.plan(["crates/meclaw-cells/src/lib.rs"])
+        self.assertIsInstance(doc["prelude_s"], float)
+        self.assertEqual(" graph=0s prelude=%ds" % round(doc["prelude_s"]),
+                         pl.plan_line_tail(doc))
+        built = {"graph_build": {"rev": "abc", "secs": 45.4, "stored": True}, "prelude_s": 3.2}
+        self.assertEqual(" graph=45s prelude=3s", pl.plan_line_tail(built))
+        # the real GATE-PLAN line carries both, before a trailing `cache=off`
+        from scripts.pipeline import gate
+        line = gate._plan_line(dict(built, mode="strand", rev="a" * 40, stations=[]),
+                               [], {}, False, "local", None, "off")
+        self.assertRegex(line, r"^GATE-PLAN strand aaaaaaa .* graph=45s prelude=3s cache=off$")
+
+
+class PreludeBookings(PlanCase):
+    """d82 vorlauf (#1689): a station books what it really uses. `fmt` builds
+    nothing (`cargo fmt --check`) and booked the target lock: median start
+    268 s, behind build and unwrap-budget. `unwrap-budget` runs clippy over the
+    default targets and held the shared target beside `build`. `export-audit`
+    waited for `export-selftest` without reading its verdict."""
+
+    def test_fmt_books_no_cargo_slot(self):
+        for mode in ("strand", "integration", "release"):
+            rows = self.by_name(self.plan(["crates/meclaw-core/src/lib.rs"], mode))
+            fmt = rows["fmt"]
+            self.assertEqual((0, 0), (fmt["needs"]["cargo"], fmt["needs"]["cargo_aux"]), mode)
+            # no edge at all: it starts with the first stations, not behind precheck
+            self.assertEqual([], fmt["after"], mode)
+            from scripts.pipeline import schedule
+            self.assertEqual(0, schedule._needs(fmt)["cargo"], mode)
+
+    def test_unwrap_budget_does_not_block_the_build(self):
+        from scripts.pipeline import schedule
+        for mode in ("strand", "release"):
+            rows = self.by_name(self.plan(["crates/meclaw-core/src/lib.rs"], mode))
+            ub = rows["unwrap-budget"]
+            # out of the shared target lock: `build` never waits for it
+            self.assertEqual(0, ub["needs"]["cargo"], mode)
+            self.assertEqual(1, ub["needs"]["cargo_aux"], mode)
+            # clippy's warm target: the same lints over the same crates
+            self.assertEqual(pl.AUX_TARGETS["clippy"], ub["aux_target"], mode)
+            self.assertNotIn("build", ub["after"], mode)
+            self.assertNotIn("unwrap-budget", rows["build"]["after"], mode)
+            # still a cargo run for the admission (tree, lock, disk floor)
+            self.assertEqual(1, schedule._needs(ub)["cargo"], mode)
+
+    def test_the_audit_does_not_wait_for_the_selftest(self):
+        for mode in ("integration", "release"):
+            doc = self.plan(["docs/guide.md", "crates/meclaw-core/src/lib.rs"], mode)
+            rows = self.by_name(doc)
+            self.assertIn("export-selftest", rows, mode)
+            audit = rows["export-audit"]
+            self.assertNotIn("export-selftest", audit["after"], mode)
+            self.assertEqual(set(audit["after"]), set(pl.AUDIT_READS) & set(rows), mode)
+
+
+class SelftestReach(PlanCase):
+    """d82 selftest (#1689): a strand's gate-selftest runs the test modules its
+    diff reaches, and the meta tests always; a train, a release, an
+    integration and a full pass run every script test. Every diff under
+    `scripts/**` ran all ~2 000 script tests in four shards (998-1 460 s)."""
+
+    MODS = ["scripts.tests.test_%s" % n for n in ("a", "b", "c", "sh", "odd")]
+
+    def kit(self):
+        """A kit tree: b imports a, test_c reaches c through a helper, test_sh
+        starts run_me.sh as a process, test_odd imports nothing resolvable."""
+        root = pathlib.Path(tempfile.mkdtemp(prefix="selftest-reach-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        files = {
+            "scripts/pipeline/__init__.py": "",
+            "scripts/pipeline/a.py": "import json\n",
+            "scripts/pipeline/b.py": "from . import a\n",
+            "scripts/pipeline/c.py": "import os\n",
+            "scripts/pipeline/run_me.sh": "echo run\n",
+            "scripts/tests/__init__.py": "",
+            "scripts/tests/helper.py": "from scripts.pipeline import c\n",
+            "scripts/tests/test_a.py": "import unittest\nfrom scripts.pipeline import a\n",
+            "scripts/tests/test_b.py": "import unittest\nfrom pipeline import b  # noqa\n",
+            "scripts/tests/test_c.py": "from scripts.tests import helper\n",
+            "scripts/tests/test_sh.py": ("import os\n"
+                                         "RUN = os.path.join('scripts', 'pipeline', 'run_me.sh')\n"),
+            "scripts/tests/test_odd.py": "import no_such_module_anywhere\n",
+        }
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text, encoding="utf-8")
+        return str(root)
+
+    def reach(self, root, *files):
+        return pl._gp().selftest_reach(self.MODS, list(files), root)
+
+    def test_a_kit_diff_runs_the_modules_it_reaches(self):
+        root = self.kit()
+        meta = list(pl._gp().SELFTEST_META)
+        t = {n: "scripts.tests.test_%s" % n for n in ("a", "b", "c", "sh", "odd")}
+        # the changed module's tests and those of its importer (b imports a);
+        # a module without resolvable imports runs always
+        self.assertEqual([t["a"], t["b"], t["odd"]] + meta, self.reach(root, "scripts/pipeline/a.py"))
+        # an importer's change reaches the tests that import it, not those of a
+        self.assertEqual([t["b"], t["odd"]] + meta, self.reach(root, "scripts/pipeline/b.py"))
+        # through a helper of the test modules
+        self.assertEqual([t["c"], t["odd"]] + meta, self.reach(root, "scripts/pipeline/c.py"))
+        self.assertEqual([t["c"], t["odd"]] + meta, self.reach(root, "scripts/tests/helper.py"))
+        # a test that starts a script as a process counts by the path in its source
+        self.assertEqual([t["sh"], t["odd"]] + meta, self.reach(root, "scripts/pipeline/run_me.sh"))
+        # a changed test module runs itself
+        self.assertEqual([t["b"], t["odd"]] + meta, self.reach(root, "scripts/tests/test_b.py"))
+        # a file outside the kit no test reads does not count
+        self.assertEqual([t["a"], t["b"], t["odd"]] + meta,
+                         self.reach(root, "scripts/pipeline/a.py", "docs/guide.md"))
+        # a kit file no test reaches: in doubt, everything
+        self.assertIsNone(self.reach(root, "scripts/pipeline/nobody.json"))
+        self.assertIsNone(self.reach(root, "scripts/pipeline/a.py", "scripts/pipeline/nobody.json"))
+
+    def test_the_note_counts_a_module_wide_meta_test_as_meta(self):
+        # D82 close (#1712, vorlauf Teil 1 Minor 4): a module-wide meta test
+        # stands in the module list too and was counted as "reach"
+        meta = list(pl._gp().SELFTEST_META)
+        mods = ["scripts.tests.test_a", "scripts.tests.test_b", "scripts.tests.test_unittest_shape"]
+        row = {"name": "gate-selftest",
+               "cmd": ["python3", "-I", "scripts/pipeline/selftest_shard.py", "unittest"] + mods}
+        fake = types.SimpleNamespace(SELFTEST_META=tuple(meta),
+                                     selftest_reach=lambda m, f, r: ["scripts.tests.test_a"] + meta)
+        with mock.patch.object(pl, "_gp", return_value=fake):
+            notes = pl.selftest_reach([row], ["scripts/pipeline/a.py"], "/r")
+        self.assertEqual(["gate-selftest: reach 1/3 modules + %d meta -- the strand's diff"
+                          % len(meta)], notes)
+        self.assertEqual("unittest reach 1/3 modules", row["scope"])
+
+    def test_the_merge_point_scaffolding_is_gone(self):
+        # D82 close (#1712, vorlauf Teil 1 Minor 2): the bridge to an older
+        # gate_plan.py (a substring look for `--neutral-from`) and to resolvers
+        # without `neutral` (`inspect.signature`) served no caller after the train
+        self.assertFalse(hasattr(pl, "_reads_neutral"))
+        self.assertNotIn("inspect.signature", pathlib.Path(pl.__file__).read_text(encoding="utf-8"))
+
+    def test_the_meta_tests_run_in_every_selftest(self):
+        gp_ = pl._gp()
+        meta = list(gp_.SELFTEST_META)
+        # the two that went red after 1 340 and 1 609 s (leser-gatezeit section 2)
+        for name in ("test_an_unknown_module_gets_a_weight_and_a_note",
+                     "test_gate_selftest_runs_every_script_test"):
+            self.assertTrue(any(m.endswith("." + name) for m in meta), name)
+        repo = pathlib.Path(gp_.REPO_ROOT)
+        for unit in meta:   # every id names a test of the real tree
+            parts = unit.split(".")
+            mod, rest = ".".join(parts[:3]), parts[3:]
+            text = (repo / (mod.replace(".", "/") + ".py")).read_text(encoding="utf-8")
+            if rest:
+                self.assertRegex(text, r"(?m)^class %s\b" % rest[0], unit)
+            if rest[1:]:   # a class-wide id names no method
+                self.assertRegex(text, r"(?m)^    def %s\(" % rest[1], unit)
+        # in the real tree: a narrow kit diff runs fewer modules, and every meta test
+        cmd = by_name_rows(gp.plan(["scripts/pydeps.py"], "strand", repo=None))["gate-selftest"]
+        mods = cmd[4:]
+        picked = gp_.selftest_reach(mods, ["scripts/pydeps.py"], str(repo))
+        self.assertIsNotNone(picked)
+        self.assertLess(len([u for u in picked if u in mods]), len(mods))
+        for unit in meta:
+            self.assertTrue(unit in picked or ".".join(unit.split(".")[:3]) in picked, unit)
+        # and in the fixture kit, for every diff that reaches something
+        root = self.kit()
+        for f in ("scripts/pipeline/a.py", "scripts/pipeline/run_me.sh", "scripts/tests/test_b.py"):
+            self.assertEqual(meta, self.reach(root, f)[-len(meta):], f)
+
+    def test_the_meta_tests_name_the_kit_imports(self):
+        # d82 vorlauf (#1689, Fund K): a strand gate went red after 12 min at
+        # test_pipeline_register.KitImports (the lane kit lacked a new file under
+        # scripts/retro/) -- a whole-tree test the imports of the diff do not
+        # reach; as a meta test it runs in every selftest and in pre.
+        gp_ = pl._gp()
+        kit = "scripts.tests.test_pipeline_register.KitImports"
+        self.assertIn(kit, gp_.SELFTEST_META)
+        repo = str(pathlib.Path(gp_.REPO_ROOT))
+        cmd = by_name_rows(gp.plan(["scripts/pydeps.py"], "strand", repo=None))["gate-selftest"]
+        mods = cmd[4:]
+        picked = gp_.selftest_reach(mods, ["scripts/pydeps.py"], repo)
+        self.assertIsNotNone(picked)
+        # the diff does not reach the module, the meta list still plans the class
+        self.assertNotIn("scripts.tests.test_pipeline_register", picked)
+        self.assertIn(kit, picked)
+
+    def gate(self, mode, picked, switch="1", **kw):
+        files = ["scripts/pipeline/plan.py"]
+        from scripts.pipeline import narrow
+        # the kit's tests run with the narrowing switch off (store_isolation); a
+        # gate has it on unless MECLAW_GATE_NARROW=0
+        with mock.patch.object(pl._gp(), "selftest_reach", return_value=picked) as reach, \
+                mock.patch.object(narrow, "apply", return_value=[]), \
+                mock.patch.dict(os.environ, {narrow.ENV: switch}):
+            doc = self.plan(files, mode, **kw)
+        row = self.by_name(doc)["gate-selftest"]
+        return row, reach, doc
+
+    def test_a_train_runs_every_script_test(self):
+        whole = by_name_rows(gp.plan(["scripts/pipeline/plan.py"], "strand", repo=None))["gate-selftest"]
+        one = ["scripts.tests.test_pipeline_plan"]
+        # the strand gate: what the diff reaches
+        row, reach, doc = self.gate("strand", one, narrow=True)
+        self.assertTrue(reach.called)
+        self.assertEqual([whole[:4] + one], [c["argv"] for c in row["cmds"]])
+        self.assertEqual("unittest reach 1/%d modules" % len(whole[4:]), row["scope"])
+        self.assertTrue(any(n.startswith("gate-selftest: reach 1/") for n in doc.get("notes") or []))
+        # in doubt the strand runs everything, and says so
+        row, _reach, doc = self.gate("strand", None, narrow=True)
+        self.assertEqual([whole], [c["argv"] for c in row["cmds"]])
+        self.assertTrue(any(n.startswith("gate-selftest: every module") for n in doc.get("notes") or []))
+        # a train (the merge gate, with or without a strand run), a full pass,
+        # an integration, a release: every script test, the reach never asked
+        for mode, kw in (("strand", {"stage": "merge"}), ("strand", {}),
+                         ("merge", {}),
+                         ("strand", {"narrow": True, "full": {"why": "--full"}}),
+                         ("integration", {"narrow": True})):
+            row, reach, _doc = self.gate(mode, one, **kw)
+            self.assertFalse(reach.called, (mode, kw))
+            self.assertEqual([whole], [c["argv"] for c in row["cmds"]], (mode, kw))
+            self.assertEqual("unittest", row["scope"], (mode, kw))
+        # the narrowing switch off: no reach either
+        row, reach, _doc = self.gate("strand", one, switch="0", narrow=True)
+        self.assertFalse(reach.called)
+        self.assertEqual([whole], [c["argv"] for c in row["cmds"]])
+
+
+class MergeNeutral(PlanCase):
+    """d82 vorlauf (#1689, OR-D82-68): the merge gate hands the merge point's own
+    writes (`narrow.merge_point_writes`) to the resolver as `neutral`; without
+    a strand head it hands none -- more stations, never fewer."""
+
+    def gate(self, writes, **kw):
+        seen = []
+
+        def res(repo_root, mode, files, neutral=()):
+            seen.append(list(neutral))
+            return resolver(repo_root, mode, files)
+        from scripts.pipeline import narrow
+        with mock.patch.object(narrow, "merge_point_writes", create=True,
+                               side_effect=lambda repo, a, b, files, tip=None: list(writes)), \
+                mock.patch.object(pl, "strand_heads", return_value=["abc123"]):
+            pl.build_plan(self.root, "strand", "HEAD", files=["Cargo.toml", "docs/guide.md"],
+                          resolver=res, metadata=self.meta, **kw)
+        return seen
+
+    def test_the_merge_gate_hands_the_merge_point_writes_to_the_resolver(self):
+        self.assertEqual([["Cargo.toml"]], self.gate(["Cargo.toml"], stage="merge"))
+        # a strand gate never reads neutral
+        self.assertEqual([[]], self.gate(["Cargo.toml"]))
+
+    def test_the_merge_gate_hands_the_strand_heads_as_tip(self):
+        # d82 vorlauf (#1689): the reader gets the strand heads as `tip`
+        # of the merge point -- in a train every member's head, one merge
+        # [HEAD^2] -- so the strands' own pin/version edits stay raw; without
+        # a strand head it is not asked at all: no neutral path (fail-closed).
+        from scripts.pipeline import narrow
+        calls, seen = [], []
+
+        def mpw(repo, a, b, files, tip=None):
+            calls.append((a, b, tip))
+            return ["Cargo.toml"]
+
+        def res(repo_root, mode, files, neutral=()):
+            seen.append(list(neutral))
+            return resolver(repo_root, mode, files)
+        for heads, want in ((["aaa111", "bbb222"], [["Cargo.toml"]]),
+                            (["abc123"], [["Cargo.toml"]]), ([], [[]])):
+            calls.clear()
+            seen.clear()
+            with mock.patch.object(narrow, "merge_point_writes", mpw, create=True), \
+                    mock.patch.object(pl, "strand_heads", create=True, return_value=heads):
+                pl.build_plan(self.root, "strand", "HEAD", files=["Cargo.toml"],
+                              resolver=res, metadata=self.meta, stage="merge")
+            self.assertEqual(want, seen, heads)
+            self.assertEqual([("HEAD", "HEAD", heads)] if heads else [], calls, heads)
+
+    def test_strand_heads_reads_every_merge_of_the_first_parent_line(self):
+        # a real repo: two strands merged after base (a train), the heads of
+        # both oldest first; a merge before base is no member; no merge -> []
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="tip-heads-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def rev(ref):
+            return subprocess.run(["git", "-C", str(tmp), "rev-parse", ref], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        def strand(name):
+            _git(tmp, "checkout", "-q", "-b", name, "master")
+            (tmp / name).write_text(name)
+            _git(tmp, "add", name)
+            _git(tmp, "commit", "-q", "-m", name)
+            head = rev("HEAD")
+            _git(tmp, "checkout", "-q", "master")
+            _git(tmp, "merge", "-q", "--no-ff", "-m", "merge " + name, name)
+            return head
+        _git(tmp, "init", "-q")
+        (tmp / "root").write_text("root")
+        _git(tmp, "add", "root")
+        _git(tmp, "commit", "-q", "-m", "root")
+        strand("old")
+        base = rev("HEAD")
+        self.assertEqual([], pl.strand_heads(str(tmp), base))
+        a = strand("a")
+        self.assertEqual([a], pl.strand_heads(str(tmp), base))
+        b = strand("b")
+        self.assertEqual([a, b], pl.strand_heads(str(tmp), base))
+        self.assertEqual([], pl.strand_heads(str(tmp), "no-such-rev"))
+
+    def test_the_merge_gate_reads_the_merge_point_writes_with_the_real_narrow(self):
+        # d82 vorlauf (#1689, OR-D82-114): no stand-in -- `merge_neutral` asks
+        # the real `narrow.merge_point_writes` (huelle) with the strand heads
+        # as `tip`: on a real repo the merge point's version bump in
+        # Cargo.toml reads neutral, the strand's own file stays raw.
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="tip-real-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def manifest(version):
+            (tmp / "Cargo.toml").write_text(
+                '[package]\nname = "probe"\nversion = "%s"\nedition = "2021"\n' % version)
+        _git(tmp, "init", "-q", "-b", "master")
+        manifest("0.1.0")
+        (tmp / "s.txt").write_text("base")
+        _git(tmp, "add", "-A")
+        _git(tmp, "commit", "-q", "-m", "base")
+        base = subprocess.run(["git", "-C", str(tmp), "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+        _git(tmp, "checkout", "-q", "-b", "s")
+        (tmp / "s.txt").write_text("strand")
+        _git(tmp, "commit", "-q", "-am", "strand")
+        _git(tmp, "checkout", "-q", "master")
+        _git(tmp, "merge", "-q", "--no-ff", "-m", "merge s", "s")
+        manifest("0.1.1")
+        _git(tmp, "commit", "-q", "-am", "bump")
+        self.assertEqual(["Cargo.toml"], pl.merge_neutral(str(tmp), base, ["Cargo.toml", "s.txt"]))
+        # no base: nothing neutral
+        self.assertEqual([], pl.merge_neutral(str(tmp), "", ["Cargo.toml", "s.txt"]))
+
+    def test_a_resolver_without_neutral_gets_the_old_call(self):
+        from scripts.pipeline import narrow
+        with mock.patch.object(narrow, "merge_point_writes", create=True,
+                               return_value=["Cargo.toml"]):
+            doc = pl.build_plan(self.root, "strand", "HEAD", files=["Cargo.toml"],
+                                resolver=resolver, metadata=self.meta, stage="merge")
+        self.assertEqual("merge", doc["stage"])
+
+    def test_the_default_resolver_passes_neutral_when_there_is_any(self):
+        # D82 close (#1712): was "..._only_to_a_gate_plan_that_reads_it" (a
+        # substring look into gate_plan.py); only a merge gate has a neutral
+        # list, and it plans over master, whose gate_plan.py reads the flag
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout='{"stations": []}', stderr="")
+        with mock.patch.object(pl, "_rule8_index_file"), \
+                mock.patch.object(pl.subprocess, "run", side_effect=run):
+            pl.default_resolver(self.root, "strand", ["Cargo.toml"], neutral=["Cargo.toml"])
+            pl.default_resolver(self.root, "strand", ["Cargo.toml"])
+        self.assertIn("--neutral-from", calls[0])
+        self.assertNotIn("--neutral-from", calls[1])
+
+
+class SelftestWidth(PlanCase):
+    """d82 selftest (#1689): the shards of gate-selftest follow the run's booking,
+    not a fixed four; a run without a cargo station gives it the lane's width."""
+
+    @staticmethod
+    def cargo(doc):
+        return [s["name"] for s in doc["stations"] if s["run"] and s["name"] != "gate-selftest"
+                and (s["needs"].get("cargo") or s["needs"].get("cargo_aux")
+                     or s["name"] in pl.BUILD_CONSUMERS or s.get("build") is not None)]
+
+    def test_the_shard_count_follows_the_booking(self):
+        from scripts.pipeline import executor
+        # a kit diff: no cargo station, the lane's width
+        doc = self.plan(["scripts/pipeline/plan.py"])
+        self.assertEqual([], self.cargo(doc))
+        st = self.by_name(doc)["gate-selftest"]
+        self.assertEqual(pl.CPU_LANE, st["needs"]["cpu"])
+        self.assertIn("gate-selftest: the lane's width -- the run has no cargo station",
+                      doc.get("notes") or [])
+        for nproc in (12, 24):
+            self.assertEqual(nproc, pl.resolve_cpu(st["needs"]["cpu"], nproc))
+        # beside cargo stations: the share it books today (a quarter, at least 4)
+        doc = self.plan(["scripts/pipeline/plan.py", "crates/meclaw-core/src/lib.rs"])
+        self.assertNotEqual([], self.cargo(doc))
+        st = self.by_name(doc)["gate-selftest"]
+        self.assertEqual(pl.CPU_SHARDS, st["needs"]["cpu"])
+        self.assertFalse(any("lane's width" in n for n in doc.get("notes") or []))
+        self.assertEqual(6, pl.resolve_cpu(st["needs"]["cpu"], 24))
+        # a run cut to the selftest alone has no cargo station either
+        doc = self.plan(["scripts/pipeline/plan.py", "crates/meclaw-core/src/lib.rs"],
+                        only=["gate-selftest"])
+        self.assertEqual(pl.CPU_LANE, self.by_name(doc)["gate-selftest"]["needs"]["cpu"])
+        # the runner starts what the lane booked
+        env = {"MECLAW_SELFTEST_SHARDS": "4"}
+        executor._book_selftest_shards(env, {"needs": {"cpu": pl.resolve_cpu(pl.CPU_LANE, 24)}})
+        self.assertEqual("24", env["MECLAW_SELFTEST_SHARDS"])
+
+
+def by_name_rows(stations):
+    """`{name: first argv}` of `gate_plan.plan` stations."""
+    return {s.name: s.cmds[0] for s in stations}
 
 
 if __name__ == "__main__":

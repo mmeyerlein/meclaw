@@ -8,6 +8,32 @@ max_files = 60
 keep = []
 
 [[rule]]
+# w4 akte (GH #1552): the pins of the affinity entries (4.0.0) boot the
+# shipped hive through `support/affinity_hive.rs`; a binary of their own, so
+# no misc part moves. First, because a later stem rule (`judge`) would split
+# them.
+match = "^gh1552_"
+harness = "affinity_akte"
+
+[[rule]]
+# w4 porterfix (GH #1720): the porter pins of a key with history boot the
+# same shipped hive and sit beside the porter pins of #1552.
+match = "^gh1720_"
+harness = "affinity_akte"
+
+[[rule]]
+# w4 episoderef (GH #1725): a reference names the turn or the episode; the
+# pins boot the same shipped hive beside the pins of #1552.
+match = "^gh1725_"
+harness = "affinity_akte"
+
+[[rule]]
+# GH #1728: the follow-up fixes of the akte; the pins boot the same shipped
+# hive beside the pins of #1552.
+match = "^gh1728_"
+harness = "affinity_akte"
+
+[[rule]]
 uses = "^support/presenter_colony\\.rs$"
 harness = "presenter"
 
@@ -150,6 +176,12 @@ harness = "curator_notes"
 match = "^gh_d54s_wohlfilter_"
 harness = "curator_notes"
 
+# w4 fest (GH #1717): the pins of a held class of notes sit beside the note
+# pins, so no curator part moves.
+[[rule]]
+match = "^gh1717_"
+harness = "curator_notes"
+
 # w3 anstoss (GH #1658): the pins of the recall the curator asks when a round
 # opens, one binary of their own, so no curator part moves.
 # GH #1673: the pins of the inner rows of a `code` call on the
@@ -234,6 +266,12 @@ harness = "curator_proof"
 match = "^gh1659_"
 harness = "curator_proof"
 
+# w4 notedefault (GH #1722): a wall from before a later ledger column still
+# lands -- beside the transfer of the wall (GH #1659).
+[[rule]]
+match = "^gh1722_"
+harness = "curator_proof"
+
 # d54g (GH #1502): the pins of the wave in binaries of their own or beside their
 # hive's pins, set by the coordinator in the opening commit (no strand edits this
 # file). They stand before the first `uses` rule: the helpers `curator_hive` and
@@ -241,6 +279,17 @@ harness = "curator_proof"
 # and `assemble` stands at max_files.
 [[rule]]
 match = "^gh_d54g_oneanswer_once"
+harness = "assemble_once"
+
+# w4 einantwort (GH #1714): the pins of one answer beside a waited call sit
+# beside the one-answer pin; in `misc` the one new file would open a tenth
+# part and move the files of other strands.
+[[rule]]
+match = "^gh1714_"
+harness = "assemble_once"
+
+[[rule]]
+match = "^gh1553_brief_"
 harness = "assemble_once"
 
 [[rule]]
@@ -272,6 +321,11 @@ harness = "assemble_judge"
 # d54s nachlauf (GH #1596): the bound of the memory leg sits beside the wake of the route bound.
 [[rule]]
 match = "^gh1596_"
+harness = "assemble_judge"
+
+# w4 schirmrichter (#1719): the pin of the screen form on the decider's stamp sits beside the stamp-route pins; in `assemble` (at max_files) it would split the binary.
+[[rule]]
+match = "^w4_schirmrichter_"
 harness = "assemble_judge"
 
 # d54g listennote: the pin of the collector seam sits beside the stamp-route pins; in `assemble` it would shift every later file one part further.
@@ -383,6 +437,17 @@ harness = "assemble_judge"
 # the route's judge pins.
 [[rule]]
 match = "^gh1585_the_second_judge_"
+harness = "assemble_judge"
+
+# GH #1718 (wave w4, strand zweitrichter): the route without a second judge
+# beside the route's judge pins.
+[[rule]]
+match = "^gh1718_the_route_"
+harness = "assemble_judge"
+
+# w4 zweitrichter (#1718), fix round 1: the pin of the collector without a route hold sits beside the wake pins (`assemble` stands at max_files).
+[[rule]]
+match = "^gh1718_the_collector_"
 harness = "assemble_judge"
 
 # GH #1558 (wave jevr, strand kalib): the route's pin of the uncalibrated

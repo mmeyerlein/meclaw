@@ -52,11 +52,20 @@ class SatelliteAdmission(ts.ScheduleCase):
         self.assertEqual(float(LANE_THREADS), run.cap["cpu"],
                          "the executor admits %s cpu on a %d-thread lane"
                          % (run.cap["cpu"], LANE_THREADS))
+        # d82 buchung (#1682): the cap is the booking for every plan; a satellite's
+        # light stations never overbook it (review Nachzug I2: the cap alone no
+        # longer carries the factor)
+        self.assertEqual(1.0, run.overbook, "a satellite pass overbooks its lane")
+        self.assertEqual(schedule.SATELLITE_OVERBOOK, run.overbook)
 
     def test_the_core_plan_keeps_its_overbooking(self):
         d = admitted_dispatch(self, "meclaw")
         run = executor._Run(d, None, None, None)
-        self.assertEqual(LANE_THREADS * schedule.CPU_OVERBOOK, run.cap["cpu"])
+        # d82 buchung (#1682): the cap is the booking, the light stations overbook it
+        # by the core plan's factor (a satellite's stays 1.0)
+        self.assertEqual(float(LANE_THREADS), run.cap["cpu"])
+        self.assertEqual(schedule.CPU_OVERBOOK, run.overbook)
+        self.assertEqual(LANE_THREADS * schedule.CPU_OVERBOOK, run.cap["cpu"] * run.overbook)
 
 
 class SatelliteRun(te.ExecutorCase):
@@ -86,6 +95,30 @@ class SatelliteRun(te.ExecutorCase):
                              "%d declared cpu ran at once on %d threads" % (peak, LANE_THREADS))
         # none falls away, none is skipped: the one that did not fit waited and ran
         self.assertEqual({n: "GREEN" for n in TRIP},
+                         {n: x["verdict"] for n, x in self.ended(evs).items()})
+
+    def test_light_stations_never_book_more_than_the_lane(self):
+        # d82 buchung (#1682): only a light station may start into an overbook -- a
+        # satellite has none, so six light stations of 3 (18 > 12) never run at once
+        light = {"light-%d" % i: 3 for i in range(6)}
+        sts = [te.station(n, "sleep 0.4", needs={"cpu": c}, calib_s=0.4, light=True)
+               for n, c in light.items()]
+        d = self.dispatch(sts, capacity={"cpu": LANE_THREADS, "colony": 0, "browser_chromium": 0,
+                                         "browser_webkit": 0, "export": 0, "cargo": 0},
+                          **{"+cpu_overbook": self.overbook()})
+        rc, evs = self.run_exec(d)
+        self.assertEqual(0, rc, self.err_text)
+        used, peak = 0, 0
+        for e in evs:
+            name = e["data"].get("station")
+            if e["event"] == "station_started":
+                used += light[name]
+                peak = max(peak, used)
+            elif e["event"] == "station_ended":
+                used -= light[name]
+        self.assertLessEqual(peak, LANE_THREADS,
+                             "%d declared light cpu ran at once on %d threads" % (peak, LANE_THREADS))
+        self.assertEqual({n: "GREEN" for n in light},
                          {n: x["verdict"] for n, x in self.ended(evs).items()})
 
     def test_a_station_bigger_than_the_lane_runs_alone(self):

@@ -243,6 +243,7 @@ async fn boot(
         ),
     );
     copy_cells(root_template, &root.join("main/affinity"));
+    release_the_channel_persona(&root.join("main/affinity/store/seed/disclosure.jsonl"));
     // `${uuid7:…}` is minted on the instantiation path; a raw filesystem
     // bootstrap has to be handed a literal.
     patch(root, "main/affinity/clock/config.json", |v| {
@@ -330,6 +331,24 @@ async fn recv_answer(rx: &mut mpsc::Receiver<Message>, subscriber: &str) -> Mess
         ));
     }
     panic!("no answer for subscriber {subscriber:?} among 16 messages; saw {seen:?}");
+}
+
+/// GH #1553: the channel slot is `mx.channel_personas.<channel>` now (the old
+/// document's `linguistics` have no successor, OR-D51-6), and the shipped seed
+/// releases no persona to `agent:aiden`. Claim 2 counts the four documented
+/// slots, so the test's own copy of the seed releases Alex's channel personas
+/// to Aiden -- one row, beside the shipped ones.
+fn release_the_channel_persona(disclosure: &std::path::Path) {
+    let row = json!({"audience": "agent:aiden", "audience_set": ["agent:aiden"],
+                     "decided_at": "2026-01-01T00:00:00Z", "entity_id": "entity:alex",
+                     "field_path": "mx.channel_personas", "id": "disc:alex-aiden-personas",
+                     "mode": "share"});
+    let mut seed = std::fs::read_to_string(disclosure).expect("the shipped disclosure seed");
+    if !seed.ends_with('\n') {
+        seed.push('\n');
+    }
+    seed.push_str(&format!("{row}\n"));
+    std::fs::write(disclosure, seed).unwrap();
 }
 
 /// Both answers of the shipped hive for one and the same subject: the one a

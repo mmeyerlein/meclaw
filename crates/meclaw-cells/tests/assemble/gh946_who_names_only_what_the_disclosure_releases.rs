@@ -108,18 +108,32 @@ fn released(paths: &[&str]) -> Vec<Value> {
 }
 
 /// Jonas Peter Berg, called Jo, recorded as "Jonas Berg" -- or no record at all
-/// when `record` is false.
+/// when `record` is false. Four name entries: the first name was said in front
+/// of everybody, the middle and last name and the nickname carry no audience
+/// set, so no round may read them (R-AF-3, fail-closed). Whether a round reads
+/// the first name is the `entry:name` disclosure row's to say.
 fn answer_of(op: &Value, disclosure: &[Value], record: bool) -> Value {
-    let aieos = json!({
-        "identity": {"names": {"first": "Jonas", "middle": "Peter", "last": "Berg",
-                               "nickname": "Jo"}},
-        "motivations": {"core_drive": "keep the choir singing"},
-        "interests": {"hobbies": ["choir"]},
-        "linguistics": {"text_style": {"formality": "casual"}}
-    });
-    let mx = json!({"brain": {"identity": {"soul": "a calm voice"}}});
+    let mx = json!({"brain": {"identity": {"soul": "a calm voice"}},
+                    "channel_personas": {CHANNEL: "casual, short sentences"}});
     let entity = json!({"entity_id": SUBJECT, "kind": "person", "display_name": "Jonas Berg",
-                        "status": "active", "aieos": aieos.to_string(), "mx": mx.to_string()});
+                        "status": "active", "mx": mx.to_string()});
+    let entries: Vec<Value> = [
+        ("en-1", "first", "Jonas"),
+        ("en-2", "middle", "Peter"),
+        ("en-3", "last", "Berg"),
+        ("en-4", "nickname", "Jo"),
+    ]
+    .iter()
+    .map(|(id, part, text)| {
+        let round = (*part == "first").then(|| json!(["*"]).to_string());
+        json!({"id": id, "entity_ref": SUBJECT, "class": "name",
+               "value": json!({"part": part, "text": text}).to_string(),
+               "origin": "said", "status": "valid", "audience_set": round,
+               "release": "companion", "purpose": "[]", "supersedes": "", "superseded_by": "",
+               "valid_from": "", "valid_until": "", "expires_at": "",
+               "recorded_at": "2026-09-25T00:00:00Z"})
+    })
+    .collect();
     match (
         op["operation"].as_str().unwrap_or_default(),
         op["table"].as_str().unwrap_or_default(),
@@ -132,6 +146,18 @@ fn answer_of(op: &Value, disclosure: &[Value], record: bool) -> Value {
                 row[c] = entity.get(c).cloned().unwrap_or(Value::Null);
             }
             json!([row])
+        }
+        ("select", "entries") => {
+            let classes = op["where"]["class"]["in"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            Value::Array(
+                entries
+                    .into_iter()
+                    .filter(|e| classes.contains(&e["class"]))
+                    .collect(),
+            )
         }
         ("select", "trust") => {
             json!([{"level": "known", "decided_at": "2026-09-25T00:00:00.000000Z"}])
@@ -193,15 +219,13 @@ fn unnamed(who: &Value) -> Value {
     w
 }
 
-const PERSON: &[&str] = &[
-    "aieos.motivations",
-    "aieos.interests",
-    "aieos.linguistics.text_style",
-    "mx.relations",
-];
+/// Everything of the person but the names: the relations and the channel
+/// persona (the old document's motivations, interests and style are gone,
+/// OR-D51-6).
+const PERSON: &[&str] = &["mx.relations", "mx.channel_personas"];
 
 fn with_first_name() -> Vec<Value> {
-    released(&[&["aieos.identity.names.first"][..], PERSON].concat())
+    released(&[&["entry:name"][..], PERSON].concat())
 }
 
 // ═════════════════════════════════════ (a) the first name only
@@ -320,7 +344,7 @@ fn a_refusal_after_the_cut_names_what_the_round_was_released() {
     // `not_disclosed` reads the first name in `who`, and no other.
     let (all, ans) = brief(
         json!(["channel"]),
-        &released(&["aieos.identity.names.first"]),
+        &released(&["entry:name"]),
         true,
         json!({}),
     );

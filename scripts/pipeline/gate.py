@@ -46,7 +46,7 @@ VALUE_FLAGS = ("--base", "--only", "--archive", "--log-dir", "--host", "--strand
 SWITCHES = {"--fail-fast": "fail_fast", "--plan-only": "plan_only", "--no-nice": "no_nice",
             "--lane": "lane", "--resync": "resync", "--no-precheck-stop": "no_precheck_stop",
             "--no-pre": "no_pre", "--wait-admission": "wait_admission", "--full": "full",
-            "--any-lane": "any_lane", "--collect": "collect"}
+            "--collect": "collect"}
 # The stations cache switch (GH #1162, messvertrag section 1): `off` makes no
 # lookup, so every planned station runs; results are still recorded under the
 # same keys (the key never sees the switch, later runs keep their hits).
@@ -61,7 +61,7 @@ USAGE = """usage: pipeline.py gate <strand|integration|release> [--base <rev>] [
          [--lane] [--resync] [--no-precheck-stop]
          [--host <lane>] [--strand <name>] [--wave <wave>] [--no-pre --reason <text>]
          [--repo <path>] [--slots <n,...>] [--wait-admission] [--holder <n>] [--full]
-         [--cache on|off] [--any-lane] [--collect]
+         [--cache on|off] [--collect]
 
 Plans one pass of the gate and runs it -- here when no station needs cargo,
 else on a lane the scheduler admits. Exit: GREEN 0, RED 1, ABORTED 2,
@@ -96,8 +96,9 @@ release and the merge gate (MECLAW_GATE_MODE=merge) collect. A strand gate of a
 strand worktree refuses a tree that differs from its commit (exit 2, the paths
 named) before any station; the reports of its wave (`plans/<wave>/` berichte,
 straenge, recheck, RESTLISTE.md, receipts) do not count.
-integration and release wait for the widest lane (most threads); --any-lane
-lets them take a narrower one. GATE-LANE names the lane's threads (`vcpu=`)."""
+integration, release and merge passes take the widest free lane (most
+threads); no pass waits for a lane it does not name (--host). GATE-LANE names
+the lane's threads (`vcpu=`)."""
 
 
 # --- state ---------------------------------------------------------------------------------
@@ -291,6 +292,8 @@ def parse(argv, err):
               file=err)
         return 2
     o.cache = (o.cache or os.environ.get(CACHE_ENV) or "on").strip()
+    if o.full:  # d82 vollauf (#1688): `--full` by hand takes nothing from the cache; a release keeps it
+        o.cache = "off"
     if o.cache not in CACHE_VALUES:
         print("gate: --cache takes on|off, not %r" % o.cache, file=err)
         return 2
@@ -693,9 +696,11 @@ def _plan_line(doc, known, keys, cargo, lane_name, reason_path, use_cache="on"):
     line = "GATE-PLAN %s %s stations=%d cached=%d reason=%s cargo=%d lane=%s crit=%ds" % (
         doc.get("mode"), (doc.get("rev") or "")[:7], len(runs), cached, reason_path or "-",
         1 if cargo else 0, lane_name, int(doc.get("critical_path_s") or 0))
+    line += " " + cache.plan_hits(doc, known)   # d82 huelle (GH #1685)
     scope = doc.get("narrowing")
     if scope:
         line += " scope=%s since=%s" % (scope.get("tests") or "-", (scope.get("since") or "-")[:9])
+    line += plan.plan_line_tail(doc)  # d82 vorlauf (#1689): graph and prelude seconds apart
     # GH #1141: the runs a merge offers (its strand runs) -- how many of the
     # cache hits they answered, of all hits.
     offer = {r for r in os.environ.get("MECLAW_GATE_CACHE_FROM", "").split(",") if r}
@@ -1144,12 +1149,13 @@ def _journal(db, p, rows):
                 row["data"], run=row["run"], at=row["at"])
 
 
-def _aborter(ln, tree, run, ws, err):
+def _aborter(ln, tree, run, ws, err, pipeline=None):
     """The engine's abort of `run` (`lane.abort`): the executor ends the stream
-    with `pass_ended ABORTED`; a refusal is one line, the stream decides."""
+    with `pass_ended ABORTED`; a refusal is one line, the stream decides.
+    `pipeline`: the starter of a satellite's run (#1710)."""
     def abort(why):
         try:
-            rc = lane.abort(ln, tree, run, ws)
+            rc = lane.abort(ln, tree, run, ws, pipeline=pipeline)
         except lane.LaneError as exc:
             print("gate: abort of %s (%s): %s" % (run, why, exc), file=err, flush=True)
             return
@@ -1229,9 +1235,13 @@ def _fetched_events(dest):
 
 
 def _lane_colonies(adm):
-    """The colonies the admitted lane offers (`schedule.colony_capacity`: its `cores=`);
-    a capacity without them leaves `COLONY_REST` unresolved, which the executor refuses."""
-    col = (adm.capacity or {}).get("colony")
+    """The colonies the admitted lane offers (`schedule.colony_capacity`: its `cores=`)
+    as the admission counts them (`schedule.admission_capacity`, the planning plan's
+    reading too -- D82 close #1712); a capacity without them leaves `COLONY_REST`
+    unresolved, which the executor refuses."""
+    if not (adm.capacity or {}).get("colony"):
+        return None
+    col = schedule.admission_capacity(adm.capacity).get("colony")
     return int(col) if col else None
 
 
@@ -1358,7 +1368,7 @@ def _record(db, run, runner, keys, fp_before, fp_after, events_):
             results.append({"station": data.get("station"), "part": "", "verdict": data["verdict"]})
         elif ev.get("event") == "test_result" and data.get("verdict") == "GREEN":
             results.append({"station": data.get("station"), "part": data.get("part") or "",
-                            "verdict": data["verdict"]})
+                            "verdict": data["verdict"], "secs": data.get("secs")})
     if results:
         cache.record(db, run, runner, keys, results)
 
@@ -1799,12 +1809,22 @@ def _trap_exit_signals():
     return trap
 
 
-def _close_on_the_way_out(ln, adm, d, started, close, err):
+# #1710 review m2: the way out after a signal is bounded (rule 12 A): the abort,
+# the stop of the run's scope, then the probe (`schedule.run_gone`: is-active 30 s,
+# workspace and tree 30 s each) -- at most 20 + 45 + 90 s when the lane hangs.
+WAY_OUT_ABORT_S = 20
+WAY_OUT_STOP_S = 45
+
+
+def _close_on_the_way_out(ln, adm, d, started, close, err, pipeline=None):
     """#1228 round 3 (K13): a way out of a pass without its close -- an exception,
     a LaneError, Ctrl-C, SIGTERM/SIGHUP -- frees the lease. Before the executor
     started (`started` empty) nothing of the run lives on the lane: ABORTED.
     After it, the executor is asked to abort (nobody reads its stream any more),
-    then the lane is probed (`schedule.run_gone`: the scope, the workspace, the
+    then its scope is stopped (#1710: a soul2me pass ended by SIGTERM left
+    `pipe-<run>.scope` running on build02 -- the abort named a starter the
+    satellite's tree lacks, and nothing stopped the scope), then the lane is
+    probed (`schedule.run_gone`: the scope, the workspace, the
     tree): gone is ABORTED, anything else -- a pid, no answer, a run without a
     scope (I1) -- stays lost (fail-closed); `take` closes it once the lane
     probes empty and the driver is dead (`schedule._close_dead_runs`)."""
@@ -1822,9 +1842,14 @@ def _close_on_the_way_out(ln, adm, d, started, close, err):
         why = "%s started without a scope -- no unit to ask (I1)" % adm.run
     else:
         try:
-            lane.abort(ln, d["tree"], adm.run, ws)
+            lane.abort(ln, d["tree"], adm.run, ws, pipeline=pipeline, timeout=WAY_OUT_ABORT_S)
         except lane.LaneError as exc:
             print("gate: abort of %s on the way out: %s" % (adm.run, exc), file=err)
+        stopped = lane.stop_unit(ln, adm.run, timeout=WAY_OUT_STOP_S)
+        if stopped != 0:
+            print("gate: stop of pipe-%s.scope on %s on the way out: %s" % (
+                adm.run, adm.lane, "no answer" if stopped is None else "exit %s" % stopped),
+                file=err)
         try:
             _state, why = schedule.run_gone(ln, adm.run, ws, d.get("tree") or "", lane)
         except Exception as exc:  # noqa: BLE001 -- fail-closed: no answer keeps the lease
@@ -1847,9 +1872,13 @@ def _run_lane(o, repo, doc, metadata, db, out, err, meta_path=None):
         queued_at.append((_clock(), q.reason))
         print("gate: queued -- %s (waiting for admission)" % q.reason, file=err, flush=True)
 
+    # d82 lease (#1680, K decision): a merge gate always waits for its admission --
+    # `admit(queue=False)` ended Queued with exit 3 and the merge ABORTED although
+    # its place of the merge class stood (OR-d82.lease.3).
+    waits = o.wait_admission or os.environ.get("MECLAW_GATE_MODE", "") == "merge"
     try:
         lanes = lane.load_lanes()
-        if o.wait_admission:
+        if waits:
             # tm-orch4: a waiter outlasts a locked store from its first write on
             schedule.while_locked(lambda: _sync(db, lanes, o.host),
                                   end=time.monotonic() + schedule.wait_secs(
@@ -1860,13 +1889,13 @@ def _run_lane(o, repo, doc, metadata, db, out, err, meta_path=None):
         kw = dict(repo=doc.get("repo") or "meclaw", mode=o.mode,
                   strand=holder_key(repo, o.strand, o.wave, o.holder, db=db), wave=o.wave or "",
                   base=doc.get("base"), lane_pref=o.host, now=None,
-                  tree_name=schedule.lane_tree_name(doc.get("repo"), repo), any_lane=bool(o.any_lane),
+                  tree_name=schedule.lane_tree_name(doc.get("repo"), repo),
                   # K14: a merge candidate's gate waits ahead of the strands
                   merge=os.environ.get("MECLAW_GATE_MODE", "") == "merge",
                   # re-check Kette Minor 2: the release class reads the strand file
                   # in the caller's tree -- with and without --wait-admission
                   release_tree=os.path.abspath(repo))
-        if o.wait_admission:
+        if waits:
             adm = schedule.admit_waiting(db, doc, on_queued=queued,
                                          wait_tree=os.path.abspath(repo), **kw)
             if queued_at:
@@ -1876,10 +1905,7 @@ def _run_lane(o, repo, doc, metadata, db, out, err, meta_path=None):
                 print("gate: admission wait %ds (%s)" % (round(_clock() - at), why),
                       file=err, flush=True)
         else:
-            # Kit find (h): a merge gate without --wait never comes back for an offer -- a
-            # queue place of it would block the lane for every waiter behind.
-            adm = schedule.admit(db, doc, wait=False, **kw,
-                                 queue=os.environ.get("MECLAW_GATE_MODE", "") != "merge")
+            adm = schedule.admit(db, doc, wait=False, **kw)
     except (schedule.ScheduleError, lane.LaneError) as exc:
         print("gate: %s" % exc, file=err)
         return getattr(exc, "code", 2) or 2
@@ -1893,6 +1919,7 @@ def _run_lane(o, repo, doc, metadata, db, out, err, meta_path=None):
         return 3
     p = _Pass(o, repo, doc, out, err)
     held, closed, started, ln, d = None, [], [], None, {}
+    starter = None  # the executor's starter: a satellite's tree has none (#1710)
     restore_signals = _trap_exit_signals()
 
     def close(pass_ended, lost=False):
@@ -1965,16 +1992,24 @@ def _run_lane(o, repo, doc, metadata, db, out, err, meta_path=None):
             if passed_refused is not None:
                 raise passed_refused
             pushed = lane.push(ln, repo, name, adm.cargo, origin=doc.get("repo") or schedule.CORE_REPO,
-                               **_satellite_transport(repo, satellite))
+                               **_satellite_transport(repo, satellite, mode=o.mode))
             if satellite:
                 # The stations run in the lane's checkout, from the kit there,
-                # sized for the lane's cpu (GH #1163: the colony density).
-                lane_cpu = int((adm.capacity or {}).get("cpu") or 1)
+                # sized for what the run booked (GH #1163: the colony density).
+                # d82 fix A I4: the lane's REST sized a cores row for 12 threads
+                # where the planning plan booked 4 -- the executor holds the
+                # booking and starts a station over it once nothing runs.
+                booked = (adm.dispatch or {}).get("capacity") or adm.capacity or {}
+                lane_cpu = int(booked.get("cpu") or 1)
+                # d82 slots (#1681): the lab slots are the ones the start took
+                # from the free pool (`Admission.lab_slots`), not the planning pool.
                 sat = _satellite_lane_plan(o, repo, ln, kit=pushed["kit"], run_root=pushed["tree"],
-                                           lane_cpu=lane_cpu)
+                                           lane_cpu=lane_cpu, slots=adm.lab_slots or None,
+                                           lane_colony=_lane_colonies(adm))
                 for note in sat.get("notes") or []:
                     print("gate: NOTE lane %s: %s" % (adm.lane, note), file=out, flush=True)
-                doc_r = plan.resolve_needs(sat, lane_cpu, _lane_colonies(adm))
+                doc_r = plan.resolve_needs(sat, lane_cpu,
+                                           int(booked.get("colony") or 0) or _lane_colonies(adm))
         except (lane.LaneError, satellites.RegisterError) as exc:
             print("gate: %s" % exc, file=err)
             close({"event": "pass_ended", "data": {"verdict": "ABORTED"}})
@@ -2021,8 +2056,8 @@ def _run_lane(o, repo, doc, metadata, db, out, err, meta_path=None):
         try:
             # m1: the spawn and its record are one step for a signal
             with restore_signals.held():
-                proc = lane.exec_stream(ln, d, pipeline=(pushed["kit"] + "/scripts/pipeline.py")
-                                        if satellite else None)
+                starter = (pushed["kit"] + "/scripts/pipeline.py") if satellite else None
+                proc = lane.exec_stream(ln, d, pipeline=starter)
                 started.append(proc)
         except lane.LaneError as exc:
             # `exec_stream` raises only when the executor did not start: nothing
@@ -2032,7 +2067,8 @@ def _run_lane(o, repo, doc, metadata, db, out, err, meta_path=None):
             return 2
         ws = d.get("ws") or "%s/ws/%s" % (ln.root, adm.run)
         rc = _stream_to_end(p, proc, lambda text: schedule.ingest(db, adm, text),
-                            _aborter(ln, d["tree"], adm.run, ws, err), d.get("deadline_at"))
+                            _aborter(ln, d["tree"], adm.run, ws, err, pipeline=starter),
+                            d.get("deadline_at"))
         dest = os.path.join(state_dir(), "runs", adm.run)
         if p.pass_ended is None:
             return _lost(o, p, ln, adm, dest, close, rc, err, db, getattr(proc, "scoped", False))
@@ -2064,7 +2100,7 @@ def _run_lane(o, repo, doc, metadata, db, out, err, meta_path=None):
         # run it (A-C1; #1228 round 3, K13).
         try:
             if not closed:
-                _close_on_the_way_out(ln, adm, d, started, close, err)
+                _close_on_the_way_out(ln, adm, d, started, close, err, pipeline=starter)
             if output_stalled():
                 _note_output_stalled(db, p, adm)
         finally:
@@ -2098,7 +2134,7 @@ def run_gate(args, out, err):
     metadata = metadata if isinstance(metadata, dict) else None
     try:
         if satellite:
-            doc = _satellite_plan(o, repo)
+            doc = _satellite_plan(o, repo, lane_colony=_target_colonies(o, repo))
         else:
             # Merge and revert run `gate.sh strand` under MECLAW_GATE_MODE=merge:
             # they plan unnarrowed (review Z-I1 C2) -- unless the merge names its
@@ -2110,10 +2146,13 @@ def run_gate(args, out, err):
             floor_why = None
             if os.environ.get("MECLAW_GATE_MODE", "") == "merge":
                 run = os.environ.get("MECLAW_GATE_STRAND_RUN", "").strip()
-                narrow_ok = bool(run) and o.mode == "strand"
-                if narrow_ok:
+                # D82 zug (#1684): a merge train plans from master over the
+                # union of its members like a strand gate (same selection).
+                train = os.environ.get("MECLAW_GATE_TRAIN", "") == "1" and o.mode == "strand"
+                narrow_ok = train or (bool(run) and o.mode == "strand")
+                if narrow_ok and not train:
                     kw = {"stage": "merge", "strand_run": run}
-                else:
+                elif not narrow_ok:
                     floor_why = ("no strand run named (MECLAW_GATE_STRAND_RUN)" if not run
                                  else "merge of a %s pass" % o.mode)
             else:
@@ -2196,37 +2235,82 @@ def _lane_env(repo, satellite, environ):
     return satellites.lane_env(satellites.load_register(repo), environ)
 
 
-def _satellite_transport(repo, satellite, core_root=None, home=None):
+def _satellite_transport(repo, satellite, core_root=None, home=None, mode=None):
     """What travels with a satellite's tree besides the tree (W10 + GH #1143):
     this core's kit and what the satellite's set pins need (asset cache,
     source mirrors with meclaw-core). Derived BEFORE anything travels: a pin
-    that cannot travel raises `RegisterError` and the run aborts."""
+    that cannot travel raises `RegisterError` and the run aborts; the pass's
+    `mode` reaches `set_pins` (its release stage refuses a shipped set with
+    a core candidate, OR-W4-90)."""
     if not satellite:
         return {}
     core_root = core_root or CORE_ROOT
-    return {"kit": core_root, "pins": satellites.set_pins(repo, core_root, home=home)}
+    return {"kit": core_root, "pins": satellites.set_pins(repo, core_root, home=home, mode=mode)}
 
 
-def _satellite_plan(o, repo, kit=None, run_root=None, lane_cpu=None, lane_cores=None):
+def _target_colonies(o, repo):
+    """#1711: the colonies of the lane the pass targets (`--host`, else the held
+    lane) as the admission counts them -- `schedule.runner_capacity` from the
+    host-file line and the store's fingerprint, as `sync_runners` registers it,
+    then `schedule.admission_capacity`. No target lane, or none to read: None
+    (the plan keeps its uncapped density)."""
+    try:
+        db = store.open()
+        try:
+            name = o.host or _held_lane(db, repo, o)
+            ln = next((x for x in lane.load_lanes() if x.name == name), None) if name else None
+            if ln is None:
+                return None
+            schedule._ensure(db)
+            row = db.execute("SELECT fingerprint FROM runners WHERE name = ?", (name,)).fetchone()
+            fp = json.loads(row[0]) if row and row[0] else {}
+        finally:
+            db.close()
+        col = schedule.admission_capacity(schedule.runner_capacity(ln, fp)).get("colony")
+        return int(col) or None
+    except Exception:  # noqa: BLE001 -- a lane that cannot be read caps nothing (today's plan)
+        return None
+
+
+def _satellite_plan(o, repo, kit=None, run_root=None, lane_cpu=None, lane_cores=None, slots=None,
+                    lane_colony=None):
     """A satellite's plan from its register (W10): here with this core's
     pipeline, on a lane with the kit's (`kit`) in its checkout (`run_root`),
-    its density stations sized for `lane_cpu` (default: this machine's)."""
-    slots = [s for s in (o.slots or "").split(",") if s.strip()] or None
+    its density stations sized for `lane_cpu` (default: this machine's) and
+    capped at `lane_colony` (#1711: the target lane's colonies).
+    `slots` (the admitted ones) wins over the `--slots` pool."""
+    slots = list(slots or []) or [s for s in (o.slots or "").split(",") if s.strip()] or None
+    mark = None if o.full else _satellite_mark(o, repo)
     doc = satellites.build_plan(repo, o.mode, o.base,
                               pipeline_dir=(kit + "/scripts/pipeline") if kit else None,
                               python="python3" if kit else None, slots=slots, run_root=run_root,
-                              only=o.only or None, lane_cpu=lane_cpu, lane_cores=lane_cores)
+                              only=o.only or None, lane_cpu=lane_cpu, lane_cores=lane_cores,
+                              cache=o.cache, full=bool(o.full) or bool(mark),
+                              lane_colony=lane_colony)
+    if mark and not o.full:
+        doc.setdefault("notes", []).append(
+            "full pass: the wave's full-pass mark is open (%s)" % (mark.get("why") or "no reason"))
     return doc
 
 
-def _satellite_lane_plan(o, repo, ln, kit=None, run_root=None, lane_cpu=None):
+def _satellite_mark(o, repo):
+    """d82 vollauf (#1688, Entscheid K): the open full-pass mark of the
+    satellite's wave (the night's red full pass marks the open waves,
+    OR-d82.rahmen.3) -- it plans the pass full, as `full_pass.for_plan` does
+    for the core; a store that cannot be read plans full too. None without
+    a mark."""
+    return full_pass.for_plan(False, _full_wave(o, repo), strand=_full_strand(o, repo))
+
+
+def _satellite_lane_plan(o, repo, ln, kit=None, run_root=None, lane_cpu=None, slots=None,
+                         lane_colony=None):
     """A satellite's plan on lane `ln`: sized for the real cores its host-file
     line declares (`cores=`, welle-tb S5) -- `lscpu` on a VM lane counts the
     guest's topology (build03: 1 socket x 12 cores x 1 thread on a 6-core
     host). Without the word the register takes nproc / 2 and the plan's notes
     say so first."""
     doc = _satellite_plan(o, repo, kit=kit, run_root=run_root, lane_cpu=lane_cpu,
-                          lane_cores=ln.cores or None)
+                          lane_cores=ln.cores or None, slots=slots, lane_colony=lane_colony)
     if not ln.cores:
         doc.setdefault("notes", []).insert(
             0, "the host file declares no cores= for lane %s: cores = nproc %d / 2"

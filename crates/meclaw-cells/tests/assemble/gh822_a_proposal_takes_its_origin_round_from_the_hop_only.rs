@@ -21,15 +21,16 @@
 #[allow(unused_imports)]
 use crate::assemble_cell; // harness_fold: mod assemble_cell;
 
-use assemble_cell::{config_of, run_cell};
+use assemble_cell::{config_of, landed, run_cell};
 use serde_json::{Value, json};
 
 const GATE: &str = "templates/affinity/gate/config.json";
 const HIVE: &str = "templates/affinity/config.json";
 const ROUND: &str = "[\"member:alex\",\"guest:bo\"]";
 
+/// One tool call at the gate and the store's answer to its writes (GH #1728).
 fn gate(args: Value, context: Value) -> Vec<Value> {
-    run_cell(
+    let out = run_cell(
         GATE,
         &[],
         json!({
@@ -38,7 +39,8 @@ fn gate(args: Value, context: Value) -> Vec<Value> {
             "header": {"hop": {}, "context": context}
         }),
     )
-    .0
+    .0;
+    landed(GATE, &[], out)
 }
 
 /// The `proposals` rows the gate inserted, in emission order.
@@ -56,7 +58,7 @@ fn propose(body_round: Option<&str>) -> Value {
         "op": "propose",
         "source_ref": "counselor",
         "entity_ref": "entity:bo",
-        "field_path": "aieos.interests.favorites.music_genre",
+        "field_path": "mx.favorites.music_genre",
         "value": "jazz",
         "auto_accept": false
     });
@@ -127,7 +129,7 @@ fn a_verdict_has_no_round_and_the_value_keeps_the_round_of_its_proposal() {
         json!({
             "op": "decide_proposal", "id": "prop:r1", "status": "accepted",
             "source_ref": "counselor", "entity_ref": "entity:bo",
-            "field_path": "aieos.interests.favorites.music_genre",
+            "field_path": "mx.favorites.music_genre",
             "value": "jazz", "origin_round": R2
         }),
         json!({"actor": "member:alex", "audience_set": R2}),

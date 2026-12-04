@@ -337,12 +337,6 @@ fn stage_generation(root: &std::path::Path, who: &str) {
         inerts.push(format!("{talky}/quick"));
         // #1398: so are its siblings (speculation off, as shipped).
         inerts.push(format!("{talky}/quick_bridge"));
-        // GH #1279: the screen judge's model is an `llm` cell this road
-        // never reaches -- the judge ships off (`enabled` "0").
-        inerts.push(format!("{talky}/screen_model"));
-        // D54g GH #1506: the route's second judge is an `llm` cell this road
-        // never reaches -- nothing is sharpened as shipped (`second_judge` "").
-        inerts.push(format!("{talky}/second_judge"));
         // D58 lead: the lead is its own hive (`lead@1.0.0`), a `ref` a
         // filesystem boot cannot resolve; the curator double above never
         // asks it, so it stands inert like the other nodes off this road.
@@ -374,16 +368,29 @@ fn seed_counterpart(root: &std::path::Path, with_trust: bool) {
         &[
             json!({"entity_id": COUNTERPART, "kind": "peer", "display_name": "North",
                  "canonical_name": "north", "owner_member": "member:alex",
-                 "aieos": {"identity": {"names": {"first": "North"}}},
-                 "aieos_version": "1.1.0",
                  "mx": {"peer": {"name": "north", "url": "https://north.example/peer"}},
                  "status": "active", "supersedes": "", "source": "curated",
                  "confidence": 90, "recorded_at": "2026-01-01T00:00:00Z"}),
         ],
     );
+    // The name is an entry of the class `name` (GH #1553), set by the member.
+    append_rows(
+        root,
+        &format!("{seed}/entries.jsonl"),
+        &[
+            json!({"audience_set": ["*"], "class": "name", "consent": {},
+                 "decided_by": "member:alex", "entity_ref": COUNTERPART, "expires_at": "",
+                 "id": "en-0b0000000001", "origin": "set", "proposal_id": "",
+                 "purpose": ["conduct"], "quote_ref": {},
+                 "recorded_at": "2026-01-01T00:00:00Z", "release": "companion",
+                 "source_ref": "seed", "status": "valid", "superseded_by": "",
+                 "supersedes": "", "told_by": "", "valid_from": "", "valid_until": "",
+                 "value": {"part": "first", "text": "North"}}),
+        ],
+    );
     let mut disclosure = Vec::new();
     for g in [ALPHA, BETA] {
-        for (i, field) in ["aieos.identity.names", "mx.peer"].iter().enumerate() {
+        for (i, field) in ["entry:name", "mx.peer"].iter().enumerate() {
             disclosure.push(json!({
                 "audience": format!("agent:{g}"),
                 "audience_set": [format!("agent:{g}"), COUNTERPART],

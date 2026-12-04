@@ -61,6 +61,7 @@ const MEMBER: &str = "alex";
 /// different holder, so a transfer that carried two of three is a failure with
 /// a name rather than a smaller number.
 const ENTITY: &str = "entity:zora";
+const ENTRY: &str = "en-0e4710000a11";
 const RULE: &str = "block-zora-471";
 const EPISODE: &str = "e-zora-471";
 const FORBIDDEN: &str = "zora protocol";
@@ -537,7 +538,7 @@ fn member_manifest(export_dir: Option<&std::path::Path>) -> Value {
         // member is named bare, and the path it lands at is unchanged.
         "scope": "/members",
         "diff": {
-            "add_nodes": [{"name": MEMBER, "template": "member@2.12.0",
+            "add_nodes": [{"name": MEMBER, "template": "member@3.0.0",
                            "override_params": over}],
             "add_edges": container_edges(),
         }
@@ -603,9 +604,31 @@ async fn an_export_carries_memory_record_and_screen_and_a_member_is_born_with_al
             json!({"operation": "insert", "table": "entities",
                    "row": {"entity_id": ENTITY, "kind": "person",
                            "display_name": "Zora Vale", "owner_member": "member:alex",
-                           "aieos": {}, "aieos_version": "1.1.0", "mx": {},
+                           "mx": {},
                            "status": "active", "supersedes": "", "source": "curated",
                            "confidence": 90, "recorded_at": "2026-08-28T10:00:00Z"}})
+        )
+        .await,
+        None
+    );
+    // GH #1552 (affinity 4.0.0): what the record knows about somebody is an
+    // entry, no longer a document -- and an entry travels like every row.
+    assert_eq!(
+        ask(
+            &a,
+            &mut rx,
+            &format!("{base}/affinity/store"),
+            &probe_affinity,
+            json!({"operation": "insert", "table": "entries",
+                   "row": {"id": ENTRY, "entity_ref": ENTITY, "class": "name",
+                           "value": {"part": "first", "text": "Zora"}, "origin": "set",
+                           "status": "valid", "quote_ref": {}, "told_by": "",
+                           "source_ref": "operator", "purpose": ["conduct"],
+                           "release": "companion", "audience_set": ["member:alex"],
+                           "consent": {}, "valid_from": "2026-08-28T10:00:00Z",
+                           "valid_until": "", "expires_at": "", "supersedes": "",
+                           "superseded_by": "", "proposal_id": "", "decided_by": "operator",
+                           "recorded_at": "2026-08-28T10:00:00Z"}})
         )
         .await,
         None
@@ -734,6 +757,19 @@ async fn an_export_carries_memory_record_and_screen_and_a_member_is_born_with_al
         "the curated record did not travel. This is the half GH #471 measured \
          as empty: a member that remembers everything and knows nothing about \
          who may be told it"
+    );
+    assert_eq!(
+        rows(
+            &root.join("affinity/store/cell.db"),
+            &format!("SELECT entity_ref, class, status FROM entries WHERE id = '{ENTRY}'")
+        ),
+        vec![vec![
+            ENTITY.to_string(),
+            "name".to_string(),
+            "valid".to_string()
+        ]],
+        "the entries did not travel: a member reborn under affinity 4.0.0 would know \
+         somebody's id and nothing about them (GH #1552)"
     );
     assert_eq!(
         rows(

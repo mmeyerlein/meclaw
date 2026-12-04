@@ -1122,6 +1122,32 @@ def _auto_build(repo, rev, directory, store_it, dirt=()):
     return doc, built
 
 
+def prebuild(repo, env=None):
+    """The graph of `repo`'s head rev before its gate asks (d82 vorlauf, #1689):
+    built and stored where `fresh` looks, so the gate of that rev finds it; a
+    second call for the same rev (the candidate of a train) finds it under the
+    rev's lock. A dirty tree is no rev: nothing is built, the gate builds its
+    working tree as before. -> {state: built|found|skipped, rev, secs, line};
+    never raises -- a refused build is the gate's to repeat, said in `line`."""
+    t0 = time.monotonic()
+    rev = None
+    try:
+        if not auto_enabled(env):
+            state, why = "skipped", "%s=0" % AUTO_ENV
+        else:
+            rev = tree_rev(repo)
+            dirt = ["<no git tree>"] if rev == "worktree" else graph_dirt(repo)
+            if dirt:
+                state, why = "skipped", "dirty tree (%s)" % " ".join(dirt[:3])
+            else:
+                _doc, built = fresh(repo, env)
+                state, why = ("found" if built is None else "built"), None
+    except Exception as exc:  # noqa: BLE001 -- named in the line, the gate builds then
+        state, why = "skipped", "%s: %s" % (type(exc).__name__, exc)
+    line = "graph of %s %s%s" % ((rev or "-")[:12], state, " -- %s" % why if why else "")
+    return {"state": state, "rev": rev, "secs": round(time.monotonic() - t0, 3), "line": line}
+
+
 # --- questions (graph-space `in_graph` names) -------------------------------
 
 class Index:

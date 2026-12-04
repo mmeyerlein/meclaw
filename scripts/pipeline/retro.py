@@ -54,11 +54,13 @@ RULES = (
      "proposal": "Read the last five logs of the station and split or re-calibrate it"
                  " before its estimate drifts further."},
     {"rule": "cache_quota_low",
-     "metric": "cached share of the stations of integration passes, percent",
+     "metric": "seconds from the cache over all test and station seconds of release"
+               " passes, percent (as Q16; strand and merge gates raise no finding)",
      "threshold": 50,
-     "window": "last 3 integration passes per repo (only while the cache table holds rows)",
-     "proposal": "Check the cache keys of the integration stations: a key that changes"
-                 " with every merge never hits."},
+     "window": "last 3 release passes per repo (only while the cache table holds rows)",
+     "proposal": "Check the cache keys of the release stations: a release follows a"
+                 " green merge gate on an unchanged tree, so a key that still changes"
+                 " never hits."},
     {"rule": "flake_rate_high",
      "metric": "flaky runs over all runs of one test (flakes table), percent",
      "threshold": 5,
@@ -187,13 +189,22 @@ def _dispatched(db, runs):
     return out
 
 
+def pass_kind(plan):
+    """The kind of a pass from its `pass_planned`: a merge gate is a strand pass
+    whose plan (or narrowing) names `stage: merge` (gate.py, MECLAW_GATE_MODE=merge);
+    every other pass is its mode."""
+    mode = plan.get("mode") or "unknown"
+    stage = plan.get("stage") or (plan.get("narrowing") or {}).get("stage")
+    return "merge" if mode == "strand" and stage == "merge" else mode
+
+
 def passes(db, since, until):
     """Every pass whose `pass_ended` lies in [since, until), with its plan.
 
     A pass: run, start, end, mode, repo, rev, base, strand, lock_wait, verdict,
     secs, lane (lane_seconds), crit (critical_path_s), rounds, cache_hits,
     counts (station verdict counts), runner (of its `run_dispatched`, else
-    "unknown")."""
+    "unknown"), kind (`pass_kind`: strand, merge, integration, release, pre)."""
     ended = _rows(db, "SELECT seq, at, run, data FROM journal WHERE event='pass_ended'"
                       " AND at >= ? AND at < ? ORDER BY seq", (since, until))
     plans = _planned(db, [e["run"] for e in ended])
@@ -215,6 +226,7 @@ def passes(db, since, until):
             "rounds": int(d.get("rounds") or 1), "cache_hits": int(d.get("cache_hits") or 0),
             "counts": _counts(d.get("stations")),
             "runner": runners.get(e["run"]) or "unknown",
+            "kind": pass_kind(plan),
         })
     return out
 
@@ -256,7 +268,9 @@ def lane_hours_peak_day(db, since, until):
 
 
 def lane_hours_by_lane_and_day(db, since, until):
-    """Lane hours per runner and UTC day of the pass end (passes with lane seconds)."""
+    """Station hours per runner and UTC day of the pass end: the sum of
+    `pass_ended.lane_seconds` (stations side by side count each). The old Q14,
+    kept as a second number under its own name (d82 R-82-2)."""
     out = {}
     for p in passes(db, since, until):
         if p["lane"] <= 0:
@@ -267,18 +281,65 @@ def lane_hours_by_lane_and_day(db, since, until):
             for lane, days in sorted(out.items())}
 
 
-def lane_hours_peak_lane_day(db, since, until):
-    """Q14: lane hours of the busiest (lane, day) in the window (OR-DT.ORCH.15).
+def _union_seconds(intervals):
+    """Seconds covered by the union of (start, end) datetime pairs."""
+    total, cur = 0.0, None
+    for a, b in sorted(intervals):
+        if cur is None or a > cur[1]:
+            if cur is not None:
+                total += (cur[1] - cur[0]).total_seconds()
+            cur = [a, b]
+        elif b > cur[1]:
+            cur[1] = b
+    if cur is not None:
+        total += (cur[1] - cur[0]).total_seconds()
+    return total
 
-    The 8 h/day limit holds per lane, not for the sum of all lanes: three lanes
-    busy for six hours each are a healthy day, one lane busy for nine is a
-    queue. Returns (hours, lane, day) or None."""
+
+def occupied_hours_by_lane_and_day(db, since, until):
+    """Q14: occupied hours per runner and UTC day (d82 R-82-2).
+
+    A lane pass occupies its lane from its `pass_planned` to its `pass_ended`;
+    a day's hours are the UNION of those intervals on that lane, cut at UTC
+    midnight -- two passes side by side count their overlap once, stations side
+    by side inside one pass do not count at all. Passes without lane seconds
+    (local pre passes) hold no lane."""
+    spans = {}
+    for p in passes(db, since, until):
+        if p["lane"] <= 0:
+            continue
+        a, b = _store.parse_at(p["start"]), _store.parse_at(p["end"])
+        while a < b:
+            midnight = (a + timedelta(days=1)).replace(hour=0, minute=0, second=0,
+                                                       microsecond=0)
+            cut = min(b, midnight)
+            spans.setdefault(p["runner"], {}).setdefault(
+                a.strftime("%Y-%m-%d"), []).append((a, cut))
+            a = cut
+    return {lane: {d: round(_union_seconds(iv) / 3600, 3) for d, iv in sorted(days.items())}
+            for lane, days in sorted(spans.items())}
+
+
+def _peak(by_lane):
     best = None
-    for lane, days in lane_hours_by_lane_and_day(db, since, until).items():
+    for lane, days in by_lane.items():
         for day, hours in days.items():
             if best is None or hours > best[0]:
                 best = (hours, lane, day)
     return best
+
+
+def lane_hours_peak_lane_day(db, since, until):
+    """Q14: occupied hours of the busiest (lane, day) in the window.
+
+    The 8 h/day limit holds per lane (OR-DT.ORCH.15) and on occupancy (d82
+    R-82-2), not on summed station seconds. Returns (hours, lane, day) or None."""
+    return _peak(occupied_hours_by_lane_and_day(db, since, until))
+
+
+def lane_station_hours_peak_lane_day(db, since, until):
+    """The old Q14: summed station hours of the busiest (lane, day), or None."""
+    return _peak(lane_hours_by_lane_and_day(db, since, until))
 
 
 def _flake_data(db):
@@ -332,31 +393,118 @@ def _flake_keys(d):
             yield (key,)
 
 
-def cache_quota_by_mode(db, since, until):
-    """Q16 detail: CACHED stations over all stations of the passes, percent per mode."""
-    cached, total = {}, {}
-    for p in passes(db, since, until):
-        n = sum(p["counts"].values())
-        if n <= 0:
+PASS_KINDS = ("strand", "merge", "integration", "release")
+Q16_KIND = "release"
+SOURCE_DEPTH = 8
+
+
+def _run_rows(db, run):
+    return _rows(db, "SELECT event, data FROM journal WHERE run=? AND event IN"
+                     " ('station_ended', 'test_result', 'cache_hit') ORDER BY seq", (run,))
+
+
+def _source_secs(db, run, station, part, depth=0, memo=None):
+    """(secs, missing): the seconds a cache hit stands for -- what `station`
+    (or its `part`) took in the run that proved it -- and how many of the
+    source's own cache hits left no second. A part weighs its
+    `test_result.secs`; a whole station the sum of its `test_result` seconds,
+    else its `station_ended` seconds. A source that was itself CACHED is
+    followed to its own source. secs is None when no run left a second; a
+    missing sub-source is counted, never weighed 0 (never a guess)."""
+    memo = {} if memo is None else memo
+    if not run or depth > SOURCE_DEPTH:
+        return None, 0
+    if run not in memo:
+        memo[run] = _run_rows(db, run)
+    rows = memo[run]
+    hits = [r["data"] for r in rows if r["event"] == "cache_hit"
+            and r["data"].get("station") == station
+            and (not part or (r["data"].get("part") or "") == part)]
+    tests = [r["data"] for r in rows if r["event"] == "test_result"
+             and r["data"].get("station") == station
+             and (not part or r["data"].get("part") == part)]
+    secs = sum(float(t.get("secs") or 0) for t in tests)
+    if not part and not tests:
+        secs = sum(float(r["data"].get("secs") or 0) for r in rows
+                   if r["event"] == "station_ended" and r["data"].get("station") == station
+                   and r["data"].get("verdict") != "CACHED")
+    missing = 0
+    for h in hits:
+        more, deeper = _source_secs(db, h.get("from_run"), station, h.get("part") or "",
+                                    depth + 1, memo)
+        if more is None:
+            missing += 1
+        else:
+            secs += more
+            missing += deeper
+    return (secs if secs > 0 else None), missing
+
+
+def cache_seconds(db, run, memo=None):
+    """(cached_s, ran_s, unweighed) of one pass (d82 R-82-2).
+
+    Ran: per station that did not end CACHED, its test seconds (sum of its
+    `test_result.secs`) where it has test results, else its station seconds.
+    Cached: per `cache_hit`, the seconds of its source (`_source_secs`).
+    A hit whose source left no second is `unweighed`, counted apart; so is
+    every sub-source of a weighed hit that left none."""
+    rows = _run_rows(db, run)
+    tests = {}
+    for r in rows:
+        if r["event"] == "test_result":
+            st = r["data"].get("station")
+            tests[st] = tests.get(st, 0.0) + float(r["data"].get("secs") or 0)
+    ran = 0.0
+    for r in rows:
+        d = r["data"]
+        if r["event"] == "station_ended" and d.get("verdict") != "CACHED":
+            ran += tests.get(d.get("station"), float(d.get("secs") or 0))
+    cached, unweighed = 0.0, 0
+    for r in rows:
+        if r["event"] != "cache_hit":
             continue
-        cached[p["mode"]] = cached.get(p["mode"], 0) + p["counts"].get("cached", 0)
-        total[p["mode"]] = total.get(p["mode"], 0) + n
-    return {m: round(100 * cached[m] / total[m], 1) for m in sorted(total)}
+        d = r["data"]
+        s, missing = _source_secs(db, d.get("from_run"), d.get("station"),
+                                  d.get("part") or "", memo=memo)
+        if s is None:
+            unweighed += 1
+        else:
+            cached += s
+            unweighed += missing
+    return cached, ran, unweighed
 
 
-def cache_quota_wave_pass(db, since, until):
-    """Q16: CACHED over all stations of the wave's full passes, percent, or None.
+def cache_quota_by_kind(db, since, until):
+    """Q16 detail: seconds from the cache over all test and station seconds,
+    percent, per pass kind (strand gate, merge gate, integration, release).
 
-    RT2 (GH #1385, OR-RT-5): a wave that releases runs no integration pass any
-    more -- its `release` pass is the wave's pass (`full_pass.WAVE_PASS_MODES`),
-    so Q16 reads both modes; with integration passes alone it is the old value."""
-    from .full_pass import WAVE_PASS_MODES
-    cached = total = 0
+    {kind: {value, cached_s, total_s, passes, unweighed}}; value None while a
+    kind's passes carry no second. Only kinds with a pass in the window."""
+    out, memo = {}, {}
     for p in passes(db, since, until):
-        if p["mode"] in WAVE_PASS_MODES:
-            cached += p["counts"].get("cached", 0)
-            total += sum(p["counts"].values())
-    return round(100 * cached / total, 1) if total > 0 else None
+        if p["kind"] not in PASS_KINDS:
+            continue
+        cached, ran, unweighed = cache_seconds(db, p["run"], memo)
+        k = out.setdefault(p["kind"], {"cached_s": 0.0, "total_s": 0.0, "passes": 0,
+                                       "unweighed": 0})
+        k["cached_s"] += cached
+        k["total_s"] += cached + ran
+        k["passes"] += 1
+        k["unweighed"] += unweighed
+    for k in out.values():
+        k["value"] = (round(100 * k["cached_s"] / k["total_s"], 1)
+                      if k["total_s"] > 0 else None)
+    return {kind: out[kind] for kind in PASS_KINDS if kind in out}
+
+
+def cache_quota_release(db, since, until):
+    """Q16: the cache's share of the release passes' seconds, percent, or None.
+
+    The 50 % limit holds for the release pass alone (d82 R-82-2): it follows a
+    green merge gate on an unchanged tree; a strand or merge gate after a change
+    in a widely shared crate reruns nearly everything by design, so its share
+    is a reading, not a goal (plans/d82-2026-11-27/anker/leser-treffer.md)."""
+    return (cache_quota_by_kind(db, since, until).get(Q16_KIND) or {}).get("value")
 
 
 def parallelism(db, since, until):
@@ -442,7 +590,7 @@ def quarter(db, since, until):
     peak = lane_hours_peak_lane_day(db, since, until)
     return {"Q14": None if peak is None else peak[0],
             "Q15": flake_share(db, since, until)[0],
-            "Q16": cache_quota_wave_pass(db, since, until),
+            "Q16": cache_quota_release(db, since, until),
             "Q17": parallelism(db, since, until)}
 
 
@@ -458,22 +606,30 @@ def table(db, since, until):
     hours = {k: round(sum(d[k] for d in days.values()) / 60, 2)
              for k in ("red", "green", "cached")}
     flake, flake_reason = flake_share(db, since, until)
-    quota = cache_quota_by_mode(db, since, until)
+    kinds = cache_quota_by_kind(db, since, until)
+    unweighed = (kinds.get(Q16_KIND) or {}).get("unweighed", 0)
     w50, w90, offers = lane_wait(db, since, until)
     t = turnarounds(db, since, until)
     totals = [x["total_s"] for x in t]
     mean, top = rounds_per_workpackage(db, since, until)
     drift = _rule_station_drift(db, until)
     peak = lane_hours_peak_lane_day(db, since, until)
+    station_peak = lane_station_hours_peak_lane_day(db, since, until)
     total = lane_hours_peak_day(db, since, until)
     ratio = parallelism(db, since, until)
     return [
         _row("Q14", "lane_hours_peak_day_per_lane", None if peak is None else peak[0], "h",
-             "pass_ended.lane_seconds per runner and UTC day of the pass end, busiest "
-             "lane day" + ("" if peak is None else f" ({peak[1]}, {peak[2]})"),
+             "occupied hours: union of the lane passes' intervals (pass_planned to "
+             "pass_ended) per runner and UTC day, busiest lane day"
+             + ("" if peak is None else f" ({peak[1]}, {peak[2]})"),
+             "no pass with lane seconds in the window"),
+        _row(None, "lane_station_hours_peak_day_per_lane",
+             None if station_peak is None else station_peak[0], "h",
+             "pass_ended.lane_seconds summed per runner and UTC day of the pass end, "
+             "busiest lane day (stations side by side count each; no limit)",
              "no pass with lane seconds in the window"),
         _row(None, "lane_hours_peak_day_sum", None if total is None else round(total, 2), "h",
-             "the same seconds summed over all lanes, busiest day (no limit)",
+             "the station seconds summed over all lanes, busiest day (no limit)",
              "no pass with lane seconds in the window"),
         _row(None, "lane_hours_red_green_cached", [hours["red"], hours["green"],
                                                    hours["cached"]] if days else None, "h",
@@ -485,12 +641,15 @@ def table(db, since, until):
         _row("Q15", "flake_share_of_red_passes", flake, "%",
              "red passes with a FLAKY flake_isolated or only known flaky failed tests",
              flake_reason),
-        _row("Q16", "cache_quota_integration", cache_quota_wave_pass(db, since, until), "%",
-             "CACHED over all stations of the wave's full passes, integration and release "
-             "(pass_ended.stations, RT2)",
-             "no integration or release pass in the window"),
-        _row(None, "cache_quota_by_mode", quota or None, "%",
-             "the same per mode", "no pass with stations in the window"),
+        _row("Q16", "cache_quota_release", (kinds.get(Q16_KIND) or {}).get("value"), "%",
+             "cache seconds over all test and station seconds of the release passes "
+             "(cache_hit weighed by its source run's test_result/station_ended seconds; "
+             f"unweighed hits counted apart: {unweighed})",
+             "no release pass with seconds in the window"),
+        _row(None, "cache_quota_by_kind", {k: v["value"] for k, v in kinds.items()} or None,
+             "%", "the same per pass kind: strand gate, merge gate, integration, release "
+                  "(no limit for strand and merge gates)",
+             "no pass with seconds in the window"),
         _row("Q17", "critical_path_over_lane_s_p50", None if ratio is None
              else round(ratio, 3), "ratio",
              "p50 of critical_path_s / lane_seconds per pass (pre left out)",
@@ -597,14 +756,14 @@ def _rule_station_drift(db, now, run=None):
             if (hit := _drift_hit(subject, rows)) is not None]
 
 
-def _integration_tail(db, now, repo):
-    """#1136: the last CACHE_RUNS integration `pass_ended` rows of `repo`, newest-first read."""
+def _release_tail(db, now, repo):
+    """#1136: the last CACHE_RUNS release `pass_ended` rows of `repo`, newest-first read."""
     plans, rows = {}, []
     for at_, other, data in db.execute(
             "SELECT at, run, data FROM journal WHERE event='pass_ended' AND at <= ?"
             " ORDER BY seq DESC", (now,)):
         plan = _plan_of(db, other, plans)
-        if plan.get("mode") != "integration" or (plan.get("repo") or "unknown") != repo:
+        if pass_kind(plan) != Q16_KIND or (plan.get("repo") or "unknown") != repo:
             continue
         rows.append({"at": at_, "run": other, "data": json.loads(data) if data else {}})
         if len(rows) >= CACHE_RUNS:
@@ -612,14 +771,19 @@ def _integration_tail(db, now, repo):
     return rows[::-1]
 
 
-def _quota_hit(repo, last):
-    counts = [_counts(r["data"].get("stations")) for r in last]
-    total = sum(sum(c.values()) for c in counts)
+def _quota_hit(db, repo, last):
+    """Q16's measure over the last release passes: seconds, not stations
+    (`cache_seconds`; a hit without a source second weighs nothing)."""
+    memo, cached, total = {}, 0.0, 0.0
+    for r in last:
+        c, ran, _unweighed = cache_seconds(db, r["run"], memo)
+        cached += c
+        total += c + ran
     if total <= 0:
         return None
-    quota = 100 * sum(c.get("cached", 0) for c in counts) / total
+    quota = 100 * cached / total
     if quota < 50:
-        return {"subject": f"{repo}/integration", "value": round(quota, 1),
+        return {"subject": f"{repo}/{Q16_KIND}", "value": round(quota, 1),
                 "threshold": 50, "since": last[0]["at"]}
     return None
 
@@ -629,23 +793,23 @@ def _rule_cache_quota_low(db, now, run=None):
         return []
     if run is not None:
         plan = _plan_of(db, run)
-        if plan.get("mode") != "integration":
+        if pass_kind(plan) != Q16_KIND:
             return []
         repo = plan.get("repo") or "unknown"
-        by_repo = {repo: _integration_tail(db, now, repo)}
+        by_repo = {repo: _release_tail(db, now, repo)}
     else:
         plans = _plans_all(db, now)
         by_repo = {}
         for r in _rows(db, "SELECT at, run, data FROM journal WHERE event='pass_ended'"
                            " AND at <= ? ORDER BY seq", (now,)):
             plan = plans.get(r["run"], {})
-            if plan.get("mode") == "integration":
+            if pass_kind(plan) == Q16_KIND:
                 by_repo.setdefault(plan.get("repo") or "unknown", []).append(r)
     out = []
     for repo, rows in sorted(by_repo.items()):
         if len(rows) < CACHE_RUNS:
             continue
-        hit = _quota_hit(repo, rows[-CACHE_RUNS:])
+        hit = _quota_hit(db, repo, rows[-CACHE_RUNS:])
         if hit is not None:
             out.append(hit)
     return out
@@ -1042,7 +1206,43 @@ def markdown(rep):
     return "\n".join(out[:40]) + ("\n" if len(out) > 40 else "")
 
 
+def _cmd_d82(args):
+    """`pipeline retro d82 --welle <w>`: the R-82-3 table of one wave (read-only)."""
+    from . import retro_d82 as _d82  # noqa: PLC0415 -- only this command needs it
+    try:
+        db = _store.open_ro(args.db)
+    except FileNotFoundError as exc:
+        print(f"retro: {exc}", file=sys.stderr)
+        return 1
+    try:
+        root = (pathlib.Path(args.root) if args.root
+                else _d82.main_tree(pathlib.Path(__file__).resolve().parent))
+        if root is None:
+            print("retro d82: no git tree here, name the main tree with --root", file=sys.stderr)
+            return 2
+        rows = _d82.table(db, args.welle, root, rollout_dir=args.rollout_dir)
+    finally:
+        _store.close(db)
+    text = _d82.markdown(args.welle, rows)
+    if args.json:
+        pathlib.Path(args.json).write_text(json.dumps(rows, indent=2, sort_keys=True,
+                                                      ensure_ascii=False) + "\n",
+                                           encoding="utf-8")
+    if args.md:
+        pathlib.Path(args.md).write_text(text, encoding="utf-8")
+    print(text, end="")
+    return 0
+
+
 def _cmd_retro(args):
+    if args.wave == "d82" and args.welle:
+        return _cmd_d82(args)
+    if args.wave == "d82":
+        print("retro d82: name the wave with --welle <w>", file=sys.stderr)
+        return 2
+    if args.welle:
+        print("retro: --welle belongs to `retro d82`", file=sys.stderr)
+        return 2
     try:
         db = _store.open_ro(args.db)
     except FileNotFoundError as exc:
@@ -1110,6 +1310,14 @@ def register(sub):
     p.add_argument("--json", default=None, help="write the data as JSON")
     p.add_argument("--md", default=None, help="write the Markdown table (<= 40 lines)")
     p.add_argument("--db", default=None, help="store path (default $MECLAW_PIPELINE_DB)")
+    p.add_argument("--welle", default=None,
+                   help="`retro d82 --welle <w>`: the R-82-3 table of wave <w> (d82 retro)")
+    p.add_argument("--root", default=None,
+                   help="retro d82: the main core tree holding plans/<w>/ledger.md"
+                        " (default the main worktree of this repository)")
+    p.add_argument("--rollout-dir", default=None,
+                   help="retro d82: the folder of the cut and rollout runs (default"
+                        " $MECLAW_ROLLOUT_DIR; without either the rollout rows name the gap)")
     p.set_defaults(func=_cmd_retro)
 
     f = sub.add_parser("finding", help="list or resolve process findings")
@@ -1122,6 +1330,27 @@ def register(sub):
     ls = fs.add_parser("list", help="the open findings and their proposals")
     ls.add_argument("--db", default=None, help="store path (default $MECLAW_PIPELINE_DB)")
     ls.set_defaults(func=_cmd_finding)
+
+    t = sub.add_parser("tests", help="the test lists of .config/nextest.toml, read from receipts")
+    ts = t.add_subparsers(dest="action", required=True)
+    lf = ts.add_parser("longfirst", help="write the long-first list from the last green runs"
+                                         " (--check: only name the long tests it misses, exit 0)")
+    lf.add_argument("--receipts", action="append", default=None,
+                    help="folder with run receipts, repeatable (default: plans)")
+    lf.add_argument("--config", default=".config/nextest.toml", help="the nextest config")
+    lf.add_argument("--last", type=int, default=None, help="number of green runs, >= 1 (default 15)")
+    lf.add_argument("--check", action="store_true", help="write nothing, name what misses")
+    lf.set_defaults(func=_cmd_longfirst)
+
+
+def _cmd_longfirst(args):
+    """`pipeline tests longfirst [--check]` (d82, GH #1692): scripts/pipeline/longfirst.py."""
+    from . import longfirst  # noqa: PLC0415 -- only this command needs it
+    if args.last is not None and args.last < 1:
+        print("tests longfirst: --last must be at least 1", file=sys.stderr)
+        return 2
+    last = longfirst.DEFAULT_LAST if args.last is None else args.last
+    return longfirst.run(args.receipts or ["plans"], args.config, last=last, check=args.check)
 
 
 install()

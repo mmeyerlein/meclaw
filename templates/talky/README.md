@@ -1,4 +1,4 @@
-# `talky@9.0.3`
+# `talky@10.0.0`
 
 A whole conversational agent as one template. Four referenced units under one hive:
 [`session-keeper`](../session-keeper/), [`collector`](../collector/),
@@ -7,7 +7,7 @@ A whole conversational agent as one template. Four referenced units under one hi
 and one error collector. No new cell type, no Rust.
 
 **The first production rollout wired this by hand.** Keeper in the ingress, collector at the seam,
-dispatcher for the fan-out, the close batch out to the write port -- one hundred and eighty edges,
+dispatcher for the fan-out, the close batch out to the write port -- one hundred and fifty-nine edges,
 each of them a decision that had already been made in a README. That is the definition of a
 composite: a recurring unit that should be instantiated, not re-derived. Here it is one
 `add_nodes` plus the four port edges the parent has to draw anyway.
@@ -56,9 +56,6 @@ composite: a recurring unit that should be instantiated, not re-derived. Here it
 | `errors` | `code` | this template |
 | `route` | `code` | this template, since GH #1247 -- the route stamp of every turn |
 | `decide` | `llm` (`provider: decisions`) | this template, since GH #1247 -- `./route`'s decider |
-| `screen_judge` | `code` | this template, since #1279 -- the screen form of a turn, off as shipped |
-| `screen_model` | `llm` | this template, since #1279 -- `./screen_judge`'s structured model |
-| `second_judge` | `llm` | this template, since D54g GH #1506 -- `./route`'s second judge, off as shipped |
 
 **The braces are an inventory, not an address list.** The four sealed sub-units declare
 `params.ports: []`, so `./session-keeper`, `./collector`, `./curator` and `./lead` are the only sub-unit
@@ -73,13 +70,13 @@ The five sub-units are **references**, not copies. Each of the five directories 
 one `config.json` and nothing else:
 
 ```json
-{"cell": {"type": "ref", "template": "collector@9.0.0"}}
+{"cell": {"type": "ref", "template": "collector@10.0.0"}}
 ```
 
 At instantiation the referenced template's tree takes that position, so the instance is
 byte-for-byte the tree the copies used to produce -- and every cell inside it now records
 the template it really came from: `collector/assemble` is stamped with the `collector` version it was grown from, with
-`talky@9.0.3` above it in its provenance chain. `5.2.2` moves the `collector` pin to
+`talky@10.0.0` above it in its provenance chain. `5.2.2` moves the `collector` pin to
 `4.2.1` ([#728](https://github.com/mmeyerlein/meclaw/issues/728)): the answer of an advice or a
 delegation round carries the member's turn, and `hop.late` beside it. The same version gives
 `brain` the OpenRouter app attribution (`http_referer` / `x_title`, overridable by
@@ -182,9 +179,9 @@ The rest, each optional and each still at the same address:
 | `in_import` | in | one part of such a document, for a keeper that is already running. Same crossing, same hive, same pairing. Since 4.5.0. A part whose `hop.import_hive` ends in `/curator` goes to `./curator` instead (since #1659): one message for the whole wall, `hop.import_from` the run, only into an empty wall (`wall_not_empty` otherwise) |
 | `export_done` | out | the keeper (since #1659 also the curator, for its wall) inside this composite wrote its whole session ledger itself and says where: `hop.seed_dir` (relative to the fence its store declares), `hop.export_hive`, `hop.export_of`, `hop.rows_written`. Carried out unchanged -- this level owns no part of the document. Since 5.0.0 ([#555](https://github.com/mmeyerlein/meclaw/issues/555)) |
 | `dump` | out | the receipt of one applied import part (`hop.rows_written`, `hop.export_final == "1"` on the last). Since #555 that is all this lane carries. **Drain it with a PLAIN `hop.route == 'dump'` test** -- an edge that also tested a second hop key reads as no drain under the `required_drains` probe. Since 4.5.0 |
-| `answer_check` | out | the sent answer for the checker the splitter's knob `answer_check` names: one message per named section after every answer, `hop.section`, `hop.turn_id`, `hop.section_written` (`"1"`/`"0"`), body `{messages: [], section, verify_answer}` -- also when the model wrote the section empty or not at all. Nothing travels while the knob is empty; set, wire it to the checker. With `answer_check_sources` `turn+recall` the body also carries `verify_turn` and `verify_recall` (`[{ref, text}]`), added by `./curator`, and `hop.answer_check_sources`; a failed read of the round says `hop.sources_error` `store_error` instead ([#1306](https://github.com/mmeyerlein/meclaw/issues/1306)). See "The sent answer reaches its declared checker" ([#1255](https://github.com/mmeyerlein/meclaw/issues/1255)) |
+| `answer_check` | out | the sent answer for the checker the splitter's knob `answer_check` names: one message per named section after every answer, `hop.section`, `hop.turn_id`, `hop.section_written` (`"1"`/`"0"`), body `{messages: [], section, verify_answer}` -- also when the model wrote the section empty or not at all. Nothing travels while the knob is empty; set, wire it to the checker. With `answer_check_sources` `turn+recall` the body also carries `verify_turn` and `verify_recall` (`[{ref, text}]`), added by `./curator`, and `hop.answer_check_sources`; a failed read of the round says `hop.sources_error` `store_error` instead ([#1306](https://github.com/mmeyerlein/meclaw/issues/1306)). With `turn+recall+calls` it carries, beside those two, `verify_calls` (the turn's tool calls up to the checked answer, in wall order, `[{name, op, status, waited}]`, `status` `ok`/`failed`/`open`, never an argument or a result; a heard turn's check adds `verify_calls_cut` `true` when its bounded read of the delegation rounds cut the list), `verify_sources` (the names of the sources of the round's pins that stood in the window, never their text) and `verify_turn_parts` (the turn's `user`/`peer` rows one by one, `[{turn, ref, speaker, text}]`, `speaker` `member:<id>` for the person, `peer:<ref>` for a peer) ([#1715](https://github.com/mmeyerlein/meclaw/issues/1715)). See "The sent answer reaches its declared checker" ([#1255](https://github.com/mmeyerlein/meclaw/issues/1255)) |
 | `stamp` | out | the route stamp of every turn for a reader outside, raised by `./route` only with its knob `stamp_out` `"1"`: body `stamp` = `{turn_id, session_id, channel, audience_set, path, intent, choices, duration}` -- no text, no turn notes --, hop `turn_id`, `path`, `fallback` on a fallback stamp. Nothing travels while the knob is `"0"` (shipped). See "A product's own questions" ([#1304](https://github.com/mmeyerlein/meclaw/issues/1304)). Since #1279 also `screen` and `screen_form` when present; such a stamp leaves on `verdict` as well (the copy on `stamp` without `hop.verdict`) |
-| `verdict` | out | the stamp for the presenter's `in_verdict`: the rim copy of a route stamp that carries `screen` or `screen_form` (`hop.verdict` `"1"`, the same stamp also leaves on `stamp`; with `./route`'s `judge_context` `"1"` every route stamp, so a clarify turn, topic `none` or an unsure topic closes as `no_topic` at the presenter), and with `./screen_judge`'s `enabled` `"1"` the second stamp of the same turn, `{stamp: {turn_id, audience_set, screen_form}}`, which leaves only here. Hop `turn_id`. The route's copy needs `stamp_out` `"1"`; the judge's second stamp needs only `enabled` and leaves with `stamp_out` `"0"` as well. Nothing travels with both off; see "Screen and partials". Since #1279 |
+| `verdict` | out | the stamp for the presenter's `in_verdict`: the rim copy of a route stamp that carries `screen` or `screen_form` (`hop.verdict` `"1"`, the same stamp also leaves on `stamp`; with `./route`'s `judge_context` `"1"` every route stamp, so a clarify turn, topic `none` or an unsure topic closes as `no_topic` at the presenter), the route's copy being its only source (w4 #1719: the screen judge and its second stamp are gone). Hop `turn_id`. It needs `stamp_out` `"1"`; nothing travels with it off; see "Screen and partials". Since #1279 |
 | `in_delta` | in | a partial of a voice call (lane `partial`): the cumulative text as `messages`, `hop.turn_id` `<session_id>#<n>`. To `./route` as `in_turn` with `context.delta` `"1"` and the curator's handle `context.live` (`hop.call_id` when `hop.engine` is `duplex`, else empty; D58 live); its stamp goes to `./curator` only. Nothing answers it. Since #1279 |
 | `in_part` | in | a contribution to the section of a target, `{target, source, value, subject?, until?}` -- today the presenter's `part` (its topic table, source `presenter`) --, to `./curator`, which keeps it unread for every view of the target (`./route` reads the leaf `presenter` of its view and folds every leaf of a source `view_sources` does not name into the decide state, #1657). Nothing answers it. Since #1279; D58 judge (#1480) renamed it from `in_screen_topics` `{topics}` |
 | `in_seed_ask` | in | the voice channel's ask for a live session's seed (`hop.call_id`, `engine`, `session_id`, `reason`, `renewal_n`); the edge MUST promote `context.audience_set`. To `./curator` with its handle `context.live` (`hop.call_id` when `hop.engine` is `duplex`, else empty; D58 live). Answered on `seed`. Since #1279 |
@@ -523,7 +520,7 @@ and back onto the hop of the answer, so `./route` keeps no state.
 **Unsure or broken is `talk`.** A chosen class below `threshold`, an error of the
 decider (no model, a timeout, a refused credential) or a turn without text all stamp
 `fallback_class` (`talk`) with `p` 0, no needs and no families, and say which it was in
-`hop.fallback` (`unsure`, `error`, `no_text`; `late` only for a sharpened turn, below).
+`hop.fallback` (`unsure`, `error`, `no_text`).
 **A slow verdict is not cut here (GH #1562).** `./route` stamps every verdict when it
 comes; the ONE bound of the wait is `route_wait_ms` of `./collector`. A stamp inside it
 cuts the turn; a stamp past it reaches no part of the turn, which left without it -- the
@@ -532,7 +529,10 @@ the round or a delegation the turn opens -- and travels on to the guard as the r
 (`stamp_out`) alone, its choices and notes whole. The answer never waits for it.
 `late_ms` is deprecated: still accepted, ignored, and a set that names it gets the stderr line `route: late_ms is ignored; route_wait_ms is the one bound` on every verdict. `unsure_families` `"1"` ([#1412](https://github.com/mmeyerlein/meclaw/issues/1412)) lets an
 `unsure` stamp keep the families the decider said yes to -- they are their own yes/no questions, like
-`choices` -- while its needs stay empty; off as shipped. `stamp_needs_yes` `"1"`
+`choices` -- while its needs stay empty; off as shipped. `unsure_needs` `"1"`
+([#1719](https://github.com/mmeyerlein/meclaw/issues/1719)) does the same for the needs the decider said yes
+to at `yes_threshold`, so the collector's wait for the memory also holds on an unsure turn; path, `p`,
+families and `fallback` of the stamp stay; off as shipped. `stamp_needs_yes` `"1"`
 ([#1466](https://github.com/mmeyerlein/meclaw/issues/1466)) adds an eighth key to a judged stamp,
 `needs_yes` -- `{"memory": 0.05, "tool": 0.9}`, the yes-value of every asked need the decider
 answered with a number, also below `yes_threshold`; a need it did not answer is absent, never 0.
@@ -591,7 +591,7 @@ off, and off the stamp and the decide call are the bytes above.
 
 **Screen and partials (#1279, [#1279](https://github.com/mmeyerlein/meclaw/issues/1279)).** All off as
 shipped, and off every message is the bytes above. A switch here and in the section above
-(`clarify`, `judge_context`, `stamp_out`, `./screen_judge`'s `enabled`) is on with JSON `true`,
+(`clarify`, `judge_context`, `stamp_out`) is on with JSON `true`,
 `"1"`, `"true"` or `"on"` and off with anything else -- the presenter's rule
 ([#1370](https://github.com/mmeyerlein/meclaw/issues/1370)).
 
@@ -608,8 +608,8 @@ shipped, and off every message is the bytes above. A switch here and in the sect
   and folds it into the decide state before the turn: the view's messages (the earlier turns of
   both sides), the leaf `topic`, the screen line, and now and place from the leaf `frame`.
   `./decide` takes no window (provider `decisions`), so the route folds the view itself, byte for
-  byte the text of before. talky sets `view_target` to `decide` on `./route` and
-  `./screen_judge` alike -- one family for the judgement of the composite, where the presenter's
+  byte the text of before. talky sets `view_target` to `decide` on `./route` -- one family for the judgement
+  of the composite, where the presenter's
   screen topics (source `presenter`) and the person's how-questions (source `affinity`) arrive;
   `view_sources` names those two leaves. A cell ships no built-in target.
 - Every OTHER leaf of the target's family -- the section of the deciders, a contribution on
@@ -647,90 +647,54 @@ shipped, and off every message is the bytes above. A switch here and in the sect
   on `verdict`, the presenter's `in_verdict`. With `judge_context` `"1"` every rim stamp is
   marked so -- clarify, topic `none` and an unsure topic included --, because the presenter in
   its stamp mode closes a turn as `no_topic` only when a stamp arrives, else as `timeout`.
-- Do not set both: a product choice `screen_form` and `./screen_judge`'s `enabled` `"1"` give
-  the form twice (the first stamp from the decider, the second from the judge; the presenter
-  keeps the later one).
-- `./screen_judge`'s `enabled` `"1"` hears the keeper's turn beside `./route`, orders a view for
-  its `view_target` (`context.judge_for` `screen_judge` takes the answer back to it, not to
-  `./route`) and folds it as the route does, asks
-  `./screen_model` once -- an `llm` cell whose answer is held to `{screen_form}` by
-  `provider_extra.response_format` (json_schema, `active`, `accompanying`, `referring`, `none`), its
-  model empty as shipped like `./decide`'s, with its own model door, refusal exit and credential
-  connect point; its instructions tell each form by what the person asks for (to be shown
-  something, about the world, about entries of their own, for nothing to look up), never by
-  the length of the answer (#1417) -- and sends ONE stamp `{turn_id, audience_set, screen_form}` out of the rim on
-  `verdict`, never on `stamp`.
-  The route stamp never waits for it; an error, a refusal, an answer that is no form or a turn
-  without a round sends nothing. Its own `context_turns` (4) sizes the read;
-  the curator sizes its budget by the target's window (#1526).
+- The product choice `screen_form` is the ONLY source of the screen form (w4
+  [#1719](https://github.com/mmeyerlein/meclaw/issues/1719)): the screen judge `./screen_judge` and
+  its model `./screen_model` are gone, so no turn calls a third model beside the decider and the
+  speaker. The form rides on the decider's stamp, a failed decider's stamp included (the
+  choice's `fallback`), and that stamp is the presenter's verdict: one stamp per turn, so the
+  presenter's beat in its stamp mode is unchanged.
 - `in_delta` (a voice partial) reaches `./route` as `in_turn` with `context.delta` `"1"`: the wall
   is read as for a turn (`context_turns`, `judge_context`; the curator answers a delta from the
   round's newest rows, the call has no generation yet, #1369), then one decide call whose text
   rides out and back in `context.route_state` on its own decide pair, and the stamp leaves as `delta_stamp` -> `./curator` `in_delta_stamp` with `text_norm`
   and, since #1404, the partial's handle `live` (D58 live; set on the way in) and `session_id`
   (one space between words, lower case, trailing `.!?…,;:` and space cut) -- never the collector,
-  never the rim. Every exit clears `context.delta` and `context.judge_for`.
+  never the rim. Every exit clears `context.delta`.
 
 **The lead decides the way (GH #1247; since GH #1474 the hive `./lead` beside the curator).** `./collector -> ./curator` names the main model, `hop.target` `brain`, the target of every call the lead names none for, and lifts the seam's `hop.path` into `context.path` (every edge out to `.` deletes it). The families of the folded menu, the only names `./dispatcher` unfolds (GH #1260), ride on the curator's model call as `hop.tools_folded`, beside them `hop.tools_hinted`; since GH #1671 the curator's `./policy` folds, and the model edges (`./curator -> ./brain`, `./quick`, ...) lift both into the context, every edge out to `.` deleting them. The lead's `path_routes` (set at `./lead`, with `departures`, `fallback`, `bridge_target`, `errand_tool` and `errand_family`; the template ships them empty) picks the way: `brain` (`talk`, the conversation model with its whole sidecar, GH #1260); `quick` (`simple`: the short window with the sidecar contract, the class's tools `quick_tools` callable and the stamp's other families as hints) reaches `./quick` (below); `consult` and `research` (`complex`, `research`) leave the composite as `consult` with `hop.consult_id` and the whole window, without a call of `./brain` -- the parent routes it to its backend like a `consult_cogny` call, and the answer comes back on `in_advice`. The collector ships `route_wait_ms` `0`, so no turn has a path and every call takes `brain` until an instance switches the wait on.
 
-### The second judge (`./second_judge`, D54g GH #1506)
+### The bars of the stamp (`sure`, `moves`, D54g GH #1506)
 
 Off as shipped. The route stamp comes from a small, fast decider, and one bar (`threshold`,
 0.6) decided whether its class stood. Measured on a live turn: a plain request was stamped
 `clarify` with `p` 0.70 -- above the bar -- and the speaker asked the person back instead of
 doing what was asked. A question back on a clear sentence tells the person they were not
-understood. So `./route` acts only on what it is sure of, and a model that takes a window
-decides the rest:
+understood. So `./route` acts only on what it is sure of:
 
 | param of `./route` | shipped | what it does |
 |---|---|---|
-| `sure` | `{}` | the bar of each steering statement, `{path, move, second}`; a statement without an entry stands at `threshold`. Under its bar a statement is not in the stamp. |
-| `sharpen` | `[]` | the statements a second judge sharpens; read today: `path`. With `path` listed, `clarify` is never stamped by the first verdict, however sure -- not on a partial's stamp either, and `notes_class` never steers a stamp onto it: only the second judge's sure word does. |
-| `second_judge` | `""` | the route the call to the second judge leaves on; this composite wires `second_judge` to `./second_judge`. `""`: nobody is asked, the unsure statement is dropped. |
-| `second_wait_ms` | `5000` | the bound a sharpened turn waits for the second judge, from the moment the sharpening began. It is the one wait of a sharpened turn; `./second_judge` ships its operation timeout, the bound of its one call, under it (`4000`), so a judge that does not answer reports its error before the bound -- a set that gives the judge more time raises both and keeps the timeout under the bound. `0` or less: no bound of `./route`. |
-| `route_wait_ms` | `0` | the ONE bound of the wait, the same param as `./collector`'s: it must equal collector/assemble `route_wait_ms`, and the set writes one value into both. `./route` sharpens a verdict only while `now - asked_at` is under it; a later verdict belongs to a turn that has left and is stamped at once, without view, second judge or route-hold notice (below). `0`: no bound, sharpened as before. |
+| `sure` | `{}` | the bar of each steering statement, `{path, move}`; a statement without an entry stands at `threshold`. Under its bar a statement is not in the stamp. |
 | `moves` | `{}` | the moves the composition offers for HOW the speaker answers a turn, `{<name>: when it fits}`. With the list set the same decide call asks `move`, a choice over the list plus `none`; a move named at `sure.move` stands on the stamp as `move`. `./route` knows no move by name. |
 
-The road of a sharpened turn, all of it on lanes of `./route` (it keeps no state: the first
-verdict, the request and the two moments ride on the hop and back through
-`context.route_first`, `route_state`, `route_asked_at` and `route_second_at`):
+A class under its bar is dropped: the stamp leaves at once on `fallback_class`,
+`hop.fallback` `unsure`, as an unsure stamp always does (no needs, families only with
+`unsure_families`, choices whole). The verdict of the one decide call is the verdict of
+the turn.
 
-1. `in_decision`: the class is under `sure.path`, or it is `clarify`. No stamp leaves.
-   `./route` orders a view of its own on `view_ask` -- the same request `{turns,
-   budget_tokens, target?}` the first verdict's view is ordered with -- with `hop.first`
-   (the decider's answers as JSON text). `context.judge_for` `second_judge` brings the
-   answer back on `in_second_view`, not on `in_view`.
-2. `in_second_view`: one call leaves on `second_judge` for `./second_judge`, an `llm` cell
-   like `./screen_model` (model empty as shipped, its own model door, refusal exit and
-   credential connect point): the view's `messages` and `system` as its window (the
-   target's family as its two named leaves `{text}` and the other leaves of the deciders'
-   section folded into one leaf `section` within the budget of the first decider's block,
-   the family marked `$replace`, so the judge's lasting tree holds this view's alone and
-   an ended contribution falls there too, GH #1657), the request as the last message, the question (the classes with the composition's descriptions and
-   what the first verdict said) as `system.instructions`. Its answer is held to
-   `{"path": {"choice", "p"}}` by `provider_extra.response_format`. With `moves` set
-   the question lists the moves and `none` as well, and the answer may carry
-   `"move": {"choice", "p"}` beside the class.
-3. `in_second`: ONE stamp. The second verdict's class takes the place of the first one's;
-   `clarify` only when the second judge names it at `sure.second`. Below that, on an error
-   of `./second_judge` (its operation timeout included), an answer that is no JSON object or
-   a class that is not offered, the stamp leaves without the statement: `fallback_class`,
-   `hop.fallback` `unsure`. What the first verdict said beside the class (intent, needs,
-   families, choices) stays; a move the second judge names takes the place of the first
-   verdict's and is read at `sure.move` like it. There is no third judge.
-
-No fallback asks back either: where `sharpen` names `path`, a `fallback_class` set to
-`clarify` is not stamped -- an error, late, unsure or textless stamp carries the shipped
-value `talk` instead, because only the second judge stamps the class that asks the
-person back. Without `sharpen` the param stands as before.
+**No second judge (GH #1718).** Up to `talky@9` an unsure class could be sharpened by a
+second model on the same turn (`./second_judge`, the knobs `sharpen`, `second_judge`,
+`second_wait_ms` and the bars `sure.second`, `sure.second_change`). That is a model call
+beside the decider and the speaker on a turn; it is taken out -- cell, edges and knobs --,
+not switched off. `route_wait_ms` went from `./route` with it: only the sharpening read it
+there, and the collector's is the one bound of the wait. A set that still writes one of
+these knobs at `./route` is refused by the params door.
 
 The move: with `moves` set, the decide call of every turn carries one question more,
 `move`, a choice over the composition's list plus `none` -- the same call, no second
 one, and `none` is always offered, because a choice the model must make puts a manner
 on every turn. A name of the list at `sure.move` stands on the stamp as `move`; `none`,
 a name outside the list and everything under the bar leave the stamp without one, and
-the speaker chooses as it always did. An unsure move alone never calls the second
-judge: it has no consequence the speaker cannot carry itself. A move steers the
+the speaker chooses as it always did. A move steers the
 speaking and nothing else. `./collector` parks it with the stamp's leg and carries it
 to the curate seam as `hop.move`; there the curator's `class_notes` may hold a note
 under `<class>/<move>`, which stands in the window in place of the class's note
@@ -740,36 +704,15 @@ the notes are the composition's: the installing set writes `moves` on `./route` 
 `<class>/<move>` entries on its curator node.
 
 The wait (written turns): the collector's `route_wait_ms` is the one bound of the wait
-(GH #1562), and `./route` carries the same value. A verdict that comes when
-`now - asked_at` has reached it belongs to a turn that has left: `./route` sharpens
-nothing for it -- no `view_ask`, no second judge, no route-hold notice -- and stamps it at
-once as an unsure verdict without a second judge, its choices (the risk) and their notes
-whole, `hop.fallback` `late`; the rim copy carries it to the guard, the collector drops it
-for the fired turn. At `0` (shipped) `./route` has no bound and sharpens as before. From the second judge's `view_ask` on, the bound is `second_wait_ms`, counted from `hop.second_at`: a view
-or an answer that reaches `./route` after it is not the turn's verdict, and the turn
-closes with ONE stamp without the unsure statement, `hop.fallback` `late`. That
-`view_ask` carries the bound as `hop.wait_ms`, and a second edge hands it to
-`./collector` on `in_route` as a notice (no stamp; `state`, `first` and the two moments
-taken off the hop, the start of the sharpening handed on as `hop.wait_from`): the
-collector then holds the turn for its stamp until that start plus the bound -- one
-wait, counted from one moment in both cells --, however old the window leg is against
-`route_wait_ms`. The operation timeout of `./second_judge` (`external_timeout_ms`,
-4000 as shipped) is no second wait: it bounds the judge's one call and stays under
-`second_wait_ms` (5000), so a silent judge ends in an error (`hop.fallback` `unsure`)
-before the bound; only a turn whose view or answer comes later closes as `late`. Only a composition with
-`route_wait_ms` above 0 waits for a stamp at all; at 0 (shipped) the notice is parked
-unread, like the stamp.
+(GH #1562); `./route` keeps none and stamps every verdict when it comes. A stamp past the
+bound belongs to a turn that has left: the rim copy carries it to the guard, its choices
+(the risk) and their notes whole, and the collector drops it for the fired turn.
 
-A partial (`context.delta` `"1"`) is never sharpened, and a sure first verdict that asks
-nothing back never is; a partial's stamp drops the statement a whole turn would sharpen.
-With `sure` or `sharpen` set every stamp carries `trail` `{first, p,
-fallback, sharpened, second, second_ms}` -- names and numbers, never the request:
-`first` and `second` stand only when they are classes the question offered, any other
-answer of a model stands as `""`; the
-collector carries it on the seam as `hop.trail` (the JSON text of the object), and the
-curator's `route` mark takes it (`templates/curator/README.md`). The collector waits for a
-stamp only with `route_wait_ms` above 0 (shipped 0): sharpening steers a turn only in a
-composition that waits for the stamp.
+With `sure` set every stamp carries `trail` `{first, p, fallback}` -- names and numbers,
+never the request: `first` stands only when it is a class the question offered, any other
+answer of the decider stands as `""`; the collector carries it on the seam as `hop.trail`
+(the JSON text of the object), and the curator's `route` mark takes it
+(`templates/curator/README.md`).
 
 ### The quick voice (`./quick`, GH #1248)
 
@@ -805,14 +748,21 @@ the tool runs.
 
 ## The internal wiring, edge by edge
 
-Seventy-five edges of round in this hive's `params.graph` (the seventy-fifth GH #1670's: the model's
-`code` call `./dispatcher -> ./curator` on `in_code_call`; the seventy-fourth GH #1555's: a section of a heard turn's silent call (`context.call_kind` `sections`) that the policy's stamp `context.call_sections` names, `./splitter -> ./curator` on `in_section` -- the edge knows the section by the stamp, never by its name; the seventy-third GH #1658's: the keeper's turn
+Sixty-five edges of round in this hive's `params.graph` (w4 schirmrichter, #1719, took out the five inner
+edges of the screen judge, so the ordinals below run five past the count; the seventieth GH #1670's: the
+model's
+`code` call `./dispatcher -> ./curator` on `in_code_call`; the sixty-ninth GH #1555's: a section of a heard
+turn's silent call (`context.call_kind` `sections`) that the policy's stamp `context.call_sections` names,
+`./splitter -> ./curator` on `in_section` -- the edge knows the section by the stamp, never by its name; the
+sixty-eighth GH #1658's: the keeper's turn
 into `./curator` on `in_round_open`, beside its edge to the collector, the round's memory leg coming back as
-`./curator -> ./collector` on `bundle` in place of the collector's own `recall`; the seventy-second D54g b3err's, GH #1536: the failed bridge call of a delegated turn `./quick_bridge -> ./errors`; the sixty-ninth to seventy-first GH #1526's: the
+`./curator -> ./collector` on `bundle` in place of the collector's own `recall`; the sixty-seventh D54g
+b3err's, GH #1536: the failed bridge call of a delegated turn `./quick_bridge -> ./errors`; the sixty-fourth
+to sixty-sixth GH #1526's: the
 package line of `./decide`, the target of the judges' view, into `./curator` on `in_limits_row` (never to
 `./route`), and the curator's two asks for it `./curator -> ./decide` on `catalog_ask`, one bound by
 `hop.catalog_for` and one without a handle, as it asks the three model cells below, OR-583.grenzen.15; the
-sixty-eighth D54g stamp's, GH #1506: the notice of a sharpened turn `./route -> ./collector` on `in_route`, the second judge's `view_ask` a second time, with `hop.wait_ms`; the sixty-fourth to sixty-seventh D54g stamp's, GH #1506: the second judge's view ask `./route -> ./curator` on `in_view_ask` with `hop.first`, the view back on `in_second_view`, the call `./route -> ./second_judge` and its answer on `in_second`; the sixty-third D58 moveout's, GH #1476:
+five of the second judge, D54g stamp GH #1506, went with GH #1718; the sixty-third D58 moveout's, GH #1476:
 the lead's orders to the curator `./lead -> ./curator` on `in_feed` -- the early interrupt of a crisis heard
 on a partial, which the curator takes because this composite sets its `feed_in` "1"; the sixty-first and
 sixty-second D58 lead's, GH #1474: the curator's two lanes to its lead `./curator -> ./lead` on
@@ -828,18 +778,31 @@ role's self summary `./brain -> ./curator` on `in_summary_self`; the forty-sixth
 the curator's two roads onto `./quick_bridge`, and the bridge's cut to `./splitter`, its tap into `./curator` and
 its error drain into `./errors`; the thirty-eighth to forty-fifth #1279's:
 a partial's own decide pair `./route -> ./decide` and back, its stamp `./route -> ./curator` on
-`in_delta_stamp`, the keeper's turn into `./screen_judge`, its read of the curator's wall and the
-answer, and its call of `./screen_model` and the answer; the thirty-third and thirty-fourth the
+`in_delta_stamp` (the keeper's turn into the screen judge, its read of the curator's wall and the
+answer, and its call of its model and the answer went with w4 #1719); the thirty-third and thirty-fourth the
 route stamp's read of the curator's wall and its answer, GH #1304, the thirty-fifth a check that
 asks for its words on its way to `./curator`, GH #1306, the thirty-sixth and thirty-seventh the
 inner turn's copies of the rounds into `./brain` and `./quick`, which set `hop.silence_ok`,
-GH #1320; the speculation's edges of #1275, #1398 and GH #1415 went with GH #1584) -- plus the one hundred and five that ARE the
-boundary (forty-five door edges from `.`, sixty leaving towards it, and those are the lanes
-above; w3 wandtraeger (GH #1659) adds the curator's transfer doors `in_export` and `in_import` into `./curator` and its exits `export_done`, `dump` and a refused transfer as `error`; w3 codeweg (GH #1670) adds the door `in_code_result` into `./curator` (the result of an inner call of a `code` call, by its mark) and the exit of that inner call out of `./curator` on `tool`; w2 (GH #1353) adds the params door `in_params` -- one door edge per cell with a params overlay and per inner hive, ten, and the way back of their answers, sixteen; w1 fehlerwort (GH #1619) adds the exit `answer` out of `./errors`, the one sentence of a failed model call; GH #1528 (d58-3 ballast) adds the ballast judge's model door `in_model` into `./curator`; D54g stamp (GH #1506) adds the second judge's model door `in_model` into `./second_judge` and its refused push; D58 note (GH #1477) adds the exit `note_receipt` out of `./curator`; D58 feed (GH #1481) adds the door `in_feed` into `./curator`; d54s abbruch (GH #1587) adds the door `in_delegation_cancel` into `./curator`; #1398 adds the sibling's model door `in_model` into `./quick_bridge`
+GH #1320; the speculation's edges of #1275, #1398 and GH #1415 went with GH #1584) -- plus the ninety-four that ARE the
+boundary (forty-one door edges from `.`, fifty-three leaving towards it, and those are the lanes
+above; w3 wandtraeger (GH #1659) adds the curator's transfer doors `in_export` and `in_import` into
+`./curator` and its exits `export_done`, `dump` and a refused transfer as `error`; w3 codeweg (GH #1670)
+adds the door `in_code_result` into `./curator` (the result of an inner call of a `code` call, by its mark)
+and the exit of that inner call out of `./curator` on `tool`; w2 (GH #1353) adds the params door `in_params` --
+one door edge per cell with a params overlay and per inner hive, eight, and the way back of their answers,
+twelve; w1 fehlerwort (GH #1619) adds the exit `answer` out of `./errors`, the one sentence of a failed
+model call; GH #1528 (d58-3 ballast) adds the ballast judge's model door `in_model` into `./curator`; GH #1718
+takes the second judge's doors (`in_model`, `in_params`) and its three exits out again; D58 note (GH #1477)
+adds the exit `note_receipt` out of `./curator`; D58 feed (GH #1481) adds the door `in_feed` into
+`./curator`; d54s abbruch (GH #1587) adds the door `in_delegation_cancel` into `./curator`; #1398 adds the
+sibling's model door `in_model` into `./quick_bridge`
 and its refused push; #1411 adds the `partial` exits of `./brain` and `./quick`; #1369 adds the door `in_call_end` into `./curator` and the exit `call_facts` out of it, #1401 the same door into `./session-keeper`; #1279 adds five doors -- `in_delta` into `./route`, `in_screen_topics` (since D58 judge #1480 `in_part`), `in_seed_ask` and
-`in_seed_line` into `./curator`, the screen model's door `in_model` into `./screen_model` -- and six
+`in_seed_line` into `./curator` -- and four
 exits -- `seed`, `live_feed` and `propose` out of `./curator`, `verdict` out of `./route` (a rim stamp
-that carries the screen) and out of `./screen_judge` (the second stamp), and the screen model's refused push; the thirteenth is the brief leg's request, GH #834, the fourteenth a refused model
+that carries the screen); w4 schirmrichter (#1719) took eleven edges out with the screen judge and its
+model: the five inner edges above, the model's doors `in_model` and `in_params`, its refused push and its
+two params answers, and the judge's exit `verdict`; the thirteenth is the brief leg's request, GH #834, the
+fourteenth a refused model
 push, GH #863, and twelve of them leave `./curator` -- `write`, `turn_write`, `pack_ack` and
 its summarizer's `model_refused` since 6.0.0, GH #889, `sidecar` for the `memory` section it
 passes on unchanged, GH #892, and for a gap's find spoken as `fact` in a duplex call, the
@@ -875,21 +838,11 @@ session-keeper --(turn, session_id -> context)-->  route       in_turn   <- besi
 route --(decide, asked_at -> context.route_asked_at)--> decide          <- one call per turn, GH #1247
 decide --(!credential_request, !refused_subscriber)--> route  in_decision  <- asked_at back on the hop; the state too when route sent it out, #1506
 route --(stamp)----------------> collector  in_route   <- THE ROUTE STAMP, GH #1247
-route --(view_ask, !has(first), asked_at + state -> context)--> curator  in_view_ask  <- context_turns above 0 or judge_context, D58 #1480
-curator --(view, !refused_subscriber, !judge_for)--> route  in_view  <- the view, the state back on the hop
-route --(view_ask, has(first), judge_for + asked_at + state + first + second_at -> context)--> curator  in_view_ask  <- the second judge's view, #1506
-route --(view_ask, has(first) && has(wait_ms), second_at -> wait_from)--> collector  in_route  <- the notice: this turn's stamp is being sharpened, #1506
-curator --(view, judge_for 'second_judge')--> route  in_second_view  <- #1506
-route --(second_judge, asked_at + first + second_at -> context)--> second_judge   <- one structured call, #1506
-second_judge --(!credential_request, !refused_subscriber)--> route  in_second  <- #1506
+route --(view_ask, asked_at + state -> context)--> curator  in_view_ask  <- context_turns above 0 or judge_context, D58 #1480
+curator --(view, !refused_subscriber)--> route  in_view  <- the view, the state back on the hop
 route --(decide, has(state) -> context.route_state)--> decide   <- a partial's call, #1279
 decide --(context.delta '1')--> route  in_decision  <- the partial's text back on the hop, #1279
 route --(delta_stamp)----------> curator  in_delta_stamp  <- a partial's stamp, #1279
-session-keeper --(turn, session_id -> context)-->  screen_judge  in_turn  <- beside route, #1279
-screen_judge --(view_ask, judge_for + state -> context)--> curator  in_view_ask  <- #1279, D58 #1480
-curator --(view, judge_for 'screen_judge')--> screen_judge  in_view  <- #1279, D58 #1480
-screen_judge --(screen_model)--> screen_model   <- one structured call, #1279
-screen_model --(!credential_request, !refused_subscriber)--> screen_judge  in_verdict  <- #1279
 session-keeper --(close, session_id + channel + audience_set -> context)->  curator   in_close
 
 collector ==(curate, int(hop.iter) < 12, restore_ttl)==> curator  in_curate  <- the whole round, GH #889/#919
@@ -917,8 +870,6 @@ decide --(package, !finish_reason)--> curator  in_limits_row  <- its package lin
    .      --(in_model, subscriber ends /decide)--> decide   <- the decider's model door, GH #1247
    .      --(in_model, subscriber ends /quick)--> quick     <- the quick voice's model door, GH #1248
    .      --(in_model, subscriber ends /quick_bridge)--> quick_bridge  <- the sibling's door, #1398
-   .      --(in_model, subscriber ends /screen_model)--> screen_model  <- the screen model's door, #1279
-   .      --(in_model, subscriber ends /second_judge)--> second_judge  <- the second judge's door, #1506
    .      --(in_delta)----------> route   in_turn, context.delta '1'  <- a voice partial, #1279
    .      --(in_part | in_seed_ask | in_seed_line)--> curator  <- #1279, in_part D58 judge #1480
    .      --(in_bundle, context.gap_ask)--> curator  in_gap_bundle  <- a gap's find, never the collector's, GH #895
@@ -973,13 +924,10 @@ collector --(brief)----------->  .            <- the counterpart's brief, GH #83
 decide --(has(refused_subscriber))--> .   route := 'model_refused'  <- the decider's refused push, GH #1247
 quick --(has(refused_subscriber))--> .   route := 'model_refused'  <- the quick voice's refused push, GH #1248
 quick_bridge --(has(refused_subscriber))--> .   route := 'model_refused'  <- the sibling's refused push, #1398
-screen_model --(has(refused_subscriber))--> .   route := 'model_refused'  <- #1279
-second_judge --(has(refused_subscriber))--> .   route := 'model_refused'  <- #1506
-screen_judge --(verdict)------->  .            <- the second stamp, screen_form only, #1279
 route --(stamp_out, has(verdict))--> .   route := 'verdict'  <- a rim stamp with the screen, for the presenter, #1279
 curator --(seed | live_feed | propose)-->  .   <- #1279
 
-[sealed]  session-keeper  collector  curator  lead   [plain]  brain  quick  quick_bridge  schemas  splitter  dispatcher  errors  route  decide  screen_judge  screen_model  second_judge
+[sealed]  session-keeper  collector  curator  lead   [plain]  brain  quick  quick_bridge  schemas  splitter  dispatcher  errors  route  decide
 ```
 
 **A self summary is never spoken (GH #1440).** With the curator's `summarizer_self` `1` a rebuild sends the brain one call with `hop.summarize` `1`. `./curator -> ./brain` lifts `summarize`, `summary_call` and `summary_token` into the context (empty on every other call); every edge out of `./brain` -- to the splitter, the partial exit, the tap, the errors and the refusal exit -- is closed to a context with `summarize` `1`, and the answer or refusal of such a call goes to the curator on `in_summary_self` alone, the three keys dropped. Every exit's `delete_context` drops them as well, so no next turn carries them. The quick voice and its sibling are not touched.
@@ -1153,7 +1101,7 @@ names its own curator answers, `["*"]` for everything a tools hive has -- and th
 behind those names are asked for:
 
 ```json
-{"add_nodes": [{"name": "scribe", "template": "talky@9.0.3",
+{"add_nodes": [{"name": "scribe", "template": "talky@10.0.0",
                 "override_params": {"collector/assemble": {"tools": ["web_search", "bash"]}}}]}
 ```
 
@@ -1579,7 +1527,7 @@ byte for byte the output without the knob.
 [#1306](https://github.com/mmeyerlein/meclaw/issues/1306)). The answer alone gives a checker
 nothing to check it against: not a word of the person and not the recall the model read. Those
 words stand on `./curator`'s wall, where `sidecar_verify` `turn+recall` reads them. The
-splitter's knob `answer_check_sources` (default `""`, or `turn+recall`) stamps its value on
+splitter's knob `answer_check_sources` (default `""`, `turn+recall` or `turn+recall+calls`) stamps its value on
 every `answer_check` as `hop.answer_check_sources`; such a check goes `./splitter -> ./curator`
 on `in_answer_check` instead of out of the rim, and `./curator` hands it on on `answer_check`
 with two more body slots: `verify_turn`, the words of the turn's participants (its `user` and
@@ -1597,6 +1545,23 @@ silence. No section on `sidecar` carries either slot. Inside an `assistant` the 
 `talky/splitter` (and `talky-chat/splitter`) as for `answer_check`; the lane and the member's
 edge stay the same. Empty, or a value the knob does not know (said on stderr), nothing is
 stamped and the output is byte for byte the output without the knob.
+The form `turn+recall+calls` ([#1715](https://github.com/mmeyerlein/meclaw/issues/1715)) asks
+for three more slots beside those two: `verify_calls`, one `{name, op, status, waited}` per tool
+call of the turn up to the checked answer, in wall order -- the tool's name and a family call's
+`op` in the form of a code (`unknown` / `""` else), `status` `ok`, `failed` or `open` (no
+result stood), `waited` whether the result stood before the answer; never an argument or a
+result's text, `[]` for a turn without calls --; `verify_sources`, the names of the sources of
+the round's pins (of another hive, not ended) that stood in the window, each once, never their
+text; and `verify_turn_parts`, the rows behind `verify_turn` one by one, `{turn, ref, speaker,
+text}` (`ref` the short row id, `speaker` `member:<id>` for the person -- `""` when the round
+names no member or more than one -- and `peer:<ref>` for a peer), so a checker quotes against one
+row. The check of a heard turn carries the same slots; its `verify_calls` lists the voice's
+delegations (`{name: "delegation", op: "", status, waited}`) followed by the calls of each
+delegation round; a call id counts within its round, so the same id in two rounds is two
+calls. That read is bounded, and when the bound leaves rows of the turn out the check says
+`verify_calls_cut` `true` -- absent without a cut, so a list that stops early never looks
+whole. A failed read of the calls or the pins is `hop.sources_error` `store_error`
+as above, without any slot. Without `calls` the check is byte for byte the check of before.
 
 **One fence, sections, and a cell that knows none of them**
 ([#604](https://github.com/mmeyerlein/meclaw/issues/604), built in
@@ -1869,7 +1834,7 @@ below names the CELL the knob belongs to, because that is what an
 | `tools` | param | `["web_search", "web_fetch", "history_search", "history_read", "history_outline"]` | collector -- the tool names this agent **declares** it uses (GH #464). Set at this template since `4.5.0`: a channel voice wants a small, named surface, so the shipped list is two search tools and not `["*"]`, plus the model's own wall, which `./curator` answers inside (since `6.1.0`, GH #893). The schemas behind the names are asked for on the `schemas` lane and written into the brain as `system.tools`; an empty list asks nothing at all. A level that puts a reasoning core beside this surface overrides the list to add `consult_cogny` (GH #529) -- the errand is the level's, not this template's. See [The menu is asked for](#the-menu-is-asked-for-not-typed-schemas--in_menu-gh-464) |
 | `sidecar_verify` | param | `{"memory": {"items": "facts", "quote": "source"}}` (GH #1225) | splitter -- the word-for-word check of quoted fields, per section (GH #1079): `{"<section>": {"<field>": "turn" | "turn+recall" | "answer" | "source", "mode"?, "items"?}}` (`source`, GH #1225: the rows of the source the item names itself); a section named here goes through `./curator`, which drops (or marks) every item whose quote does not stand in its source and reports each on `error`. Empty checks nothing. See [Quotes are checked word for word](#the-sidecar-inline-extraction) |
 | `answer_check` | param | `[]` | splitter -- the sections whose checker gets the sent answer on the lane `answer_check`, on every answer, written section or not (GH #1255); an array or one comma-separated string. Empty sends nothing. See [The sent answer reaches its declared checker](#the-sidecar-inline-extraction) |
-| `answer_check_sources` | param | `""` | splitter -- the sources a checker of `answer_check` gets beside the answer (GH #1306): `turn+recall` routes every check through `./curator`, which adds `verify_turn` and `verify_recall`; empty sends the check as before, byte for byte. See [The sent answer reaches its declared checker](#the-sidecar-inline-extraction) |
+| `answer_check_sources` | param | `""` | splitter -- the sources a checker of `answer_check` gets beside the answer (GH #1306): `turn+recall` routes every check through `./curator`, which adds `verify_turn` and `verify_recall`; `turn+recall+calls` also `verify_calls`, `verify_sources` and `verify_turn_parts` (GH #1715); empty sends the check as before, byte for byte. See [The sent answer reaches its declared checker](#the-sidecar-inline-extraction) |
 | `error_reply` | param | `""` | errors -- the ONE sentence a person hears when a model call of their turn fails (`brain`, `quick` or `quick_bridge`, error or content filter), on route `answer` beside the unchanged report on `error`, with `hop.error_reply` `"1"` (GH #1619, "never silence"). Never for a delegated errand (the duplex cell hears the failure itself, GH #1536), a side or sections call and a tool interim (the turn's answer still comes from the brain), an inner turn, a duplex advice round or a self summary. `""` (shipped): the report alone, today's bytes. A set names its words with `override_params` on `talky/errors` |
 | `conversation_events` | param | `"0"` | session-keeper/stamp, curator/writer, dispatcher (GH #1305) -- `"1"` on the stamp sends `opened`, on the writer `closed`, on the dispatcher `inner_silent`; each is its own knob, so a parent switches on exactly the lanes it wires. Off, every byte of today stays |
 | `inner_header` | param | `"[event from {source} -- not something the person said; decide whether and how to bring it up now, or say nothing]"` | curator/intake (GH #1305) -- the frame an inner turn's words stand under in the window; `{source}` is `hop.inner_source` |
@@ -1877,6 +1842,7 @@ below names the CELL the knob belongs to, because that is what an
 | `classes`, `intents`, `needs`, `families`, `threshold`, `yes_threshold`, `fallback_class` | param | four classes `talk`/`simple`/`complex`/`research`; four intents; needs `tool`/`reasoning`/`research`; families `web`/`history`; `0.6`; `0.5`; `"talk"` | route -- the route question of every turn and when its answer counts (GH #1247). See [The route stamp](#the-route-stamp-route-and-decide-gh-1247) |
 | `choices`, `stamp_out`, `context_turns` | param | `{}`; `"0"`; `0` | route -- a product's own questions in the same decide call, the stamp out of the rim on `stamp`, and the person's last turns for the decider (GH #1304); all off as shipped. See [The route stamp](#the-route-stamp-route-and-decide-gh-1247) |
 | `unsure_families` | param | `"0"` | route -- `"1"` lets an unsure stamp keep the families the decider said yes to, its needs stay empty ([#1412](https://github.com/mmeyerlein/meclaw/issues/1412)); off, today's bytes. See [The route stamp](#the-route-stamp-route-and-decide-gh-1247) |
+| `unsure_needs` | param | `"0"` | route -- `"1"` lets an unsure stamp keep the needs the decider said yes to at `yes_threshold`, so the wait for the memory holds on an unsure turn ([#1719](https://github.com/mmeyerlein/meclaw/issues/1719)); off, today's bytes. See [The route stamp](#the-route-stamp-route-and-decide-gh-1247) |
 | `family_threshold` | param | `""` | route -- the bar of the families alone (OR-583-70): a number names a family the decider said yes to at that value or more, the needs stay at `yes_threshold`; `""` (shipped, or any value that is no number) is `yes_threshold`, today's bytes. See [The route stamp](#the-route-stamp-route-and-decide-gh-1247) |
 | `owed_families` | param | `{}` | route -- `{<origin>: [<family>, ...]}`: a turn with a message of that origin owes those families; an owed family `families` offers stands on every stamp of the turn, judged, unsure, failed or late -- the tool for a duty the turn carries, a composition setting and no model parameter ([#1568](https://github.com/mmeyerlein/meclaw/issues/1568)); `{}` (shipped): nothing owed |
 | `stamp_needs_yes` | param | `"0"` | route -- `"1"` adds `needs_yes` to a judged stamp: the yes-value of every asked need the decider answered, also below `yes_threshold` ([#1466](https://github.com/mmeyerlein/meclaw/issues/1466)); never on a fallback stamp or the rim copy; off, today's bytes. See [The route stamp](#the-route-stamp-route-and-decide-gh-1247) |
@@ -1914,7 +1880,7 @@ curl -s -X POST http://127.0.0.1:PORT/colony/mutations -H 'Content-Type: applica
         "add_edges":[ ... the four ports plus the tool lanes, in the SAME mutation ... ]}}'
 ```
 
-The composite comes up with all thirty-six cells (plus five hive markers); the three `timer`s
+The composite comes up with all thirty-three cells (plus five hive markers); the three `timer`s
 spawn as soon as the crossing edge makes the subtree active, and the `store`/`llm` cells report
 `active=true` + `NotYetSpawned`, which is the correct hot/cold form for a stateful cell.
 Two things to have ready before the mutation:
@@ -1983,8 +1949,9 @@ Since `talky@4.6.0` the rim declares both halves of the **credential lane** and 
 
 The `at` lists name `./curator/summarizer` beside it, since GH #1247 `./decide` and since
 GH #1248 `./quick` as well: the route decider and the quick voice take their grant the way
-the brain does. Since #1279 `./screen_model` stands in both lists too, since #1398 the quick
-voice's sibling `./quick_bridge`, since D54g GH #1506 `./second_judge`; the builder's recipe grants all of them
+the brain does. Since #1398 the quick
+voice's sibling `./quick_bridge` (the second judge's `./second_judge`, D54g GH #1506, went with GH #1718);
+the builder's recipe grants all of them
 (`CREDENTIAL_CONSUMERS`), a cell missing there would run without a key.
 
 `params.ports` stays literally `[]`. `at` is not a second kind of port: it is the

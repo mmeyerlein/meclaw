@@ -80,7 +80,7 @@
 //! whatever default the target declares (review N-B E #2).
 
 use meclaw_core::serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The document format [`export_document`] answers with and [`import_document`]
 /// accepts.
@@ -436,6 +436,74 @@ fn key_signature(row: &Map<String, Value>, key: &[String]) -> String {
         .join("\u{1e}")
 }
 
+/// The rows of a part grouped by their key, in the order the keys first appear.
+fn by_key<'a>(rows: &[&'a Map<String, Value>], key: &[String]) -> Vec<Vec<&'a Map<String, Value>>> {
+    let mut slot: BTreeMap<String, usize> = BTreeMap::new();
+    let mut groups: Vec<Vec<&'a Map<String, Value>>> = Vec::new();
+    for row in rows {
+        let at = *slot.entry(key_signature(row, key)).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[at].push(row);
+    }
+    groups
+}
+
+/// Does a unique constraint of the target cover `key` -- so one key can name
+/// one row only? The primary key, or a full (not partial) unique index, whose
+/// columns all lie in `key`. Without one the target keeps history under the
+/// key (a `store` table without a unique `params.indexes` entry over the key;
+/// its `params.schema` cannot declare a PRIMARY KEY).
+///
+/// A unique index over a SUPERSET of `key` (`UNIQUE(entity_id, status)` for
+/// key `[entity_id]`) does not count: one key may still name several rows. Two
+/// rows of a part that collide on that wider index can only come from a source
+/// that does not hold the target's constraint -- a source of the same template
+/// carries the same index and cannot hold them. The INSERT then fails, and the
+/// caller's transaction refuses the whole import as `Sql`: nothing is written,
+/// no row is picked silently, and the refusal names the index.
+fn key_is_unique(
+    conn: &rusqlite::Connection,
+    table: &str,
+    cols: &[Column],
+    key: &[String],
+) -> rusqlite::Result<bool> {
+    let within = |set: &[String]| !set.is_empty() && set.iter().all(|c| key.contains(c));
+    if within(&primary_key(cols)) {
+        return Ok(true);
+    }
+    let mut list = conn.prepare(&format!("PRAGMA index_list(\"{table}\")"))?;
+    let indexes: Vec<(String, bool, bool)> = list
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>("name")?,
+                r.get::<_, i64>("unique")? == 1,
+                r.get::<_, i64>("partial")? == 1,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (name, is_unique, partial) in indexes {
+        if !is_unique || partial {
+            continue;
+        }
+        let escaped = name.replace('"', "\"\"");
+        let mut info = conn.prepare(&format!("PRAGMA index_info(\"{escaped}\")"))?;
+        let names: Vec<Option<String>> = info
+            .query_map([], |r| r.get::<_, Option<String>>("name"))?
+            .collect::<rusqlite::Result<_>>()?;
+        // An expression column (no name) is not a key column, so such an index
+        // decides nothing about `key`.
+        if names.iter().all(Option::is_some) {
+            let named: Vec<String> = names.into_iter().flatten().collect();
+            if within(&named) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// `import` — merge one exported document into a **running** cell.
 ///
 /// See the module docs for the three decisions this encodes. The gate that runs
@@ -495,6 +563,10 @@ pub const PROVENANCE_COLUMNS: &[&str] = &[
     "origin_round",
 ];
 
+/// GH #1720: the row a unique key keeps when a part carries it more than once,
+/// as the receipt names it.
+const KEPT_ON_DUPLICATE_KEY: &str = "first_in_document";
+
 /// One part, applied on a transaction the CALLER opened.
 ///
 /// Split out of [`import_document`] for GH #261: a whole-directory import is
@@ -502,6 +574,12 @@ pub const PROVENANCE_COLUMNS: &[&str] = &[
 /// not open one of its own — SQLite has no nested `BEGIN`, and a part that
 /// committed inside an enclosing transaction would be exactly the prefix the
 /// enclosing one exists to prevent.
+///
+/// GH #1720: a key is decided over all its rows. Where the key is unique
+/// ([`key_is_unique`]), the FIRST row of the key in document order lands and
+/// every further one counts as `duplicate_key`; the receipt then names that
+/// rule as `"kept_on_duplicate_key": "first_in_document"`. The field is absent
+/// when no row was dropped as `duplicate_key`, because then no row lost.
 fn import_one(
     conn: &rusqlite::Connection,
     args: &Map<String, Value>,
@@ -655,14 +733,21 @@ fn import_one(
         names.iter().map(|_| "?").collect::<Vec<_>>().join(",")
     );
 
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    // GH #1720: a key is decided over ALL its rows, never by the first one in
+    // document order. Where the target keeps history under the key (no unique
+    // constraint covers it), every distinct row of a new key is written --
+    // the current row and the history beside it, nothing deleted. Where the key
+    // is unique, one row can land -- the first in document order -- and the
+    // rest are counted.
+    let unique = match key_is_unique(conn, &table, &cols, &key) {
+        Ok(u) => u,
+        Err(e) => return Ok(TransferOutcome::Sql(e)),
+    };
+    let mut reasons: BTreeMap<&'static str, i64> = BTreeMap::new();
     let mut written = 0i64;
-    for row in &objects {
-        if !seen.insert(key_signature(row, &key)) {
-            continue;
-        }
+    for group in by_key(&objects, &key) {
         let key_vals: Vec<rusqlite::types::Value> =
-            key.iter().map(|c| json_to_sql(row.get(c))).collect();
+            key.iter().map(|c| json_to_sql(group[0].get(c))).collect();
         let bind: Vec<&dyn rusqlite::ToSql> =
             key_vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
         match conn.query_row(&probe, bind.as_slice(), |_| Ok(())) {
@@ -672,20 +757,32 @@ fn import_one(
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
             Err(e) => return Ok(TransferOutcome::Sql(e)),
         }
-        let vals: Vec<rusqlite::types::Value> = names
-            .iter()
-            .map(|c| json_to_sql(row.get(c.as_str())))
-            .collect();
-        let bind: Vec<&dyn rusqlite::ToSql> =
-            vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
-        match conn.execute(&insert, bind.as_slice()) {
-            Ok(n) => written += n as i64,
-            // The caller's transaction is dropped on the way out and rolls
-            // everything back: whole, or nothing.
-            Err(e) => return Ok(TransferOutcome::Sql(e)),
+        let mut rows_seen: BTreeSet<String> = BTreeSet::new();
+        for (i, row) in group.iter().enumerate() {
+            if unique && i > 0 {
+                *reasons.entry("duplicate_key").or_insert(0) += 1;
+                continue;
+            }
+            if !rows_seen.insert(key_signature(row, &names)) {
+                *reasons.entry("duplicate_row").or_insert(0) += 1;
+                continue;
+            }
+            let vals: Vec<rusqlite::types::Value> = names
+                .iter()
+                .map(|c| json_to_sql(row.get(c.as_str())))
+                .collect();
+            let bind: Vec<&dyn rusqlite::ToSql> =
+                vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+            match conn.execute(&insert, bind.as_slice()) {
+                Ok(n) => written += n as i64,
+                // The caller's transaction is dropped on the way out and rolls
+                // everything back: whole, or nothing.
+                Err(e) => return Ok(TransferOutcome::Sql(e)),
+            }
         }
     }
 
+    let dropped_key = reasons.contains_key("duplicate_key");
     let mut payload = Map::new();
     payload.insert("format".into(), Value::from(TRANSFER_FORMAT));
     payload.insert("table".into(), Value::from(table));
@@ -695,6 +792,24 @@ fn import_one(
         "rows_skipped".into(),
         Value::from(rows.len() as i64 - written),
     );
+    // Of the skipped rows, the ones the document itself repeated, by reason; a
+    // collision with the target is no reason, it is the merge rule.
+    payload.insert(
+        "dropped_reasons".into(),
+        Value::Object(
+            reasons
+                .into_iter()
+                .map(|(k, n)| (k.to_string(), Value::from(n)))
+                .collect(),
+        ),
+    );
+    // Which row of a unique key won, named only where one lost.
+    if dropped_key {
+        payload.insert(
+            "kept_on_duplicate_key".into(),
+            Value::from(KEPT_ON_DUPLICATE_KEY),
+        );
+    }
     Ok(TransferOutcome::Done {
         rows_affected: written,
         payload: Value::Object(payload),
@@ -733,7 +848,8 @@ fn immediate(conn: &rusqlite::Connection) -> rusqlite::Result<rusqlite::Transact
 /// the call, so a refused import is a refused import and never a half one.
 ///
 /// The receipt is the per-table one, gathered: `tables[{table, rows_in_part,
-/// rows_written, rows_skipped}]` plus the two totals.
+/// rows_written, rows_skipped, dropped_reasons}]` plus the two totals; a table
+/// that dropped a `duplicate_key` also carries `kept_on_duplicate_key`.
 fn import_documents(
     conn: &rusqlite::Connection,
     calls: Vec<Map<String, Value>>,
@@ -752,8 +868,16 @@ fn import_documents(
                 skipped += payload["rows_skipped"].as_i64().unwrap_or(0);
                 let mut one = Map::new();
                 one.insert("table".into(), payload["table"].clone());
-                for k in ["rows_in_part", "rows_written", "rows_skipped"] {
+                for k in [
+                    "rows_in_part",
+                    "rows_written",
+                    "rows_skipped",
+                    "dropped_reasons",
+                ] {
                     one.insert(k.into(), payload[k].clone());
+                }
+                if let Some(kept) = payload.get("kept_on_duplicate_key") {
+                    one.insert("kept_on_duplicate_key".into(), kept.clone());
                 }
                 receipts.push(Value::Object(one));
             }

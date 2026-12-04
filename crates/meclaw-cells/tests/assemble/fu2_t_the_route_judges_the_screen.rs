@@ -1,16 +1,14 @@
 //! #1279, the talky side: the route stamp reads the curator's judge
 //! context and asks the screen question in the same decide call, a product's
-//! `screen_form` choice stands on the stamp, `./screen_judge` sends the form
-//! as a second stamp of the same turn, a voice partial's stamp goes to the
-//! curator only, and all of it is off as shipped.
+//! `screen_form` choice stands on the stamp (since w4 #1719 the only source of
+//! the form: `./screen_judge` and `./screen_model` are gone), a voice
+//! partial's stamp goes to the curator only, and all of it is off as shipped.
 //!
 //! What this file pins, at the receiver (the cells' scripts) and on the
 //! composite's edges:
 //!
-//! 1. `screen_form` comes from a product choice of that name, or -- with
-//!    `./screen_judge` on -- as a second stamp `{turn_id, audience_set,
-//!    screen_form}` after a first stamp without it, which leaves the rim only
-//!    on `verdict`; a rim stamp that carries `screen` or `screen_form` --
+//! 1. `screen_form` comes from a product choice of that name and nowhere
+//!    else (w4 #1719: no second stamp); a rim stamp that carries `screen` or `screen_form` --
 //!    with `judge_context` "1" every rim stamp -- leaves on `stamp` as before
 //!    and a second time on `verdict`, the presenter's `in_verdict`;
 //! 2. `judge_context` "1" orders a view for the route's `view_target` (D58
@@ -21,21 +19,20 @@
 //! 3. a partial (`context.delta` "1") is stamped as `delta_stamp` with
 //!    `text_norm` and reaches `./curator`, never the collector or the rim;
 //! 4. `clarify` is asked only with its knob;
-//! 5. shipped, the decide call and the stamp are today's bytes and the judge
-//!    sends nothing.
+//! 5. shipped, the decide call and the stamp are today's bytes.
 
 // harness_fold: #[path = "support/assemble_cell.rs"]
 #[allow(unused_imports)]
 use crate::assemble_cell; // harness_fold: mod assemble_cell;
 
-use assemble_cell::{config_of, hop_str, lane, now_ms, run_cell, run_cell_stdout, talky_view_of};
+use assemble_cell::{
+    config_of, hop_str, lane, now_ms, repo, run_cell, run_cell_stdout, talky_view_of,
+};
 use meclaw_colony::cel_eval::{evaluate_condition, parse_condition};
 use serde_json::{Value, json};
 
 const TALKY: &str = "templates/talky/config.json";
 const ROUTE: &str = "templates/talky/route/config.json";
-const JUDGE: &str = "templates/talky/screen_judge/config.json";
-const MODEL: &str = "templates/talky/screen_model/config.json";
 
 fn ctx() -> Value {
     json!({"turn_id": "c-1", "channel": "tg:1", "audience_set": "[\"m-1\"]"})
@@ -141,7 +138,7 @@ fn sure() -> Value {
 }
 
 #[test]
-fn screen_form_from_judge_when_enabled_else_decider() {
+fn screen_form_comes_from_the_decider_alone() {
     // The decider: the product's choice `screen_form` stands on the stamp and on its
     // rim copy.
     let over = [("choices", form_choice()), ("stamp_out", json!("1"))];
@@ -162,112 +159,44 @@ fn screen_form_from_judge_when_enabled_else_decider() {
     let s = on(&run_cell(ROUTE, &over, failed).0, "stamp")["stamp"].clone();
     assert_eq!(s["screen_form"], "unknown", "{s}");
 
-    // The judge: without the choice the first stamp has no form ...
+    // Without the choice the stamp has no form, and nothing else gives one
+    // (w4 #1719: no screen judge, no second stamp).
     let out = run_cell(ROUTE, &[], decision(sure(), ctx(), json!({}))).0;
     let first = &on(&out, "stamp")["stamp"];
     assert!(first.get("screen_form").is_none(), "{first}");
-    // ... and the switched-on judge orders the turn's view for its target.
-    let ask = run_cell(JUDGE, &[("enabled", json!("1"))], turn()).0;
-    let ask = on(&ask, "view_ask");
-    assert_eq!(ask["view_ask"]["target"], "decide", "{ask}");
-    assert_eq!(hop_str(ask, "state"), "How is the weather tomorrow?");
-    assert_eq!(hop_str(ask, "turn_id"), "c-1");
+    assert!(!repo("templates/talky/screen_judge").exists());
 }
 
+/// w4 #1719 (was `screen_form_follows_as_second_stamp`): no second stamp
+/// follows. Nothing of talky orders a view for a screen judge or calls a
+/// screen model, `./route` is the one exit on `verdict`, and the curator's view
+/// goes back to the route. Stack pruef (w4 #1718 + #1719): with the second
+/// judge gone too, no judge's view is left out of that way home, so its
+/// condition names no `context.judge_for`.
 #[test]
-fn screen_form_follows_as_second_stamp() {
-    let en = [("enabled", json!("1"))];
-    // The judge context comes back: ONE structured call of `./screen_model`.
-    let call = run_cell(JUDGE, &en, judged_turns()).0;
-    assert_eq!(call.len(), 1, "{call:?}");
-    let call = on(&call, "screen_model");
-    let text = call["messages"][0]["text"].as_str().expect("the request");
-    assert!(text.contains("Good morning to you."), "{text}");
-    assert!(
-        text.ends_with("The request now:\nHow is the weather tomorrow?"),
-        "{text}"
-    );
-    let instructions = call["system"]["instructions"]["text"]
-        .as_str()
-        .expect("instructions");
-    for form in ["active", "accompanying", "referring", "none"] {
-        assert!(instructions.contains(form), "{instructions}");
-    }
-    // The model answers structured: its schema allows exactly the four forms.
-    let rf = &config_of(MODEL)["params"]["provider_extra"]["response_format"];
-    assert_eq!(rf["type"], "json_schema", "{rf}");
-    assert_eq!(
-        rf["json_schema"]["schema"]["properties"]["screen_form"]["enum"],
-        json!(["active", "accompanying", "referring", "none"])
-    );
-    let answer = lane(
-        "in_verdict",
-        json!({"finish_reason": "stop"}),
-        ctx(),
-        json!([{"origin": "assistant", "type": "text",
-                "text": "{\"screen_form\": \"referring\"}"}]),
-    );
-    let out = run_cell(JUDGE, &en, answer.clone()).0;
-    assert_eq!(out.len(), 1, "{out:?}");
-    let second = on(&out, "verdict");
-    assert_eq!(
-        second["stamp"],
-        json!({"turn_id": "c-1", "audience_set": "[\"m-1\"]", "screen_form": "referring"})
-    );
-    assert_eq!(hop_str(second, "turn_id"), "c-1", "same turn");
-    // An answer that is no form, an error, or no round: nothing.
-    let mut bad = answer.clone();
-    bad["messages"][0]["text"] = json!("{\"screen_form\": \"loud\"}");
-    assert!(run_cell(JUDGE, &en, bad).0.is_empty());
-    let mut err = answer.clone();
-    err["header"]["hop"]["finish_reason"] = json!("error");
-    assert!(run_cell(JUDGE, &en, err).0.is_empty());
-    let mut lone = answer;
-    lone["header"]["context"]
-        .as_object_mut()
-        .expect("context")
-        .remove("audience_set");
-    assert!(run_cell(JUDGE, &en, lone).0.is_empty());
-
-    // It leaves the rim on `verdict` and only there, its wall read takes its
-    // own way back.
+fn no_second_stamp_follows() {
     let es = edges();
-    let exit = edge(&es, "./screen_judge", ".", "'verdict'");
-    assert!(exit["modifier"]["set_hop"].is_null(), "{exit}");
-    assert_eq!(
-        es.iter()
-            .filter(|e| e["from"] == "./screen_judge" && e["to"] == ".")
-            .count(),
-        1,
-        "one exit, never `stamp`"
-    );
-    let to = edge(&es, "./screen_judge", "./curator", "'view_ask'");
-    assert_eq!(
-        to["modifier"]["set_context"]["judge_for"], "'screen_judge'",
-        "{to}"
-    );
-    edge(
-        &es,
-        "./curator",
-        "./screen_judge",
-        "context.judge_for == 'screen_judge'",
-    );
+    for e in &es {
+        let s = e.to_string();
+        assert!(
+            !s.contains("screen_judge") && !s.contains("screen_model"),
+            "{e}"
+        );
+    }
+    let verdict: Vec<&Value> = es
+        .iter()
+        .filter(|e| e["to"] == "." && e["modifier"]["set_hop"]["route"] == "'verdict'")
+        .collect();
+    assert_eq!(verdict.len(), 1, "{verdict:?}");
+    assert_eq!(verdict[0]["from"], "./route");
     let back = edge(&es, "./curator", "./route", "'view'");
     assert!(
-        back["condition"]
+        !back["condition"]
             .as_str()
             .unwrap_or("")
-            .contains("!(has(context.judge_for)"),
+            .contains("judge_for"),
         "{back}"
     );
-    edge(&es, "./screen_judge", "./screen_model", "'screen_model'");
-    edge(
-        &es,
-        "./screen_model",
-        "./screen_judge",
-        "refused_subscriber",
-    );
-    edge(&es, "./session-keeper", "./screen_judge", "'turn'");
 }
 
 /// GH #1279: the rim exit `verdict`. A rim stamp of `./route` that carries the
@@ -559,12 +488,12 @@ fn delta_stamp_goes_to_the_curator_not_the_collector() {
         "refused_subscriber) && has(context.delta)",
     );
     assert!(back["modifier"]["set_hop"]["state"].is_string(), "{back}");
-    // Every exit clears the new interior keys (GH #494).
+    // Every exit clears the new interior key (GH #494); `judge_for` has no
+    // setter since w4 #1719, so no exit lists it (`talky_names_no_judge_for`).
     for e in es.iter().filter(|e| e["to"] == ".") {
         let dc = e["modifier"]["delete_context"].as_array().expect("exit");
-        for k in ["delta", "judge_for"] {
-            assert!(dc.iter().any(|x| x == k), "{k} leaks: {e}");
-        }
+        assert!(dc.iter().any(|x| x == "delta"), "delta leaks: {e}");
+        assert!(!dc.iter().any(|x| x == "judge_for"), "dead key: {e}");
     }
 }
 
@@ -579,7 +508,6 @@ fn talky_fu2_defaults_byte_identical() {
     let route = config_of(ROUTE)["params"].clone();
     assert_eq!(route["judge_context"], "0", "{route}");
     assert_eq!(route["clarify"], "0", "{route}");
-    assert_eq!(config_of(JUDGE)["params"]["enabled"], "0");
 
     let call = run_cell_stdout(ROUTE, &[], turn()).0;
     let call = call.trim_end();
@@ -618,9 +546,6 @@ fn talky_fu2_defaults_byte_identical() {
             .starts_with("Earlier in this conversation the person said"),
         "{d}"
     );
-    // The judge hears every turn and sends nothing: no new rim message.
-    assert!(run_cell(JUDGE, &[], turn()).0.is_empty());
-    assert!(run_cell(JUDGE, &[], judged_turns()).0.is_empty());
 }
 
 /// GH #1279: the set binds at the assistant, so the assistant
@@ -773,13 +698,6 @@ fn the_delta_text_rule_and_the_frame_are_one_in_route_and_curator() {
 #[test]
 fn talky_switches_read_json_true_as_on() {
     let yes = json!(true);
-    // screen_judge `enabled`
-    let ask = run_cell(JUDGE, &[("enabled", yes.clone())], turn()).0;
-    assert_eq!(
-        on(&ask, "view_ask")["view_ask"]["target"],
-        "decide",
-        "{ask:?}"
-    );
     // route `judge_context`
     let ask = run_cell(ROUTE, &[("judge_context", yes.clone())], turn()).0;
     assert_eq!(
@@ -832,6 +750,27 @@ fn talky_switches_read_json_true_as_on() {
             "{w} is off: {out:?}"
         );
     }
+}
+
+/// Stack pruef (w4 #1719): `judge_for` was the key the screen judges'
+/// views rode home on. Both judges are gone, so nothing of talky sets it, and
+/// no exit lists it under `delete_context` any more: no file of the template
+/// names the key.
+#[test]
+fn talky_names_no_judge_for() {
+    fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("templates/talky") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                walk(&path, hits);
+            } else if std::fs::read_to_string(&path).is_ok_and(|s| s.contains("judge_for")) {
+                hits.push(path.display().to_string());
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    walk(&repo("templates/talky"), &mut hits);
+    assert!(hits.is_empty(), "judge_for still named in {hits:?}");
 }
 
 /// #1371: the screen question does not grow with the topics. 30 topics with three

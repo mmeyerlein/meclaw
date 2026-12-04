@@ -649,6 +649,56 @@ const SEAMS: &[Row] = &[
         None,
         Seam::Door,
     ),
+    // GH #1727: the night's embedding backfill enters the store. It leaves
+    // with the night's last bundle and is up to nine store round trips before
+    // the embed call; a night with a judge round left it 12 of 63 decisions,
+    // and the last store answer died. The backfill is a path of phases that
+    // ends at `./embed`, nothing on the way back restores, and only the next
+    // night (a new source) sends `dbackfill` again
+    // (`gh1727_a_dream_pass_reaches_the_store`).
+    row(
+        MEMORY_HIVE,
+        "./dream-glue",
+        "./store",
+        "dbackfill",
+        None,
+        Seam::Door,
+    ),
+    // GH #1727 (review M4): the night's call of the dreamer. It is one model
+    // call a night (the scope read sends it once, nothing behind the verdict
+    // sends it again); the night of the finding spent 51 decisions from the
+    // strike to its closing bundle, over the cap 47
+    // (`gh1727_a_dream_pass_reaches_the_store`).
+    row(
+        MEMORY_HIVE,
+        "./dream-glue",
+        "./dreamer",
+        "dream",
+        None,
+        Seam::Door,
+    ),
+    // GH #1727 (review A2-1): the ack of an enrolment step enters the agent's
+    // `./enrol`. Every step is a new write at the colony's affinity, the
+    // script only moves forward (upsert, entries, disclosures, subscription,
+    // then nothing), and a refused ack leaves on `error`; the enrolment of a
+    // nested agent ended with 6 of 64 decisions
+    // (`simple_agent_gh1727_an_enrolment_keeps_its_budget`).
+    row(
+        SIMPLE_AGENT,
+        ".",
+        "./enrol",
+        "in_propose_ack",
+        None,
+        Seam::Door,
+    ),
+    // GH #1727 (review A2-2): a note of another hive enters each brain of the
+    // generation. It comes at the end of a long trace (5 left at the intake
+    // in a run), it is written and answered by nobody, and nothing of the
+    // generation carries a note back to its level
+    // (`gh1727_a_late_note_reaches_the_curators`).
+    row(ASSISTANT, ".", "./talky", "in_note", None, Seam::Door),
+    row(ASSISTANT, ".", "./talky-chat", "in_note", None, Seam::Door),
+    row(ASSISTANT, ".", "./cogny", "in_note", None, Seam::Door),
     // The entity night's own round (GH #1057 review, finding 6): a backfill
     // pages through the facts and a delta writes in bundles of at most 500
     // ops, every page and every write a step of its own. The step restores

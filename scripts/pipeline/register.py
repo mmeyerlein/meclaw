@@ -26,7 +26,9 @@ size follows the lane's PHYSICAL cores (hardware ruling 10.10.: build01-03 are
 `cores // CORES_PER_COLONY` (cores counted on the lane with `lscpu
 -p=Core,Socket`; unknown cores count as nproc / 2), at least 1;
 `MECLAW_COLONY_DENSITY=<n>` overrides it (anything but an integer >= 1 is a
-RegisterError), capped only at the slot pool: the CLI's `--slots`, else the
+RegisterError), capped at the colonies of the target lane when the gate knows
+them (#1711, the admission's count; the override too, the note says
+`capped at <n> colonies of the lane`), then at the slot pool: the CLI's `--slots`, else the
 register's top-level `"colony_slots": n` (the colony slots the satellite's lab
 owns -- its ports; orga and soul2me: 8), else none (D slots 0..D-1).
 With `parallel.colonies_per_worker` c (default 1) the station runs
@@ -54,6 +56,14 @@ reaches a lane.
 `lib: build|read|none` (GH #1142): the station's role towards the set's
 build/lib, which orders the stations that touch it.
 
+`"build_env": "NAME"` (#1695) gives a station a build folder of its own: every
+cmd runs as `env NAME=<root>/build/gate/station-<name> ...`, NAME being the
+repository's variable for its build folder (orga: `ORGA_BUILD`; never a
+`MECLAW_` name). Such a station rebuilds no library a neighbour reads, so the
+colony chain (`_after_colony`) neither orders it nor orders others behind it;
+the data edge after the builder (`_after_set`) and the register's own `after`
+stay. Stations without shared state then run side by side.
+
 `"select": "imports"` (#1605) narrows a `unit_runner.py` station to the test
 files the diff reaches: `resolve` hands the station the changed paths that hit
 its `inputs` (`--select=imports --changed=<path> ...`), and the runner runs
@@ -65,7 +75,61 @@ directory, any other adds no file (#1618); every file runs only when such a
 path cannot be read or an unresolved import may name it; release, ci
 and `--all` hand `--select-all=<reason>` and run every file. The runner's
 summary says `selected k of n files: <reason>`. Only a station with a cmd
-that calls `unit_runner.py` may select.
+that calls `unit_runner.py` may select. A lab station per directory or
+module selects the same way (#1695). `build_plan` asks the runner's `reach`
+over the tree: a station whose selection keeps no unit of the ones it finds
+stays in the plan with `run: false` and the reason `select: no unit reached
+-- selected 0 of n ...`; every selecting station gets one note line
+(`lab: select imports -- selected k of n dirs: <reason>`).
+
+`"reuse": {"key": [argv]}` (#1695) names the repository's command that
+prints an input key per unit (`<unit> <key>`; the key is the repository's,
+the core knows neither its sets nor its binaries). The placeholders resolve as
+in `cmds`; the station's runner gets it as `--reuse-key=<json argv>`, the
+plan's note line names it (`reuse per unit, key: <argv>`). Only a station
+with a cmd that calls `unit_runner.py` may reuse. The store is the kit's on
+the coordinator, never a lane's: `build_plan` runs the key
+command in its own tree of the run (`{root}` = that tree, `{python}` =
+this interpreter), asks the store (`reuse_store`, default
+`store.default_path()`) and hands the runner the units with an equal GREEN
+key no older than seven days as `--reuse-hits=<json>`; the note line adds
+`-- k of n units from the store`. `full=True` (the night's full pass) asks
+no store and hands `--full`; so do release and ci (they select nothing and
+serve nothing) and `cache="off"` (`gate --cache off`; the gate reads
+`MECLAW_GATE_CACHE` itself and hands it on). The runner gets `--reuse-repo=<register word>`:
+the store is the machine's, a GREEN unit serves only its repository. After the run `reuse_after(station, log, run)`
+stores the station's GREEN units under the keys its log names (`UNIT-KEY`).
+A key command or a store that fails serves nothing: every unit runs.
+
+`"parallel": {"by": "dir", "by_module_in": [dir, ...]}` (#1695)
+names the directories that run one unit per module (`<dir>/<module>.py`);
+the other directories stay units by directory. Each goes to the runner as
+`--by-module-in=<dir>`; selection and reuse hold per unit.
+
+`"select_all_on": [glob, ...]` (#1695) names the paths whose change reaches
+every unit of a selecting station (a set, the manifests, the lab's own
+tools: what no import shows). A changed path that hits one starts the
+station and hands `--select-all=select_all_on:<glob>: <path>`; the note line
+names that reason. Only a station with `select` may carry it.
+
+THE NIGHT'S FULL PASS (#1695)
+============================
+`MECLAW_SATELLITE_FULL=1` in the planner's environment (`build_plan`'s
+`environ`), `build_plan(full=True)` or `register plan --full` plan the full
+pass: every station of the stage (reason `full: all stations`), every
+selecting station with `--select-all`, every reusing one with `--full` (no
+store asked; its GREEN is still stored), and a note line `full pass (...):
+no selection, no store`. `0` or unset is the plain pass; any other value is a
+RegisterError (fail closed: the night never runs less than it says).
+
+A FIXED COLONY COUNT OVER THE LANE (#1695)
+=========================================
+A station whose `needs.colony` is a fixed count above the colonies the lane
+hosts (`schedule.colony_capacity` of the lane's cores, at most the slot pool)
+is no longer "never": it books as many as the lane has, keeps its booking in
+the station's `colony_booked`, and the plan says so (`lab: colony 8 > lane 6
+-- runs with 6 (as many as the lane has)`). A density station books the lane
+already and is untouched.
 
 THE REPOSITORIES (host file, GH #1262)
 ======================================
@@ -165,6 +229,7 @@ import sys
 
 from . import cpus
 from . import plan as _plan
+from . import unit_runner
 
 SCHEMA = "meclaw.pipeline.stations/1"
 REGISTER_PATH = "pipeline/stations.json"
@@ -183,6 +248,12 @@ NEEDS_KEYS = ("cpu", "colony", "browser_chromium", "browser_webkit", "export", "
 # (rmtree, then rename), `read` copies from it, `none` neither. Without the
 # field: `set` builds, a station with needs.colony > 0 reads.
 LIB_ROLES = ("build", "read", "none")
+# A station's own build folder (#1695, d82 satkit): `build_env` names the
+# repository's variable for it; the kit hands `<root>/build/gate/station-<name>`
+# (ignored by every satellite's .gitignore).
+OWN_BUILD = ("build", "gate")
+_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+KIT_ENV_PREFIX = "MECLAW_"
 TIMEOUT_DEFAULT = 10
 WHOLE_TREE = ("glob:**",)
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -210,6 +281,10 @@ CORES = "cores"
 CORES_PER_COLONY = 1
 DENSITY_ENV = "MECLAW_COLONY_DENSITY"
 UNIT_WORKERS_ENV = "MECLAW_UNIT_WORKERS"
+# The night's full pass of a satellite (#1695, d82 satkit): `1` plans
+# every station of the stage, selects no unit and asks no store; `0` or unset
+# is the plain pass, anything else a RegisterError.
+FULL_ENV = "MECLAW_SATELLITE_FULL"
 # The colony slots a satellite's lab owns (its port range), top level of the
 # register; the old fixed cap of 8 colonies per lane (a W3 start value,
 # OR-DT-11, never measured) is gone -- the density is the lane's real cores.
@@ -377,6 +452,11 @@ def _check_station(st, i):
         _fail("%s: always must be a boolean" % where)
     if st.get("lib", "") not in ("",) + LIB_ROLES:
         _fail("%s: lib must be one of %s" % (where, "|".join(LIB_ROLES)))
+    build_env = st.get("build_env")
+    if build_env is not None and (not isinstance(build_env, str) or not _ENV_NAME.match(build_env)
+                                  or build_env.startswith(KIT_ENV_PREFIX)):
+        _fail("%s: build_env must name a variable of the repository (not %s*)"
+              % (where, KIT_ENV_PREFIX))
     select = st.get("select")
     if select is not None:
         if select not in SELECTS:
@@ -386,6 +466,24 @@ def _check_station(st, i):
     guards = st.get("guards", [])
     if not isinstance(guards, list) or not all(isinstance(g, str) and g for g in guards):
         _fail("%s: guards must be a list of globs" % where)
+    select_all_on = st.get("select_all_on")
+    if select_all_on is not None:
+        if not isinstance(select_all_on, list) or not all(
+                isinstance(g, str) and g for g in select_all_on):
+            _fail("%s: select_all_on must be a list of globs" % where)
+        if select is None:
+            _fail("%s: select_all_on needs a select" % where)
+    reuse = st.get("reuse")
+    if reuse is not None:
+        key = reuse.get("key") if isinstance(reuse, dict) else None
+        if (not isinstance(reuse, dict) or set(reuse) != {"key"} or not isinstance(key, list)
+                or not key or not all(isinstance(a, str) and a for a in key)):
+            _fail('%s: reuse must be {"key": [argv of strings]}' % where)
+        if not any(_runs_unit_runner(c["argv"]) for c in cmds):
+            _fail("%s: reuse needs a cmd that calls %s" % (where, UNIT_RUNNER))
+        unknown = sorted({p for a in key for p in _PLACEHOLDER.findall(a)} - set(PLACEHOLDERS))
+        if unknown:
+            _fail("%s: reuse: unknown placeholder %s" % (where, " ".join(unknown)))
     if st.get("cargo", 0) not in (0, 1):
         _fail("%s: cargo must be 0 or 1" % where)
     timeout = st.get("timeout_min", TIMEOUT_DEFAULT)
@@ -417,6 +515,12 @@ def _check_station(st, i):
                   "-- drop it from needs" % where)
         if not isinstance(par.get("slot_env", ""), str):
             _fail("%s: parallel.slot_env must be a variable name" % where)
+        split = par.get("by_module_in")
+        if split is not None:
+            if not isinstance(split, list) or not all(isinstance(d, str) and d for d in split):
+                _fail("%s: parallel.by_module_in must be a list of directories" % where)
+            if par.get("by") != "dir":
+                _fail('%s: parallel.by_module_in splits the dirs of parallel.by "dir"' % where)
     return name
 
 
@@ -520,22 +624,23 @@ def _hits(pattern, path):
         pattern.startswith("**/") and fnmatch.fnmatch(path, pattern[3:]))
 
 
-def resolve(register, files, mode, all_stations=False):
+def resolve(register, files, mode, all_stations=False, full_why=None):
     """The planned stations of `register` for the diff `files`, in register order.
 
     Each is a copy of its register row plus `reason`: one `glob:<g>: <path>`
-    per glob the diff hits, `always`, or the full-pass reason."""
+    per glob the diff hits, `always`, or the full-pass reason (`full_why`:
+    the night's full pass, #1695)."""
     if mode not in MODES:
         raise RegisterError("unknown mode %r (one of %s)" % (mode, "|".join(MODES)))
     stage = STAGE_OF_MODE[mode]
-    full = mode in FULL_MODES or all_stations
+    full = mode in FULL_MODES or all_stations or bool(full_why)
     files = sorted(set(files))
     out = []
     for st in register.get("stations") or []:
         if stage not in st["stage"]:
             continue
         if full:
-            reason = ["%s: all stations" % (mode if mode in FULL_MODES else "--all")]
+            reason = ["%s: all stations" % (full_why or (mode if mode in FULL_MODES else "--all"))]
         else:
             reason = []
             for item in st.get("inputs", []):
@@ -545,10 +650,18 @@ def resolve(register, files, mode, all_stations=False):
                     reason.append("glob:%s: %s" % (g, hit))
             if not reason and st.get("always"):
                 reason = ["always"]
+        every = None if full else next(
+            ("select_all_on:%s: %s" % (g, p) for g in st.get("select_all_on") or []
+             for p in files if _hits(g, p)), None)
+        if every and every not in reason:
+            reason.append(every)
         if reason:
             row = dict(st)
             row["reason"] = reason
-            if st.get("select"):
+            if every:
+                # a path no import shows reaches every unit (#1695)
+                row["changed"], row["select_all"] = None, every
+            elif st.get("select"):
                 # #1605: the runner narrows to the tests the diff reaches --
                 # the paths that hit this station's inputs; a full pass runs all
                 row["changed"] = None if full else [
@@ -736,13 +849,17 @@ def _env_count(environ, name):
     return int(text)
 
 
-def colony_density(lane_cpu, environ=None, pool=None, lane_cores=None, pool_name="slots"):
+def colony_density(lane_cpu, environ=None, pool=None, lane_cores=None, pool_name="slots",
+                   lane_colony=None):
     """(D, why): the colonies a lane runs side by side (GH #1163): its real
     cores // CORES_PER_COLONY, one colony per real core (`lane_cores`, declared
     in the lane's host-file line; unknown: nproc / 2).
     `MECLAW_COLONY_DENSITY` in `environ` (default: os.environ) overrides it,
-    fail-closed; D is capped at the slot `pool` (`pool_name` in the reason) when
-    there is one, else not at all."""
+    fail-closed. D is capped at `lane_colony`, the colonies the target lane
+    hosts as the admission counts them (`schedule.admission_capacity`, #1711:
+    a density over it was "never" there) -- the override too --, then at the
+    slot `pool` (`pool_name` in the reason); each cap is said in the reason.
+    Without them D stays uncapped."""
     environ = os.environ if environ is None else environ
     forced = _env_count(environ, DENSITY_ENV)
     if forced is not None:
@@ -751,6 +868,9 @@ def colony_density(lane_cpu, environ=None, pool=None, lane_cores=None, pool_name
         cores, why = _lane_cores(lane_cpu, lane_cores)
         d = max(1, cores // CORES_PER_COLONY)
         why += ", one colony per core" if CORES_PER_COLONY == 1 else " // %d" % CORES_PER_COLONY
+    if lane_colony and d > int(lane_colony):
+        d = max(1, int(lane_colony))
+        why += ", capped at %d colonies of the lane" % d
     pool = _slot_list(pool)
     if pool is not None and d > max(1, len(pool)):
         d = max(1, len(pool))
@@ -807,11 +927,142 @@ def _select_args(row, argv):
         return []
     out = ["--select=%s" % row["select"]]
     changed = row.get("changed")
-    if changed is None:
-        out.append("--select-all=%s" % "; ".join(row.get("reason") or ["full pass"]))
+    every = row.get("select_all") or next(
+        ("select_all_on:%s: %s" % (g, p) for g in row.get("select_all_on") or []
+         for p in changed or [] if _hits(g, p)), None)
+    if every:
+        # a path no import shows reaches every unit (#1695): select_all_on
+        out.append("--select-all=%s" % every)
+    elif changed is None:
+        out.append("--select-all=%s" % (row.get("select_all")
+                                        or "; ".join(row.get("reason") or ["full pass"])))
     else:
         out += ["--changed=%s" % p for p in changed]
     return out + ["--guard=%s" % g for g in row.get("guards") or []]
+
+
+def _by_module_args(row, argv):
+    """The directories a `by: dir` station runs by module (#1695)."""
+    if not _runs_unit_runner(argv):
+        return []
+    return ["--by-module-in=%s" % d for d in (row.get("parallel") or {}).get("by_module_in") or []]
+
+
+def _reuse_args(row, argv, values):
+    """The key command a `reuse` station hands its unit runner (#1695)."""
+    if not row.get("reuse") or not _runs_unit_runner(argv):
+        return []
+    out = ["--reuse-key=%s" % json.dumps([_subst(a, values) for a in row["reuse"]["key"]])]
+    if not any(a == "--station" or a.startswith("--station=") for a in argv):
+        out.append("--station=%s" % row["name"])  # the store keeps stations apart
+    return out
+
+
+def _runner_words(argv):
+    """The words after `unit_runner.py` in a cmd's argv."""
+    i = next(i for i, a in enumerate(argv) if os.path.basename(a) == UNIT_RUNNER)
+    return argv[i + 1:]
+
+
+def _station_word(argv, name):
+    """The store's station of a runner argv: its `--station=` or the station's name."""
+    given = [a.split("=", 1)[1] for a in argv if a.startswith("--station=")]
+    return given[-1] if given else name
+
+
+def _reuse_plan(st, row, root, repo, store_path=None, no_store=None):
+    """The coordinator's side of the reuse per unit (#1695): hand each runner
+    of `st` its repository (`--reuse-repo`) and the units the kit's store
+    holds for it under an equal GREEN key (`--reuse-hits`) -- or, with
+    `no_store` (the reason: full, release, ci, cache off), `--full`.
+    -> the note's tail."""
+    values = {"{root}": root, "{pipeline}": PIPELINE_DIR, "{python}": sys.executable,
+              "{workers}": "1", "{slots}": ""}
+    key_argv = [_subst(a, values) for a in row["reuse"]["key"]]
+    tails = []
+    for c in st["cmds"]:
+        if not _runs_unit_runner(c["argv"]):
+            continue
+        c["argv"] += ["--reuse-repo=%s" % repo]
+        if no_store:
+            c["argv"] += ["--reuse-hits={}", "--full", "--full-why=%s" % no_store]
+            tails.append("%s: the store is not asked" % no_store)
+            continue
+        names = unit_runner.planned_units(root, _runner_words(c["argv"]) + ["--root", root])
+        hits, why = {}, None
+        if names:
+            keys, why = unit_runner.unit_keys(root, key_argv, names)
+            if keys:
+                try:
+                    db = unit_runner.reuse_open(store_path)
+                    try:
+                        found = unit_runner.reuse_lookup(
+                            db, repo, _station_word(c["argv"], st["name"]), keys)
+                    finally:
+                        db.close()
+                    hits = {u: {k: r[k] for k in ("key", "secs", "tests", "run", "at")}
+                            for u, r in found.items()}
+                except Exception as exc:  # noqa: BLE001 -- a broken store serves nothing
+                    why = "store not read (%s)" % exc
+        c["argv"] += ["--reuse-hits=%s" % json.dumps(hits, sort_keys=True)]
+        tails.append("%d of %d units from the store%s" % (
+            len(hits), len(names or []), "; reuse: " + why if why else ""))
+    return "; ".join(tails)
+
+
+_UNIT_LINE = re.compile(r"^UNIT (\S+) ([\d.]+)s (\S+) tests=(\S+) fail=", re.M)
+_UNIT_KEY = re.compile(r"^UNIT-KEY (\S+) (\S+)$", re.M)
+
+
+def reuse_after(station, log_text, run, store_path=None, at=None):
+    """The coordinator stores the GREEN units of a reuse station's log under
+    the keys the log names (`UNIT-KEY`, printed by the runner on the lane);
+    -> the number stored. Never RED, never a CACHED unit, never one without a
+    key, never a station whose runner names no repository (`--reuse-repo`,
+    #1695)."""
+    keys = dict(_UNIT_KEY.findall(log_text or ""))
+    results = [{"unit": u, "secs": float(s), "verdict": v,
+                "tests": int(t) if t.isdigit() else None}
+               for u, s, v, t in _UNIT_LINE.findall(log_text or "")
+               if v == "GREEN" and u in keys]
+    if not results:
+        return 0
+    runner = [c["argv"] for c in station.get("cmds") or [] if _runs_unit_runner(c["argv"])]
+    word = _station_word(runner[0], station["name"]) if runner else station["name"]
+    repo = ([a.split("=", 1)[1] for a in runner[0] if a.startswith("--reuse-repo=")]
+            if runner else [])
+    if not repo or not repo[-1].strip():
+        return 0  # fail closed: a row without its repository could serve another
+    db = unit_runner.reuse_open(store_path)
+    try:
+        unit_runner.reuse_record(db, repo[-1], word, keys, results, run, at=at)
+    finally:
+        db.close()
+    return len(results)
+
+
+def _select_plan(st, row, root, repo, store_path=None, no_store=None):
+    """The note line of a selecting or reusing station; a station whose every
+    cmd is the runner and whose selection keeps no unit of the ones it finds
+    gets `run: false` (#1695)."""
+    parts = []
+    if row.get("select"):
+        found = [unit_runner.reach(root, _runner_words(c["argv"]) + ["--root", root])
+                 for c in st["cmds"] if _runs_unit_runner(c["argv"])]
+        only_runner = all(_runs_unit_runner(c["argv"]) for c in st["cmds"])
+        if row.get("changed") is not None and found and only_runner and all(
+                f is not None and f[0] == 0 and f[1] > 0 for f in found):
+            note = found[0][2].replace(" -- ", "", 1)
+            st["run"] = False
+            st["reason"].append("select: no unit reached -- %s" % note)
+            return "%s: not run -- %s" % (st["name"], note)
+        notes = [f[2].replace(" -- ", "", 1) for f in found if f is not None]
+        parts.append("select %s%s" % (row["select"], " -- " + "; ".join(notes) if notes else ""))
+    if row.get("reuse"):
+        tail = _reuse_plan(st, row, root, repo, store_path, no_store)
+        parts.append("reuse per unit, key: %s%s" % (" ".join(row["reuse"]["key"]),
+                                                    " -- " + tail if tail else ""))
+    return "%s: %s" % (st["name"], "; ".join(parts)) if parts else None
 
 
 def _station(row, root, pipeline_dir, python, workers, slots, offset=0):
@@ -829,11 +1080,16 @@ def _station(row, root, pipeline_dir, python, workers, slots, offset=0):
     needs.update({k: int(v) for k, v in (row.get("needs") or {}).items()})
     if par and "cpu" not in (row.get("needs") or {}):
         needs["cpu"] = w
+    own = []
+    if row.get("build_env"):
+        own = ["env", "%s=%s" % (row["build_env"], own_build_dir(root, row["name"]))]
     st = {
         "name": row["name"],
         "scope": row.get("scope", ""),
         "cargo": int(row.get("cargo", 0)),
-        "cmds": [{"argv": [_subst(a, values) for a in c["argv"]] + _select_args(row, c["argv"]),
+        "cmds": [{"argv": own + [_subst(a, values) for a in c["argv"]]
+                  + _by_module_args(row, c["argv"]) + _select_args(row, c["argv"])
+                  + _reuse_args(row, c["argv"], values),
                   "cwd": _subst(c.get("cwd") or ".", values)} for c in row["cmds"]],
         "env": "none",
         "reason": list(row.get("reason") or []),
@@ -848,6 +1104,8 @@ def _station(row, root, pipeline_dir, python, workers, slots, offset=0):
     }
     if par:
         st["parallel"] = dict(par, workers=w)
+    if row.get("colony_booked"):
+        st["colony_booked"] = int(row["colony_booked"])   # #1695: the lane books fewer
     return st
 
 
@@ -896,21 +1154,28 @@ def _uses_slots(row):
     return any("{slots}" in a for c in row["cmds"] for a in c["argv"])
 
 
-def _after_colony(stations, slot_names, roles):
+def own_build_dir(root, name):
+    """The build folder of station `name` with `build_env` (#1695)."""
+    return os.path.join(root, *OWN_BUILD, "station-" + name)
+
+
+def _after_colony(stations, slot_names, roles, own=()):
     """Every colony station resolves the set's library, and the satellite's
     resolve rebuilds build/lib (rmtree, then rename): two of them never run side
     by side. The colony stations without slots run one after another in register
     order, the slot stations after all of them (W10 part B, G1: coding's apply
-    read a half-removed lib while lab-boot rebuilt it)."""
+    read a half-removed lib while lab-boot rebuilt it). A station with a build
+    folder of its own (`own`, from `build_env`, #1695) rebuilds no library a
+    neighbour reads: it neither waits here nor is waited for."""
     by = {s["name"]: s for s in stations}
     oneshots = [s["name"] for s in stations if roles.get(s["name"]) == "read"
-                and s["name"] not in slot_names]
+                and s["name"] not in slot_names and s["name"] not in own]
     for i, name in enumerate(oneshots):
         for n in oneshots[:i]:
             if n not in by[name]["after"] and not _waits_for(by, n, name):
                 by[name]["after"].append(n)
     for s in stations:
-        if s["name"] in slot_names and roles.get(s["name"]) == "read":
+        if s["name"] in slot_names and roles.get(s["name"]) == "read" and s["name"] not in own:
             for n in oneshots:
                 if n not in s["after"] and not _waits_for(by, n, s["name"]):
                     s["after"].append(n)
@@ -951,15 +1216,75 @@ def _toposort(stations):
 critical_path = _plan.critical_path
 
 
+def _lane_colony(rows, pool, pool_name, lane_cpu, lane_cores):
+    """(rows, notes): a fixed `needs.colony` above the colonies the lane hosts
+    (`schedule.colony_capacity`; a slot station's also at most the slot pool)
+    books as many as the lane has, keeps its booking in `colony_booked` and
+    says so (#1695: it was "never" at the admission). Density stations book
+    the lane already; a symbol (`plan.COLONY_REST`) stays for the lane."""
+    fixed = [r for r in rows if not _is_density(r) and _fixed_colony(r) > 0]
+    if not fixed:
+        return rows, []
+    from . import schedule   # the admission's own count of a lane's colonies
+    if not lane_cpu:
+        lane_cpu, lane_cores = cpus.threads(), lane_cores or local_cores()
+    lane = schedule.colony_capacity(lane_cores, lane_cpu)
+    out, notes = [], []
+    for r in rows:
+        booked = _fixed_colony(r) if r in fixed else 0
+        cap, why = lane, ""
+        if booked and _uses_slots(r) and pool is not None and len(pool) < lane:
+            cap, why = max(1, len(pool)), " (%s %d)" % (pool_name, len(pool))
+        if booked > cap:
+            r = dict(r, needs=dict(r.get("needs") or {}, colony=cap), colony_booked=booked)
+            notes.append("%s: colony %d > lane %d%s -- runs with %d (as many as the lane has)"
+                         % (r["name"], booked, cap, why, cap))
+        out.append(r)
+    return out, notes
+
+
+def _fixed_colony(row):
+    try:
+        return int((row.get("needs") or {}).get("colony") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def cache_off(cache):
+    """`gate --cache off` for a satellite's planner: `cache` is the gate's
+    switch (`gate.parse` already folded `MECLAW_GATE_CACHE` into it) -- "off"
+    asks no store."""
+    return str(cache or "on").strip() == "off"
+
+
+def night_full(environ):
+    """Is `MECLAW_SATELLITE_FULL` in `environ` the night's full pass (#1695)?
+    `1` yes, `0` or unset no, anything else a RegisterError."""
+    raw = (environ or {}).get(FULL_ENV)
+    if raw is None or str(raw).strip() in ("", "0"):
+        return False
+    if str(raw).strip() == "1":
+        return True
+    raise RegisterError("%s=%r: must be 1 or 0" % (FULL_ENV, raw))
+
+
 def build_plan(repo_root, mode, base, files=None, *, pipeline_dir=None, python=None,
                workers=None, slots=None, all_stations=False, run_root=None, only=None,
-               lane_cpu=None, environ=None, lane_cores=None):
+               lane_cpu=None, environ=None, lane_cores=None, reuse_store=None, full=False,
+               cache=None, lane_colony=None):
     """The plan of one satellite pass, in the form of W3's `plan.build_plan`.
 
     `run_root` is where the stations run (`{root}`), when that is not
     `repo_root` -- the satellite's checkout on a lane. `lane_cpu` (default:
     this machine's) and `environ` (default: os.environ) size the density
     stations (GH #1163); the plan's `notes` say the density chosen.
+    `lane_colony` (the target lane's colonies as the admission counts them,
+    #1711; none: unknown) caps that density.
+    `reuse_store` (default `store.default_path()`) is the kit's store a reuse
+    station's hits come from; `full` asks it not (#1695), and neither does
+    `MECLAW_SATELLITE_FULL=1` in `environ` (the night's full pass, `night_full`).
+    Release and ci ask no store either (they select nothing, they serve nothing),
+    nor does `cache` "off" (`gate --cache off`, handed on by the gate).
 
     -> {mode, rev, base, repo, classes, crates, stations, plan_reason,
         critical_path_s, critical_path}"""
@@ -970,9 +1295,18 @@ def build_plan(repo_root, mode, base, files=None, *, pipeline_dir=None, python=N
         base, unresolved = _resolve_base(root, mode, base)
         files, unreadable = _changed_scope(root, base)
         unresolved = unresolved or unreadable
+    full_note = None
+    if full or night_full(os.environ if environ is None else environ):
+        full_note = "full pass (%s): no selection, no store" % (
+            "full=True" if full else "%s=1" % FULL_ENV)
+        full = True
+    no_store = ("full" if full else mode if mode in FULL_MODES else
+                "cache off" if cache_off(cache)
+                else None)
     # GH #1199: no clear base, no diff -- fail closed, never a narrower one
     # (`plan.unclear_base_note`, the rule both planners share)
-    rows = resolve(reg, files, mode, all_stations=all_stations or bool(unresolved))
+    rows = resolve(reg, files, mode, all_stations=all_stations or bool(unresolved),
+                   full_why="full" if full else None)
     pool, pool_name = _slot_list(slots), "slots"
     if pool is None and colony_slots(reg):
         pool, pool_name = [str(i) for i in range(colony_slots(reg))], "colony slots"
@@ -984,7 +1318,8 @@ def build_plan(repo_root, mode, base, files=None, *, pipeline_dir=None, python=N
         if not lane_cpu:
             lane_cpu = cpus.threads()
             lane_cores = lane_cores or local_cores()
-        density, why = colony_density(lane_cpu, environ, pool, lane_cores, pool_name)
+        density, why = colony_density(lane_cpu, environ, pool, lane_cores, pool_name,
+                                      lane_colony=lane_colony)
         rows = [_density_row(r, density, lane_cpu, workers) if r["name"] in dense else
                 _cores_row(r, lane_cpu, lane_cores, environ, workers) if r["name"] in cored else r
                 for r in rows]
@@ -998,10 +1333,14 @@ def build_plan(repo_root, mode, base, files=None, *, pipeline_dir=None, python=N
                 lane_cores = lane_cores or local_cores()
             density = _lane_cores(lane_cpu, lane_cores)[0]
         pool = [str(i) for i in range(density)]
-    stations, taken, offset = [], {}, 0
+    rows, colony_notes = _lane_colony(rows, pool, pool_name, lane_cpu, lane_cores)
+    stations, taken, offset, select_notes = [], {}, 0, []
     for r in rows:
         stations.append(_station(r, run_root or root, pipeline_dir or PIPELINE_DIR,
                                  python or sys.executable, workers, pool, offset))
+        note = _select_plan(stations[-1], r, root, reg["repo"], reuse_store, no_store)
+        if note:
+            select_notes.append(note)
         if _uses_slots(r):
             w, picked = _slot_take(r, workers, pool, offset)
             taken[r["name"]] = set(picked)
@@ -1012,7 +1351,8 @@ def build_plan(repo_root, mode, base, files=None, *, pipeline_dir=None, python=N
     _after_slots(stations, taken)
     roles = {r["name"]: _lib_role(r) for r in rows}
     _after_set(stations, roles)
-    _after_colony(stations, {r["name"] for r in rows if _uses_slots(r)}, roles)
+    _after_colony(stations, {r["name"] for r in rows if _uses_slots(r)}, roles,
+                  {r["name"] for r in rows if r.get("build_env")})
     stations = _toposort(stations)
     if only:
         # W3's `--only` (GH #1142, KF2): an unknown name refuses, the rest
@@ -1038,12 +1378,24 @@ def build_plan(repo_root, mode, base, files=None, *, pipeline_dir=None, python=N
     # w3 slotclaim (#1677): the pool the lab stations draw their fixed slots from;
     # the admission holds it per lane and repository, so a second pass of this
     # satellite waits instead of booting on the same slots (`schedule._fit`).
-    if any(s["name"] in taken and s.get("run") is not False for s in stations):
+    lab = [s for s in stations if s["name"] in taken and s.get("run") is not False]
+    if lab:
         doc["lab_slots"] = list(pool)
+        # d82 slots (#1681): the run's need from that pool -- the colonies its
+        # running slot stations book after density and cap; the admission takes
+        # that many free slots of the pool (`schedule.take_lab_slots`), not all
+        doc["lab_slot_need"] = min(len(pool), sum(
+            int(s["needs"].get("colony") or len(taken[s["name"]])) for s in lab))
     if unresolved:
         doc.setdefault("notes", []).append(_plan.unclear_base_note(unresolved))
+    if full_note:
+        doc.setdefault("notes", []).append(full_note)
     if density_note:
         doc.setdefault("notes", []).append(density_note)
+    if colony_notes:
+        doc.setdefault("notes", []).extend(colony_notes)
+    if select_notes:
+        doc.setdefault("notes", []).extend(select_notes)
     return doc
 
 
@@ -1258,7 +1610,14 @@ def candidate_findings(doc, home):
     return (None if bad else {"rev": rev, "sha256": digest, "rel": rel}), bad
 
 
-def set_pins(repo_root, core_root, home=None):
+def shipped_set(files):
+    """The set file a release ships: the highest `<x.y[.z]>.json` of
+    `files` by the numbers of its name (OR-W4-90); None without one."""
+    numbered = [f for f in files if re.fullmatch(r"[0-9]+(\.[0-9]+)*\.json", f)]
+    return max(numbered, key=lambda f: _semver_key(f[:-len(".json")]), default=None)
+
+
+def set_pins(repo_root, core_root, home=None, mode=None):
     """The `PinTransport` of the satellite at `repo_root` from its
     `sets/*.json`: every pinned release (the entry's release keys) must be
     in this machine's cache, every `meclaw_core` commit in the repository of
@@ -1266,7 +1625,14 @@ def set_pins(repo_root, core_root, home=None):
     `home`; a set naming `meclaw_candidate` needs its candidate binary
     (`candidate_findings`) instead of a release asset. Fail-closed: anything that cannot travel is a RegisterError that
     names every broken pin at once -- a lane run on a missing pin builds the
-    wrong set or none (W10 part B, F4/S1: both pushed by hand on build03)."""
+    wrong set or none (W10 part B, F4/S1: both pushed by hand on build03).
+    In the release stage of `mode` (release, ci) the set the release ships
+    (`shipped_set`) naming `meclaw_candidate` is the finding
+    `candidate_in_release` (OR-W4-90): a release ships a released core;
+    older sets keep the field. `mode` None: no stage, as before."""
+    if mode is not None and mode not in STAGE_OF_MODE:
+        raise RegisterError("set pins: unknown mode %r (one of %s)" % (mode, ", ".join(MODES)))
+    release = mode is not None and STAGE_OF_MODE[mode] == "release"
     home = os.path.abspath(os.path.expanduser(home or "~"))
     root = os.path.abspath(repo_root)
     name = load_register(root)["repo"]
@@ -1309,6 +1675,7 @@ def set_pins(repo_root, core_root, home=None):
     sets_dir = os.path.join(root, "sets")
     files = sorted(f for f in os.listdir(sets_dir) if f.endswith(".json")) \
         if os.path.isdir(sets_dir) else []
+    shipped = shipped_set(files) if release else None
     for f in files:
         rel = "sets/" + f
         try:
@@ -1330,6 +1697,11 @@ def set_pins(repo_root, core_root, home=None):
             bad.append("%s: %s disagree (%s)" % (rel, " and ".join(keys),
                                                  ", ".join(sorted(map(str, named.values())))))
         cand = CANDIDATE_KEY in doc
+        if cand and f == shipped:
+            field = doc[CANDIDATE_KEY]
+            rev = str(field.get("rev", "")) if isinstance(field, dict) else ""
+            bad.append("candidate_in_release: %s names %s %s -- a release ships a released core, "
+                       "cut the core release and pin it" % (rel, CANDIDATE_KEY, rev[:12] or "?"))
         if cand:
             got, findings = candidate_findings(doc, home)
             bad.extend("%s: %s" % (rel, f) for f in findings)
@@ -1550,6 +1922,8 @@ def register(sub):
     sp.add_argument("--files-from", default=None, metavar="FILE",
                     help="the changed paths, one per line ('-' = stdin) instead of git")
     sp.add_argument("--all", action="store_true", help="every station of the stage")
+    sp.add_argument("--full", action="store_true",
+                    help="the night's full pass: no selection, no store (#1695)")
     sp.add_argument("--workers", type=int, default=None)
     sp.add_argument("--slots", default=None, help="comma-separated slots")
     sp.add_argument("--python", default=None)
@@ -1561,6 +1935,8 @@ def register(sub):
     pp.add_argument("--core", default=os.path.dirname(os.path.dirname(PIPELINE_DIR)),
                     help="the meclaw-core checkout the `meclaw_core` pins resolve in")
     pp.add_argument("--home", default=None, help="the home the pinned paths are relative to")
+    pp.add_argument("--mode", default=None, choices=MODES,
+                    help="the gate mode: its release stage refuses a shipped set with a core candidate")
     pp.set_defaults(func=_cmd_pins)
 
 
@@ -1578,7 +1954,7 @@ def _cmd_plan(args):
         files = _read_files(args.files_from) if args.files_from else None
         doc = build_plan(args.repo, args.mode, args.base, files, pipeline_dir=args.pipeline_dir,
                          python=args.python, workers=args.workers, slots=args.slots,
-                         all_stations=args.all)
+                         all_stations=args.all, full=args.full)
     except (RegisterError, OSError) as e:
         print("register: %s" % e, file=sys.stderr)
         return 2
@@ -1588,7 +1964,7 @@ def _cmd_plan(args):
 
 def _cmd_pins(args):
     try:
-        doc = dataclasses.asdict(set_pins(args.repo, args.core, home=args.home))
+        doc = dataclasses.asdict(set_pins(args.repo, args.core, home=args.home, mode=args.mode))
     except (RegisterError, OSError) as e:
         print("register: %s" % e, file=sys.stderr)
         return 2

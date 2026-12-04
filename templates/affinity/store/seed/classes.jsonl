@@ -1,0 +1,15 @@
+{"schema": {"name": "text", "protected": "int", "purpose_default": "json", "speaker_only": "int", "internal": "int", "direct": "int"}}
+{"direct": 0, "internal": 0, "name": "allergy", "protected": 1, "purpose_default": ["conduct"], "speaker_only": 1}
+{"direct": 0, "internal": 0, "name": "medication", "protected": 1, "purpose_default": ["conduct"], "speaker_only": 1}
+{"direct": 0, "internal": 0, "name": "condition", "protected": 1, "purpose_default": ["conduct"], "speaker_only": 1}
+{"direct": 0, "internal": 0, "name": "limitation", "protected": 1, "purpose_default": ["conduct"], "speaker_only": 1}
+{"direct": 0, "internal": 0, "name": "important_person", "protected": 0, "purpose_default": ["conduct"], "speaker_only": 1}
+{"direct": 0, "internal": 0, "name": "name", "protected": 0, "purpose_default": ["conduct"], "speaker_only": 0}
+{"direct": 0, "internal": 0, "name": "core", "protected": 0, "purpose_default": ["conduct"], "speaker_only": 0}
+{"direct": 1, "internal": 0, "name": "clarification", "protected": 0, "purpose_default": ["conduct"], "speaker_only": 0}
+{"direct": 0, "internal": 0, "name": "agreement", "protected": 0, "purpose_default": ["conduct"], "speaker_only": 0}
+{"direct": 0, "internal": 0, "name": "taboo", "protected": 0, "purpose_default": ["conduct"], "speaker_only": 0}
+{"direct": 0, "internal": 0, "name": "address_form", "protected": 0, "purpose_default": ["conduct"], "speaker_only": 0}
+{"direct": 0, "internal": 0, "name": "biography", "protected": 0, "purpose_default": ["conduct"], "speaker_only": 0}
+{"direct": 0, "internal": 0, "name": "hint", "protected": 0, "purpose_default": ["conduct"], "speaker_only": 0}
+{"direct": 0, "internal": 1, "name": "marker", "protected": 1, "purpose_default": ["observation"], "speaker_only": 0}

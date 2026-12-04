@@ -1716,26 +1716,33 @@ class Classify(unittest.TestCase):
         st = by_name(gp.plan(["docs/x.md"], "integration", repo=None))
         self.assertFalse(st["export-audit"].cargo)
 
-    def test_the_two_audits_differ_by_two_named_flags_and_nothing_else(self):
-        """One station, two shapes -- and the difference is exactly two flags.
+    def test_the_two_audits_differ_by_skip_cargo_and_nothing_else(self):
+        """One station, two shapes -- and the difference is exactly one flag.
 
-        `--skip-cargo` (the dry run builds nothing) and `--rev HEAD` (the pass
-        judges the tree its own receipt was written over; `make_export.py`
-        would otherwise default to `master`, which is a different commit on
-        every wave branch). Anything ELSE drifting apart -- a different script,
-        a different receipt flag -- would mean the integration pass audits
-        something other than what the release pass audits, which is the whole
-        point of running it early.
+        `--skip-cargo` (the dry run builds nothing). Both name `--rev HEAD`
+        (the pass judges the tree its own receipt was written over;
+        `make_export.py` would otherwise default to `master`). Anything ELSE
+        drifting apart -- a different script, a different receipt flag -- would
+        mean the integration pass audits something other than what the release
+        pass audits, which is the whole point of running it early.
+
+        Contract until D82 (#1686): two flags, the release audit kept the
+        `master` default; since then it exports the gated commit too.
         """
         dry = gp.plan(["docs/x.md"], "integration", repo=None)[-1].cmds[0]
         full = gp.plan(["docs/x.md"], "release", repo=None)[-1].cmds[0]
-        extra = ("--skip-cargo", "--rev", "HEAD")
-        self.assertEqual([a for a in dry if a not in extra], full)
+        self.assertEqual([a for a in dry if a != "--skip-cargo"], full)
+        self.assertEqual(len(dry), len(full) + 1)
 
-    def test_the_release_audit_keeps_the_master_default(self):
-        """An export is of master, whatever happens to be checked out."""
+    def test_the_release_audit_exports_the_gated_commit(self):
+        """The release gate's export is of the commit it gated, never `master`.
+
+        Contract until D82 (#1686): the release audit kept the `master`
+        default -- a master moved during the gate exported a tree the gate
+        never judged.
+        """
         full = gp.plan(["docs/x.md"], "release", repo=None)[-1].cmds[0]
-        self.assertNotIn("--rev", full)
+        self.assertEqual(full[-4:-2], ["--rev", "HEAD"])
 
     def test_integration_plans_the_export_selftest(self):
         """Seconds of pure Python, and it self-tests the audit's own rules."""
@@ -2046,6 +2053,17 @@ class Classify(unittest.TestCase):
                         "unwrap-budget", "corridor", "tests", "shellcheck"):
             self.assertIn(present, names, present)
 
+    def test_tree_rules_runs_the_reader_check(self):
+        """d82 huelle (GH #1685): `tree-rules` runs `cache check-readers` on
+        every diff and in every mode, a diff of a Rust test alone included -- a
+        test that starts `git` or reads the version off its list is red before
+        its part is ever cached."""
+        want = ["python3", "-m", "scripts.pipeline.cache", "check-readers"]
+        for mode in gp.MODES:
+            for paths in (["docs/x.md"], ["crates/meclaw-cells/tests/gh1_x.rs"]):
+                st = by_name(gp.plan(paths, mode, repo=None))
+                self.assertIn(want, [list(c) for c in st["tree-rules"].cmds], (mode, paths))
+
     def test_export_audit_is_cargo_work(self):
         """make_export.py runs `cargo check --workspace --all-targets` inside.
 
@@ -2196,6 +2214,7 @@ class Classify(unittest.TestCase):
             "scripts.tests.test_curator_bank",
             "scripts.tests.test_corpus_compare",
             "scripts.tests.test_clock_bans",
+            "scripts.tests.test_test_profile",
             "scripts.tests.test_roadmap_anchors",
             "scripts.tests.test_required_pins",
             "scripts.tests.test_pipeline_store",
@@ -2273,7 +2292,9 @@ class Classify(unittest.TestCase):
             "scripts.tests.test_page_settle",
             "scripts.tests.test_release_roadmap",
             "scripts.tests.test_pipeline_candidate",
-            "scripts.tests.test_pipeline_gate_stdout"]])
+            "scripts.tests.test_pipeline_gate_stdout",
+            "scripts.tests.test_pipeline_longfirst",
+            "scripts.tests.test_retro_d82"]])
 
     def test_every_runner_test_module_is_in_gate_selftest(self):
         """GH #1162: the runner's own tests (`scripts/tests/test_pipeline_*.py`)
@@ -4364,6 +4385,73 @@ class Cli(unittest.TestCase):
         self.assertEqual(doc["crates"], [])
         self.assertIn("docs", doc["classes"])
 
+    def test_the_cli_takes_the_neutral_list(self):
+        """d82 huelle (GH #1685): the merge gate's plan runs `gate_plan` as a
+        subprocess (`--format json`), so the merge point's own writes reach it
+        as `--neutral-from FILE` (one path per line, like `--files-from`):
+        those paths plan as `plan(neutral=)` does -- through `to_json(neutral=)`
+        -- and not as the plain diff."""
+        files = ["Cargo.lock", "Cargo.toml", "crates/meclaw-cells/Cargo.toml"]
+        want = [st.name for st in gp.plan(files, "strand", None, neutral=files)]
+        self.assertNotEqual(want, [st.name for st in gp.plan(files, "strand", None)])
+        self.assertEqual(want, [s["name"] for s in
+                                gp.to_json(files, "strand", None, neutral=files)["stations"]])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        listed = os.path.join(tmp.name, "neutral.txt")
+        with open(listed, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(files) + "\n")
+        r = self.run_cli("--mode", "strand", "--files", *files,
+                         "--neutral-from", listed, "--format", "json")
+        self.assertEqual(want, [s["name"] for s in json.loads(r.stdout)["stations"]])
+        plain = self.run_cli("--mode", "strand", "--files", *files, "--format", "json")
+        self.assertNotEqual(want, [s["name"] for s in json.loads(plain.stdout)["stations"]])
+
+    def test_a_neutral_diff_builds_what_its_floor_runs(self):
+        """w4 floorfix (#1726): a merge whose diff is the merge point's writes
+        alone plans `tests` as the t0 floor (`plan(neutral=)`: no file left),
+        but `to_json` cut the `select` -- what the pipeline BUILDS -- from the
+        whole diff: the template's readers were built, `--lib --bins` was not,
+        and `test-tier.sh t0` found 0 of 119 binaries (run-fe7d0ae1c065,
+        "error: no tests to run"). Station and select read the same files."""
+        from pipeline import plan as pipeline_plan
+        repo = mini_repo(self)
+        files = ["templates/memory-hive/config.json"]
+        plain = {s["name"]: s for s in gp.to_json(files, "strand", repo, explain=True)["stations"]}
+        self.assertIn("meclaw-cells::gh1_uses_hive", plain["tests"]["select"]["binaries"])
+        rows = {s["name"]: s for s in
+                gp.to_json(files, "strand", repo, explain=True, neutral=files)["stations"]}
+        tests = rows["tests"]
+        self.assertEqual(["scripts/test-tier.sh", "t0"], tests["cmd"])
+        self.assertTrue(tests["select"]["floor"], tests["select"])
+        self.assertEqual(gp.T0_FLOOR, tests["select"]["filter"])
+        self.assertEqual([], tests["select"]["binaries"])
+        _parts, build = pipeline_plan.select_parts(tests["select"], None)
+        self.assertTrue(build["lib_bins"], build)
+        self.assertEqual([], build["tests"])
+
+    def test_the_neutral_list_is_refused_for_tsv(self):
+        """d82 huelle (GH #1685), K-Fix: `--neutral-from` plans through
+        `to_json(neutral=)` only; the TSV reader has no such input, so the
+        list is a usage error there (exit 2) -- never a silent drop that
+        plans the merge point's writes as the plain diff."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        listed = os.path.join(tmp.name, "neutral.txt")
+        with open(listed, "w", encoding="utf-8") as fh:
+            fh.write("Cargo.lock\n")
+        # D82 close (#1712, huelle delta minor): `--terms` drops the list too
+        for fmt in (("--format", "tsv"), (), ("--format", "json", "--terms")):
+            r = subprocess.run(
+                [sys.executable, self.script, "--mode", "strand", "--files", "Cargo.lock",
+                 "--neutral-from", listed, *fmt],
+                capture_output=True, text=True, cwd=str(REPO))
+            self.assertEqual(r.returncode, 2, fmt)
+            self.assertIn("--neutral-from", r.stderr)
+            self.assertIn("--format json", r.stderr)
+            self.assertEqual("", r.stdout)
+            self.assertNotIn("Traceback", r.stderr)
+
     def test_cwd_column_is_filled_for_the_builder_suite(self):
         r = self.run_cli("--mode", "release", "--files",
                          "docs/a.md", "--format", "tsv")
@@ -6129,6 +6217,78 @@ class StrandAuditOnTheResolverHull(unittest.TestCase):
         out = gp.to_json([path], "strand", None, explain=True)
         rows = {r["name"]: r for r in out["stations"]}
         self.assertEqual(rows["export-audit"]["reason"], ["r15_hull: " + path])
+
+
+class SelftestReachDynamicImports(unittest.TestCase):
+    """d82 vorlauf (#1689, review A-1 I2): an import through `importlib` is an
+    edge too -- cli.py imports every verb module by name (`MODULES`), gate.py
+    imports `PRE_MODULE`; a test that calls `cli.main` reaches the verbs."""
+
+    def kit(self, files):
+        root = pathlib.Path(tempfile.mkdtemp(prefix="selftest-dyn-"))
+        self.addCleanup(__import__("shutil").rmtree, root, True)
+        base = {"scripts/pipeline/__init__.py": "", "scripts/tests/__init__.py": ""}
+        for rel, text in dict(base, **files).items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text, encoding="utf-8")
+        return str(root)
+
+    def test_a_verb_module_reaches_the_tests_that_call_cli(self):
+        # the station's own module list, as a strand gate hands it over
+        mods = sorted("scripts.tests." + p.stem for p in (SCRIPTS / "tests").glob("test_*.py"))
+        picked = gp.selftest_reach(mods, ["scripts/pipeline/metrics.py"], str(REPO))
+        self.assertIsNotNone(picked)
+        self.assertEqual([], [m for m in ("scripts.tests.test_pipeline_store",
+                                          "scripts.tests.test_pipeline_receipt",
+                                          "scripts.tests.test_pipeline_measure") if m not in picked])
+        self.assertLess(len([u for u in picked if u in mods]), len(mods))
+
+    def test_a_literal_dynamic_import_is_an_edge(self):
+        root = self.kit({
+            "scripts/pipeline/gate.py": ('import importlib\nPRE_MODULE = "pipeline.pre"\n'
+                                         "def pre():\n    return importlib.import_module(PRE_MODULE)\n"),
+            "scripts/pipeline/pre.py": "X = 1\n",
+            "scripts/pipeline/other.py": "Y = 1\n",
+            "scripts/tests/test_gate.py": "from scripts.pipeline import gate\n",
+            "scripts/tests/test_other.py": "from scripts.pipeline import other\n",
+        })
+        mods = ["scripts.tests.test_gate", "scripts.tests.test_other"]
+        meta = list(gp.SELFTEST_META)
+        self.assertEqual(["scripts.tests.test_gate"] + meta,
+                         gp.selftest_reach(mods, ["scripts/pipeline/pre.py"], root))
+
+    def test_a_dynamic_import_without_a_name_reaches_every_sibling(self):
+        # in doubt, everything: a name the source does not spell imports any
+        # module of its package
+        root = self.kit({
+            "scripts/pipeline/cli.py": ("import importlib, sys\n"
+                                        "def main():\n    return importlib.import_module("
+                                        "'.' + sys.argv[1], __package__)\n"),
+            "scripts/pipeline/verb.py": "X = 1\n",
+            "scripts/pipeline/lone.py": "Y = 1\n",
+            "scripts/tests/test_cli.py": "from scripts.pipeline import cli\n",
+            "scripts/tests/test_lone.py": "from scripts.pipeline import lone\n",
+        })
+        mods = ["scripts.tests.test_cli", "scripts.tests.test_lone"]
+        meta = list(gp.SELFTEST_META)
+        self.assertEqual(["scripts.tests.test_cli"] + meta,
+                         gp.selftest_reach(mods, ["scripts/pipeline/verb.py"], root))
+        self.assertEqual(mods + meta, gp.selftest_reach(mods, ["scripts/pipeline/lone.py"], root))
+
+    def test_a_cargo_config_diff_runs_the_test_profile_lock(self):
+        # D82 close (#1712, testprofil): `.cargo/config.toml` is no kit file, so a
+        # strand that changed the measured test profile planned no gate-selftest
+        # and its lock (test_test_profile) ran first in the merge
+        self.assertIn("gate-selftest",
+                      [s.name for s in gp.plan([".cargo/config.toml"], "strand")])
+        root = self.kit({
+            ".cargo/config.toml": "[profile.test]\n",
+            "scripts/tests/test_test_profile.py": "import pathlib\n",
+            "scripts/tests/test_other.py": "X = 1\n",
+        })
+        mods = ["scripts.tests.test_other", "scripts.tests.test_test_profile"]
+        self.assertEqual(["scripts.tests.test_test_profile"] + list(gp.SELFTEST_META),
+                         gp.selftest_reach(mods, [".cargo/config.toml"], root))
 
 
 if __name__ == "__main__":

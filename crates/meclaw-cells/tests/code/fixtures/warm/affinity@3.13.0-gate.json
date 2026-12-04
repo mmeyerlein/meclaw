@@ -1,0 +1,35 @@
+{
+  "source": "hand: the frozen gate's two write paths (a proposal and the whole-document upsert the frozen simple-agent@1.1.4 enrols with)",
+  "probes": [
+    {
+      "context": {
+        "actor": "app:counselor"
+      },
+      "body": {
+        "messages": [
+          {
+            "origin": "assistant",
+            "type": "tool_call",
+            "id": "c1",
+            "text": "{\"op\":\"propose\",\"source_ref\":\"counselor\",\"entity_ref\":\"entity:bo\",\"field_path\":\"aieos.interests.favorites.music_genre\",\"value\":\"jazz\",\"auto_accept\":false}"
+          }
+        ]
+      }
+    },
+    {
+      "context": {
+        "actor": "agent:simple-agent"
+      },
+      "body": {
+        "messages": [
+          {
+            "origin": "assistant",
+            "type": "tool_call",
+            "id": "c2",
+            "text": "{\"op\":\"upsert_entity\",\"entity_id\":\"entity:aiden\",\"kind\":\"agent\",\"display_name\":\"Aiden\",\"aieos\":{\"identity\":{\"names\":{\"first\":\"Aiden\"}}}}"
+          }
+        ]
+      }
+    }
+  ]
+}

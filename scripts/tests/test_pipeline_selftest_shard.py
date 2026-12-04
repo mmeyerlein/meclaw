@@ -602,15 +602,78 @@ class TestClassMode(HeavyCase):
         broken = self.module("t_broken", "import no_such_module_anywhere\n")
         self.assertEqual([broken], selftest_shard.plan_units([broken], 4, {broken: 9.0}, root)[0])
 
-    def test_the_table_knows_every_test_module(self):
-        # Fund tv-bn-ci (Welle Testing): pre printed `shard imbalance 2.06`, the
-        # table was older than eleven modules of scripts/tests/ (among them
-        # test_precheck_testing_bans, 91 tests) -- each weighed the median
-        # instead of itself. A new module brings its measured entry along.
-        table = selftest_shard.load_durations(selftest_shard.DURATIONS)
-        mods = {"scripts.tests." + p.stem for p in (REPO / "scripts" / "tests").glob("test_*.py")}
-        self.assertEqual([], sorted(mods - set(table)),
-                         "modules without an entry in %s" % selftest_shard.DURATIONS)
+    def test_an_unknown_module_gets_a_weight_and_a_note(self):
+        # d82 selftest (#1689), replaces test_the_table_knows_every_test_module:
+        # a new test module missing from the table turned gate-selftest RED
+        # after 1 340 and 1 609 s (montyprobe, pydeps). It weighs the median of
+        # the run's known modules and is named on a SELFTEST-NOTE line; the run
+        # stays GREEN, and the table is renewed from the receipts.
+        known = self.heavy("t_known", ["A"])
+        other = self.heavy("t_other", ["B"])
+        new = self.heavy("t_new", ["C"])
+        table = {known: 10.0, other: 30.0, "%s.B" % other: 30.0}
+        self.assertEqual([new], selftest_shard.unknown_units([known, other, new], table))
+        # a test id under a known module or class is known
+        self.assertEqual([], selftest_shard.unknown_units(["%s.A.test_0" % known], table))
+        self.assertEqual([], selftest_shard.unknown_units([known, new], {}))
+        # the middle weight: the median of the known modules (30 of 10, 30)
+        shards = selftest_shard.distribute([known, other, new], 2, table)
+        # (ties by name: t_new before t_other; the lighter shard takes t_known;
+        # each shard lists its modules sorted)
+        self.assertEqual([[known, new], [other]], shards)
+        extra = self.table(table)
+        out = self.run_runner(["--plan-only", "unittest", known, other, new], 2, extra=extra)
+        self.assertEqual(0, out.returncode, out.stdout)
+        self.assertIn("SELFTEST-NOTE 1 unit(s) unknown to the duration table weigh the "
+                      "median 30.0s: %s -- renew the table from the receipts: "
+                      "scripts/pipeline.py selftest durations" % new, out.stdout)
+        res = self.run_runner(["unittest", known, other, new], 2, extra=extra)
+        self.assertEqual(0, res.returncode, res.stdout)
+        self.assertIn("SELFTEST-VERDICT GREEN 2/2 shards", res.stdout)
+        self.assertIn("SELFTEST-NOTE 1 unit(s) unknown", res.stdout)
+        # a table that knows every unit: no note
+        full = self.run_runner(["--plan-only", "unittest", known, other], 2, extra=extra)
+        self.assertNotIn("SELFTEST-NOTE", full.stdout)
+
+    def test_the_table_is_renewed_from_the_receipts(self):
+        # d82 selftest (#1689): `pipeline.py selftest durations` takes the newest
+        # green measured run of the archive, passes over a red one, never by hand.
+        arch = self.root / "archive"
+        for rid in ("20261126T100000Z-aaaaaaaa", "20261127T100000Z-bbbbbbbb"):
+            (arch / rid / "logs").mkdir(parents=True)
+            (arch / rid / "logs" / "gate-selftest.log").write_text(rid)
+        into = self.root / "table.json"
+        selftest_shard.write_table(str(into), {"m.old": 10.0, "m.kept": 4.0})
+
+        def measured(log):   # the newer run is red: no table
+            return None if "bbbbbbbb" in log else {"m.old": 20.0, "m.new": 6.0}
+
+        out = io.StringIO()
+        with mock.patch.object(selftest_shard, "measured_table", side_effect=measured), \
+                contextlib.redirect_stdout(out):
+            rc = selftest_shard.renew_from_receipts(str(arch), str(into))
+        self.assertEqual(0, rc)
+        self.assertIn("from 20261126T100000Z-aaaaaaaa", out.getvalue())
+        self.assertEqual({"m.old": 20.0, "m.new": 6.0, "m.kept": 8.0},
+                         selftest_shard.load_durations(str(into)))
+        with mock.patch.object(selftest_shard, "measured_table", return_value=None), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(1, selftest_shard.renew_from_receipts(str(arch), str(into)))
+            self.assertEqual(2, selftest_shard.renew_from_receipts(str(self.root / "none")))
+        # the command is wired: scripts/pipeline.py selftest durations
+        from scripts.pipeline import cli
+        args = cli.parser().parse_args(["selftest", "durations", "--receipts", str(arch)])
+        self.assertEqual(str(arch), args.receipts)
+
+    def test_the_durations_command_lives_in_its_own_module(self):
+        # d82 selftest (#1689, ruling of the window): `selftest durations` is
+        # registered by selftest_shard itself (cli.MODULES), not through pre.py.
+        from scripts.pipeline import cli, pre
+        self.assertIn("selftest_shard", cli.MODULES)
+        self.assertTrue(callable(getattr(selftest_shard, "register", None)))
+        self.assertFalse(hasattr(pre, "_register_selftest"))
+        args = cli.parser().parse_args(["selftest", "durations", "--into", "t.json"])
+        self.assertEqual("t.json", args.into)
 
     def test_the_committed_table_is_in_the_writers_form(self):
         # d58-2 bank re-check 5: entries added by hand stood out of order, so the

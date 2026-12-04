@@ -9,7 +9,7 @@
 #         (sets the clone's merge driver for cell configs with an inline script,
 #         scripts/git_merge_script_inline.py --install; once, then no change)
 #     scripts/strand.sh pre [--strand <S>] [--no-lane] [--host <lane>] [--holder <n>] [--allow-bump <reason>]
-#         (the pre-run before a strand gate: form, locks, cargo check; writes the stamp)
+#         (the pre-run before a strand gate: form, locks, clippy on the lane; writes the stamp)
 #     scripts/strand.sh gate [<mode>] [--host <lane>] [--holder <n>] [--no-pre --reason <text>] [gate.sh options]
 #         (--wait-admission: block while queued instead of exit 3, woken by a lease end)
 #     scripts/strand.sh test '<nextest filterset>' [--host <lane>] [--holder <n>] [nextest args]
@@ -131,6 +131,14 @@
 #     token lane [--strand S]                      the lane this strand holds, or nothing
 #     token take|release|check|lane ... --holder N  a second lease of the strand (`<strand>:N`,
 #                                                   GH #1146); `gate`/`test --holder N` run under it
+#     token hold <holder> --reason <why> [--by <who>]  hold the pool: only <holder> is admitted,
+#                                                   every place stays (d82 force, #1680)
+#     token hold --off [--by <who>]                end the hold; the waits go on
+#
+# The dry question -- would a pass get a lane and its slots now, booking
+# nothing (d82 vorrang, #1681) -- is the pipeline's verb, not the kit's:
+# `scripts/pipeline.py lanes dry --class <merge|release|candidate|program>
+# --cpu <n> [--slots a,b] [--repo <r>] [--guest] [--strand <key>]`, exit 0 yes, 3 no.
 #
 # The file lives next to the cargo lock: `${MECLAW_GATE_LOCK%.lock}.tokens`
 # (default /tmp/meclaw-w26-cargo.tokens), or `MECLAW_STRAND_TOKENS`, with
@@ -1100,6 +1108,8 @@ cmd_pre() {
             --wave)       need_value "$1" "$#"; wave_in="$2"; shift 2 ;;
             --no-lane)    no_lane=1; shift ;;
             --fast)       no_lane=1; args+=(--fast); shift ;;
+            # d82 prebreit: what this diff runs and what not, and why; runs nothing
+            --why)        args+=(--why); shift ;;
             --allow-bump) need_value "$1" "$#"; allow="$2"; shift 2 ;;
             *) die "pre: unknown option $1" ;;
         esac
@@ -1127,7 +1137,7 @@ cmd_pre() {
             target=$(lane_target "$host")
             [ -n "$target" ] || die "pre: no lane $host in the host file $(lanes_file)"
             args+=(--lane "$host" --lane-target "$target")
-            # pre calls the transport itself (`lane_sync.sh push|check|test`):
+            # pre calls the transport itself (`lane_sync.sh push|clippy|test`):
             # the lane's settings and the cargo build path, as for a gate.
             lane_settings "$host"
             export MECLAW_LANE_CARGO=1
@@ -1234,7 +1244,7 @@ cmd_report() {
             || die "report: $rtree has no fresh pre-GREEN stamp on its head -- run strand.sh pre first"
     fi
     MECLAW_S_REPORT="$REPORT" MECLAW_S_ARCHIVE="$ARCHIVE" MECLAW_S_ROOT="$(main_root)" \
-        MECLAW_S_KIT="$KIT_DIR" MECLAW_S_WAVE="$(basename -- "$(dirname -- "$(dirname -- "$S_REL")")")" \
+        MECLAW_S_TREE="$rtree" MECLAW_S_KIT="$KIT_DIR" MECLAW_S_WAVE="$(basename -- "$(dirname -- "$(dirname -- "$S_REL")")")" \
         "${KIT_PY[@]}" - <<'PY'
 import json, os, re, subprocess, sys
 
@@ -1418,9 +1428,49 @@ try:
 except (OSError, ValueError):
     sdoc = {}
 probe = type("Probe", (), {"doc": sdoc if isinstance(sdoc, dict) else {}, "name": name})()
+# d82 formlint (#1688): the form the merge refuses and that stands before the
+# review -- title and E-DT line -- is red here, with the merge's own checks
+# (`merge.title_ok`, `merge.edt_problem`) and codes: in W1 the merge refused
+# d80 and fehlerwort for it, one hour forty after their review (OR-W1-38, -110).
+# The review verdict comes after the report and stays a note.
+wave = os.environ["MECLAW_S_WAVE"]
+root = os.environ["MECLAW_S_ROOT"]
+probe.body, probe.report = body, report
+probe.wdir = os.path.join(root, "plans", wave)
+form = []
 if not merge.title_ok(probe):
-    print("strand: NOTE %s has no title (empty, or only the strand name) -- the merge "
-          "refuses strand_title_missing" % sfile, file=sys.stderr)
+    form.append(("strand_title_missing", "%s has no title (empty, or only the strand name) -- "
+                 "write the English one-line title of the merge commit" % sfile))
+why = merge.edt_problem(probe)
+if why:
+    form.append(("no_edt", why))
+# D82 close (#1712): the branch's own commits stand before the review too
+rtree = os.environ.get("MECLAW_S_TREE") or ""
+if rtree and os.path.realpath(rtree) != os.path.realpath(root):
+    tip = subprocess.run(["git", "-C", rtree, "rev-parse", "HEAD"],
+                         capture_output=True, text=True).stdout.strip()
+    if tip:
+        form += merge.branch_gaps(rtree, tip, unknown_owner_ok=True)
+# What the report names holds: commits, paths, gate runs of the wave (#1688).
+sys.path.insert(0, os.environ["MECLAW_S_KIT"])
+import precheck  # noqa: E402
+tree = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(report))))
+wdirs = list(dict.fromkeys([os.path.dirname(os.path.dirname(report)), probe.wdir]))
+# The set repositories (soul2me, orga-hive) are the core's siblings: a kit
+# strand names their commits too (`candidate.SET_REPOS`, below the home).
+from pipeline import candidate  # noqa: E402
+ref_notes = []
+refs = precheck.report_refs(body, tree, list(dict.fromkeys([tree, root] + wdirs)),
+                            [os.path.join(d, "receipts") for d in wdirs],
+                            siblings=[os.path.join(os.path.expanduser("~"), r)
+                                      for r in candidate.SET_REPOS],
+                            notes=ref_notes)
+for text in ref_notes:
+    print("strand: NOTE %s %s" % (report, text), file=sys.stderr)
+for code, text in form:
+    print("strand: GAP [%s] %s" % (code, text), file=sys.stderr)
+for text in refs:
+    print("strand: REF %s %s" % (report, text), file=sys.stderr)
 if not merge.review_approved(body):
     print("strand: NOTE the merge refuses until the review says yes: %s"
           % merge.review_problem(body), file=sys.stderr)
@@ -1443,6 +1493,11 @@ if not merge.outsourced_findings_ok(body):
     sys.exit("strand: %s: the line `Outsourced findings:` is neither `Outsourced findings: none` "
              "nor `Outsourced findings: #<n> (owner-ruling <reference>)` -- the merge point "
              "refuses it (no_outsourced_findings)" % report)
+
+if form or refs:
+    sys.exit("strand: the merge would refuse this report (%d gap(s) above) or it names what "
+             "is not there (%d above) -- fix the report and the strand file, then report"
+             % (len(form), len(refs)))
 
 missing = [f for f in FIELDS
            if not head[f].strip() or head[f].strip() in ('""', "[]")]
@@ -1525,14 +1580,33 @@ cmd_merge() {
     # the strand" (wave validation 2, strand v2-p1078). The same function
     # names it here; the main tree is no strand tree (as for `report`), so
     # there the merge still asks for `--strand`/`--batch`.
-    local arg named=0 name top
+    # D82 zug (#1684): a bare name (`merge <S>`, a request into the train's
+    # queue) and `--queue`/`--train` name what they mean; a value of an option is no
+    # name. A bare `merge` in the strand tree files the branch's strand as a request;
+    # only the direct steps (`--check`, `--dequeue`, `--release`, `--wait`,
+    # `--no-pre`) still take it as `--strand` -- the synchronous way until Takt 2.
+    local arg named=0 direct=0 name top prev=""
     for arg in "$@"; do
-        case "$arg" in --strand|--strand=*|--batch|--batch=*|-h|--help) named=1 ;; esac
+        case "$arg" in
+            --strand|--strand=*|--batch|--batch=*|--queue|--train|-h|--help) named=1 ;;
+            --check|--dequeue|--release|--release=*|--release-gate-follows|--wait|--no-pre)
+                direct=1 ;;
+            -*) ;;
+            *) case "$prev" in
+                   --wave|--repo|--host|--reason|--release|--intro|--db) ;;
+                   *) named=1 ;;
+               esac ;;
+        esac
+        prev=$arg
     done
     if [ "$named" = 0 ] && top=$(git rev-parse --show-toplevel 2>/dev/null) \
             && [ "$top" != "$(main_root 2>/dev/null)" ] \
             && name=$(strand_of_branch 2>/dev/null); then
-        set -- --strand "$name" "$@"
+        if [ "$direct" = 1 ]; then
+            set -- --strand "$name" "$@"
+        else
+            set -- "$name" "$@"
+        fi
     fi
     "${KIT_PY[@]}" "$(kit_dir)/pipeline.py" merge "$@"
 }

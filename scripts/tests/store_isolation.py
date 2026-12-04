@@ -44,7 +44,11 @@ OUTBOUND_ENVS = ("MECLAW_PIPELINE_METRICS_URL", "MECLAW_GRAFANA_URL", "GRAFANA_A
 LOCK_ENV = "MECLAW_GATE_LOCK"
 # MECLAW_WORKTREE_ROOT (GH #1290): a host-wide setting that changes where `new` puts a
 # worktree and how a tree is keyed; a case sets it itself where it tests it.
-OUTER_RUN_ENVS = ("MECLAW_CARGO_LOCK_HELD", "MECLAW_STAGE_LOCK", "MECLAW_WORKTREE_ROOT")
+# The variables merge.run_gate hands its gate (d82 closefix, #1712): a kit-only merge
+# gate runs locally, its gate-selftest inherited them and planned the outer wave.
+OUTER_RUN_ENVS = ("MECLAW_CARGO_LOCK_HELD", "MECLAW_STAGE_LOCK", "MECLAW_WORKTREE_ROOT",
+                  "MECLAW_SATELLITE_FULL", "MECLAW_GATE_WAVE", "MECLAW_GATE_CACHE_FROM",
+                  "MECLAW_GATE_STRAND_RUN", "MECLAW_GATE_MODE", "MECLAW_GATE_TRAIN")
 DEFAULT_STORE = pathlib.Path.home() / ".local/state/meclaw/pipeline/pipeline.db"
 # The system directories a test's minimal PATH keeps (`trapped_path()`).
 MINIMAL_PATH = os.pathsep.join(("/usr/bin", "/bin"))
@@ -128,7 +132,9 @@ def trapped_path(path=MINIMAL_PATH):
 # else as loudly as the guard does. A test that plays the state of a run's
 # scope (`is-active pipe-run-*.scope`, the probe after a failed fetch) writes
 # that state into `is-active` next to this fake; without the file the probe
-# is refused like every other verb and finds no answer.
+# is refused like every other verb and finds no answer. A `stop` of a run's
+# scope (#1710, the gate's way out) ends a live one: `is-active` then says
+# inactive; a scope not active is not loaded (exit 5, as systemd says).
 LANE_SYSTEMCTL = """#!/bin/sh
 echo "$*" >> "$(dirname "$0")/systemctl.calls"
 [ "$1 $2" = "--user list-units" ] && exit 0
@@ -138,6 +144,13 @@ if [ "$1 $2" = "--user is-active" ] && [ -f "$(dirname "$0")/is-active" ]; then
   echo "$state"
   [ "$state" = active ] && exit 0
   exit 3
+fi
+if [ "$1 $2" = "--user stop" ]; then
+  case "$3" in pipe-run-*.scope) ;; *) echo "lane fake systemctl: refused (argv: $*)" >&2; exit 97 ;; esac
+  state=; [ -f "$(dirname "$0")/is-active" ] && read -r state < "$(dirname "$0")/is-active"
+  if [ "$state" != active ]; then echo "Failed to stop $3: Unit $3 not loaded." >&2; exit 5; fi
+  echo inactive > "$(dirname "$0")/is-active"
+  exit 0
 fi
 echo "lane fake systemctl: refused (argv: $*)" >&2
 exit 97

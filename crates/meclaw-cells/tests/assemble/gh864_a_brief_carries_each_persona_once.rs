@@ -99,7 +99,8 @@ fn store_reply(asked: &Value, rows: Value) -> Value {
     })
 }
 
-/// One entity, trust `known`, everything released to everyone.
+/// One entity with its name entries, trust `known`, everything released to
+/// everyone.
 struct Store {
     entity: Value,
 }
@@ -119,6 +120,7 @@ impl Store {
                 }
                 json!([row])
             }
+            ("select", "entries") => Value::Array(names()),
             ("select", "trust") => {
                 json!([{"level": "known", "decided_at": "2026-09-25T00:00:00.000000Z"}])
             }
@@ -131,21 +133,30 @@ impl Store {
     }
 }
 
+/// The subject's name entries, said in front of everybody.
+fn names() -> Vec<Value> {
+    [("en-1", "first", "Jonas"), ("en-2", "last", "Berg")]
+        .iter()
+        .map(|(id, part, text)| {
+            json!({"id": id, "entity_ref": SUBJECT, "class": "name",
+                   "value": json!({"part": part, "text": text}).to_string(),
+                   "origin": "said", "status": "valid",
+                   "audience_set": json!(["*"]).to_string(),
+                   "release": "companion", "purpose": "[]", "supersedes": "",
+                   "superseded_by": "", "valid_from": "", "valid_until": "",
+                   "expires_at": "", "recorded_at": "2026-09-25T00:00:00Z"})
+        })
+        .collect()
+}
+
 fn entity(persona: &str, brain: Option<Value>) -> Value {
-    let aieos = json!({
-        "identity": {"names": {"first": "Jonas", "last": "Berg"}},
-        "interests": {"hobbies": ["choir", "gardening", "chess"],
-                      "topics": ["local history", "trains"]},
-        "psychology": {"values": ["loyalty", "curiosity"]},
-        "linguistics": {"text_style": {"formality": "casual", "emoji": "rare"}}
-    });
     let mut mx = json!({"peer": {"name": "colA", "url": "https://colony-a.example/peer"},
                         "channel_personas": {CHANNEL: persona}});
     if let Some(b) = brain {
         mx["brain"] = b;
     }
     json!({"entity_id": SUBJECT, "kind": "person", "display_name": "Jonas Berg",
-           "status": "active", "aieos": aieos.to_string(), "mx": mx.to_string()})
+           "status": "active", "mx": mx.to_string()})
 }
 
 /// One brief, run to its answer.

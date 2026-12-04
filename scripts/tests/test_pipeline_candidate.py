@@ -83,6 +83,9 @@ class FakeLanes:
         self.last[lane.name] = data
         return {"sha256": sha(data), "cargo": "cargo 1.95.0", "version": "meclaw 9.9.9"}
 
+    def load_lanes(self, path=None):
+        return candidate.lane_mod.load_lanes(path)
+
     def push_candidate(self, lane, path):
         self.pushes.append((lane.name, os.path.basename(path)))
 
@@ -516,6 +519,108 @@ class ReuseCase(CandidateCase):
             (self.bin_dir / ("meclaw-%s.origin.json" % new[:12])).read_text()
             if (self.bin_dir / ("meclaw-%s.origin.json" % new[:12])).exists() else "{}"))
         self.assertEqual([], fake.pushes)
+
+
+class PoolCase(CandidateCase):
+    """d82 platte (#1683, OR-W3-7/-40, OR-W3-107): a candidate lies on only the
+    lane that built it, and its default lanes were the host file's, not the
+    armed pool's -- build03, outside the pool, was planned and the run ended
+    in exit 3. A built or reused candidate goes to every lane of the pool, a
+    lane outside the pool is skipped, and the receipt adds lanes to the ones
+    an earlier run of the rev named instead of replacing them."""
+
+    def arm(self, *lanes):
+        code, out, err = schedule.run_lanes(["init", "--force", "--lanes", ",".join(lanes)],
+                                            env=self.env, cwd=str(self.repo))
+        self.assertEqual(0, code, out + err)
+
+    def test_a_candidate_lands_on_every_pool_lane(self):
+        r12 = self.rev[:12]
+        fake = FakeLanes()
+        code, out = self.candidate(fake, lanes=("build01",))
+        self.assertEqual(0, code, out)
+        self.assertEqual([("build01", False)], fake.calls)
+        # built on one lane, pushed to the other three of the pool
+        self.assertEqual(sorted((ln, "meclaw-%s" % r12) for ln in LANES if ln != "build01"),
+                         sorted(fake.pushes))
+        for ln in ("build02", "build03", "build04"):
+            self.assertRegex(out, r"(?m)^CANDIDATE %s %s %s pushed$" % (r12, ln, sha(BINARY)))
+        rec = self.receipt()
+        self.assertEqual("EQUAL", rec["verdict"])
+        self.assertEqual(list(LANES), rec["lanes"])
+        self.assertEqual(["build02", "build03", "build04"], rec["pushed"])
+        # the receipt adds lanes: a later run of the rev on a pool that has
+        # changed keeps the lanes the earlier run put the candidate on
+        self.arm("build01", "build02")
+        self.receipts.mkdir(parents=True, exist_ok=True)
+        (self.receipts / ("candidate-%s.json" % r12)).write_text(json.dumps(
+            dict(rec, lanes=["build03", "build04"])) + "\n")
+        fake = FakeLanes()
+        code, out = self.candidate(fake, lanes=("build01", "build02"))
+        self.assertEqual(0, code, out)
+        self.assertEqual([], fake.pushes)
+        self.assertEqual(["build03", "build04", "build01", "build02"], self.receipt()["lanes"])
+
+    def test_a_failed_push_keeps_the_equal_receipt_and_its_lanes(self):
+        # D82 close (#1712, lease review B M5): one dead pool lane turned a proven
+        # EQUAL candidate into "aborted" and replaced the earlier EQUAL receipt
+        # with its lanes -- the next run built on every lane again
+        r12 = self.rev[:12]
+        self.receipts.mkdir(parents=True, exist_ok=True)
+        (self.receipts / ("candidate-%s.json" % r12)).write_text(json.dumps(
+            {"verdict": "EQUAL", "lanes": ["build04"]}) + "\n")
+        fake = FakeLanes()
+
+        def push(lane, path):
+            if lane.name == "build03":
+                raise candidate.lane_mod.LaneError(2, "build03 is down")
+            fake.pushes.append((lane.name, os.path.basename(path)))
+        fake.push_candidate = push
+        code, out = self.candidate(fake, lanes=("build01",))
+        self.assertEqual(candidate.EXIT_ABORTED, code, out)
+        rec = self.receipt()
+        self.assertEqual("EQUAL", rec["verdict"], rec)
+        self.assertEqual({"build03": "build03 is down"},
+                         {k: v.split(": ", 1)[-1] for k, v in rec["push_failed"].items()})
+        self.assertEqual(["build04", "build01", "build02"], rec["lanes"])
+        self.assertIn(("build04", "meclaw-%s" % r12), fake.pushes)
+
+    def test_a_reused_candidate_lands_on_every_pool_lane(self):
+        ReuseCase.old_candidate(self)
+        new = ReuseCase.commit(self, "docs/x.md")
+        fake = FakeLanes()
+        code, out = self.candidate(fake, lanes=("build02",), rev=new)
+        self.assertEqual(0, code, out)
+        self.assertEqual([], fake.calls)
+        self.assertEqual(sorted((ln, "meclaw-%s" % new[:12]) for ln in LANES), sorted(fake.pushes))
+        with open(self.receipts / ("candidate-%s.json" % new[:12]), encoding="utf-8") as fh:
+            rec = json.load(fh)
+        self.assertEqual(("REUSED", ["build02", "build01", "build03", "build04"]),
+                         (rec["verdict"], rec["lanes"]))
+
+    def test_a_candidate_skips_a_lane_outside_the_pool(self):
+        r12 = self.rev[:12]
+        self.arm("build01", "build02", "build04")
+        # the host file's class=lane lanes are the default -- build03 among them
+        pathlib.Path(self.env["MECLAW_LANES_FILE"]).write_text("".join(
+            "%s builder@%s.example.invalid class=lane\n" % (n, n) for n in LANES))
+        for lanes in ((), LANES):
+            fake = FakeLanes()
+            code, out = self.candidate(fake, lanes=lanes)
+            self.assertEqual(0, code, out)
+            self.assertEqual(["build01", "build02", "build04"], sorted(ln for ln, _ in fake.calls))
+            self.assertEqual([], fake.pushes)
+            self.assertIn("EQUAL 3/3", out)
+            rec = self.receipt()
+            self.assertEqual(["build01", "build02", "build04"], rec["lanes"])
+            self.assertNotIn("build03", rec["builds"])
+            self.assertEqual([], self.held())
+        self.assertRegex(out, r"(?m)^CANDIDATE %s skip build03 -- not in the lane pool" % r12)
+        # a run that names only lanes outside the pool builds nowhere
+        fake = FakeLanes()
+        code, out = self.candidate(fake, lanes=("build03",))
+        self.assertEqual(2, code, out)
+        self.assertEqual([], fake.calls)
 
 
 # A fixed instant: the age of a candidate is data, never the machine's clock (TV-K1).

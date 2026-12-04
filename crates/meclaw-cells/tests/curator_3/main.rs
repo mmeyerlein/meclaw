@@ -63,6 +63,7 @@ pub mod gh_d38_k5_a_window_over_the_price_step_rebuilds_sooner;
 pub mod gh_d38_k5_the_rebuild_counts_the_cache_write;
 pub mod gh_d38_k6_a_token_budget_keeps_the_youngest_rounds_raw;
 pub mod gh_d38_k6_keep_recent_stays_the_floor;
+pub mod gh_d38_k6_null_budget_is_byte_identical;
 #[path = "../gh927/harness.rs"]
 pub mod harness;
 #[path = "../support/history_judge.rs"]

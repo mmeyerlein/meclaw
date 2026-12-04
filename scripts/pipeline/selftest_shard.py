@@ -45,7 +45,10 @@ DISTRIBUTION
 Deterministic, every module exactly once. With a duration table
 (`selftest_durations.json` next to this file, `{module: seconds}`): longest
 first onto the least loaded shard (ties: the lower shard); a module the table
-does not know weighs the table's median. Without a table: round-robin over
+does not know weighs the table's median (a middle weight, never a red run) and
+is named on a `SELFTEST-NOTE` line before the plan (d82 selftest #1689); the
+table is renewed from the receipts (`scripts/pipeline.py selftest durations`),
+never by hand. Without a table: round-robin over
 the sorted module names. With a table, a module heavier than the ideal shard
 (sum / shards) is split into its TestCase classes first (class mode, #1160,
 `plan_units`), each class one unit; a class heavier than the ideal shard runs
@@ -345,6 +348,81 @@ def durations_main(args):
     else:
         print(json.dumps(table, indent=1, sort_keys=True))
     return 0
+
+
+def unknown_units(units, durations):
+    """The units the table knows neither by themselves nor by a dotted prefix (a
+    test id under a known module or class is known), sorted; [] without a table."""
+    if not durations:
+        return []
+    out = []
+    for u in sorted(set(units)):
+        parts = u.split(".")
+        if not any(".".join(parts[:i]) in durations for i in range(len(parts), 0, -1)):
+            out.append(u)
+    return out
+
+
+def unknown_note(units, durations):
+    """The `SELFTEST-NOTE` line of the units the table does not know ('' when it
+    knows all): each weighs the median, the run stays as it is (d82 selftest #1689)."""
+    unknown = unknown_units(units, durations)
+    if not unknown:
+        return ""
+    known = sorted(durations[m] for m in set(units) if m in durations)  # as `distribute`
+    median = known[len(known) // 2] if known else 1.0
+    return ("SELFTEST-NOTE %d unit(s) unknown to the duration table weigh the median "
+            "%.1fs: %s -- renew the table from the receipts: scripts/pipeline.py "
+            "selftest durations" % (len(unknown), median, " ".join(unknown)))
+
+
+def renew_from_receipts(root, into=None, write=None):
+    """`pipeline.py selftest durations`: the table measured by the newest archived
+    run under `root` (`<root>/<run>/logs/gate-selftest.log`, a GREEN measured
+    run; red or unmeasured runs are passed over), merged into `into` (default the
+    committed table) and written to `write` (default `into`). Exit 0 written,
+    1 no measured run, 2 no archive root."""
+    if not root or not os.path.isdir(root):
+        print("selftest durations: no archive root %r -- name it with --receipts or "
+              "MECLAW_GATE_ARCHIVE" % (root,), file=sys.stderr)
+        return 2
+    into = into or DURATIONS
+    runs = sorted((n for n in os.listdir(root)
+                   if n != "latest" and os.path.isdir(os.path.join(root, n))), reverse=True)
+    for name in runs:
+        log = os.path.join(root, name, "logs", "gate-selftest.log")
+        if not os.path.isfile(log):
+            continue
+        measured = measured_table(log)
+        if measured is None:
+            continue
+        table = merge_table(load_durations(into), measured)
+        out = write or into
+        write_table(out, table)
+        print("SELFTEST-DURATIONS entries=%d from %s -> %s" % (len(table), name, out))
+        return 0
+    print("selftest durations: no green measured gate-selftest under %s -- nothing written"
+          % root, file=sys.stderr)
+    return 1
+
+
+def register(sub):
+    """`selftest durations` (d82 selftest #1689): the duration table of gate-selftest
+    renewed from the receipts, never by hand (`selftest_shard.renew_from_receipts`)."""
+    sp = sub.add_parser("selftest", help="gate-selftest tools")
+    ssub = sp.add_subparsers(dest="selftest_cmd", required=True)
+    d = ssub.add_parser("durations", help="renew the duration table from the newest "
+                                          "green measured gate-selftest in the archive")
+    d.add_argument("--receipts", default=None,
+                   help="the gate archive root (default MECLAW_GATE_ARCHIVE)")
+    d.add_argument("--into", default=None, help="the table merged into (default the committed one)")
+    d.add_argument("--write", default=None, help="where it goes (default --into)")
+    d.set_defaults(func=_cmd_selftest_durations)
+
+
+def _cmd_selftest_durations(args):
+    root = args.receipts or os.environ.get("MECLAW_GATE_ARCHIVE")
+    return renew_from_receipts(root, args.into, args.write)
 
 
 def distribute(modules, shards, durations=None):
@@ -840,6 +918,9 @@ def main(argv):
     # that writes the repository config is the suite's write (re-check tb-s2
     # h2 M-N1).
     snap = gitenv.snapshot(root)
+    note = unknown_note(modules, durations)
+    if note:   # a module the table does not know weighs the median, never red
+        print(note, flush=True)
     split = part[1] * plan.SELFTEST_SHARDS_DEFAULT if part else n
     if len(modules) == len(ut_args):
         units, weights, ntests = plan_units(modules, split, durations, root)

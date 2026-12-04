@@ -24,8 +24,27 @@ rustflags = ["--cfg", "tokio_unstable", "-C", "target-cpu=x86-64-v2"]
 # Anyone who needs full debuginfo for a debugger session overrides the file per
 # invocation: `CARGO_PROFILE_DEV_DEBUG=2 cargo test ...` (environment beats
 # every config file).
+#
+# Optimised tests (GH #1693): foreign crates build at opt-level 2, the
+# workspace at opt-level 1. Measured 2026-12-02 on a 12-vCPU lane, the same
+# diff for every variant: the build after a one-line change in meclaw-cells
+# plus the full test station went from 1864 s to 1018 s (-45 %; the sum of
+# test seconds 16 943 s -> 10 441 s, -38 %); foreign crates alone at
+# opt-level 2 gave -36 %. The price is the cold build: 989 s instead of
+# 418-450 s. The first run on each lane (and locally, and in CI) after this
+# profile, or after a target was evicted, therefore builds cold, about nine
+# minutes longer than before; every run after it is warm. Changing these lines
+# is a new measurement (scripts/tests/test_test_profile.py locks them).
 [profile.dev]
 debug = 0
+opt-level = 1
 
 [profile.test]
 debug = 0
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.test.package."*"]
+opt-level = 2

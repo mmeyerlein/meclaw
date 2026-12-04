@@ -1598,16 +1598,19 @@ def exec_stream(lane, dispatch, stderr=None, pipeline=None):
     return proc
 
 
-def abort(lane, tree, run, ws=None):
+def abort(lane, tree, run, ws=None, pipeline=None, timeout=60):
     """`pipeline.py exec --abort <run> [--ws <ws>]` on the lane: the executor
     of `run` aborts like a watcher and ends its stream with `pass_ended
     ABORTED` (GR-iii). Returns the exit: 0 = signalled, 1 = no such executor,
-    255 = the host did not answer."""
+    255 = the host did not answer. `pipeline` names the starter the run was
+    started with (`exec_stream`): a satellite's tree has none (#1710);
+    `timeout` bounds the call (rule 12 A)."""
     _check_name(run, "run")
-    inner = python_argv(tree + "/scripts/pipeline.py", "exec", "--abort", run) + (["--ws", ws] if ws else [])
+    inner = python_argv(pipeline or tree + "/scripts/pipeline.py", "exec", "--abort", run) + (
+        ["--ws", ws] if ws else [])
     try:
         res = subprocess.run(_remote_argv(lane, " ".join(q(w) for w in inner)), stdin=subprocess.DEVNULL,
-                             capture_output=True, timeout=60)
+                             capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise LaneError(2, "could not abort %s on %s (%s)" % (run, lane.name, exc))
     return res.returncode
@@ -1631,6 +1634,30 @@ def unit_state(lane, run, timeout=30):
         return None
     words = res.stdout.decode(errors="replace").split()
     return words[0] if words else None
+
+
+# `systemctl stop` of a unit systemd does not know (the scope already ended)
+UNIT_NOT_LOADED = 5
+
+
+def stop_unit(lane, run, timeout=45):
+    """`systemctl --user stop pipe-<run>.scope` on the lane (#1710): every
+    process of the run gets SIGTERM -- the executor aborts like on a foreign
+    stop -- and the call returns once the scope is gone (systemd's own stop
+    timeout ends in SIGKILL). The exit -- 0 also for a scope that was already
+    gone (`UNIT_NOT_LOADED`) -- or None when the lane did not answer (ssh 255,
+    a timeout): the caller's probe then decides, fail-closed. `timeout`
+    (rule 12 A) covers the executor's stop grace (`executor.STOP_GRACE_S`)."""
+    _check_name(run, "run")
+    script = "systemctl --user stop " + shlex.quote("pipe-%s.scope" % run)
+    try:
+        res = subprocess.run(_remote_argv(lane, script), stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if lane.transport != "local" and res.returncode == 255:
+        return None
+    return 0 if res.returncode == UNIT_NOT_LOADED else res.returncode
 
 
 # The probe marks itself: its own shell (and the subshells it forks) carry the

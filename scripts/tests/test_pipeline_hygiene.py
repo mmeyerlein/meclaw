@@ -24,6 +24,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -1552,6 +1553,164 @@ class TestGenerations(HygieneTestBase):
         self.assertTrue(os.path.exists(stray))
 
 
+LOCK_HOLDER = """
+import fcntl, sys
+fh = open(sys.argv[1], "r+")
+fcntl.flock(fh, fcntl.LOCK_EX)  # rustc's session lock is a flock on Linux
+print("locked", flush=True)
+sys.stdin.read()
+"""
+
+
+class TestIncrementalSessions(HygieneTestBase):
+    """d82 platte (#1683, OR-W3-7/-40): rustc keeps one session directory per
+    compile under `debug/incremental/<crate>-<hash>/`; nobody removed the old
+    ones and the aux targets of clippy and crate-isolation were never swept --
+    build01 grew about 20 G an hour until the reserve stopped the gate."""
+
+    def _session(self, target, crate, ts, tail, lock=True, size=1000):
+        inc = os.path.join(target, "debug", "incremental", crate)
+        d = os.path.join(inc, "s-%s-r%s-%s" % (ts, ts, tail))
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "query-cache.bin"), "wb") as fh:
+            fh.write(b"x" * size)
+        paths = [d]
+        if lock:
+            lk = os.path.join(inc, "s-%s-r%s.lock" % (ts, ts))
+            with open(lk, "w"):
+                pass
+            paths.append(lk)
+        return paths
+
+    def _hold(self, path):
+        p = subprocess.Popen([sys.executable, "-I", "-c", LOCK_HOLDER, path],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.stdin.close)
+        self.assertEqual(p.stdout.readline().strip(), "locked")
+
+    def test_only_the_newest_incremental_session_stays(self):
+        target = os.path.join(self.root, "target")
+        crate = "meclaw_colony-0abc123xyz9q"
+        old = self._session(target, crate, "a1", "svh1")
+        held = self._session(target, crate, "a2", "svh2")
+        working = self._session(target, crate, "a3", "working")
+        newest = self._session(target, crate, "a4", "svh4")
+        single = self._session(target, "meclaw_core-1zz", "a0", "svh0")
+        self._hold(held[1])
+        # A gate start with room to spare prunes all the same: not at the reserve.
+        data = hygiene.check(self.ctx, reserve_g=60, expected_g=35)
+        self.assertEqual(data["verdict"], "collected")
+        for p in old:
+            self.assertFalse(os.path.exists(p), p)
+        # Kept: the newest finalized session, one a compile still holds, one in work.
+        for p in held + working + newest + single:
+            self.assertTrue(os.path.exists(p), p)
+        ch = [e["data"] for e in self.events("workspace_changed")]
+        self.assertEqual([(c["path"], c["sessions"]) for c in ch], [(target, 1)])
+        # The watchdog sweeps during the run as well (a session finalized meanwhile).
+        newer = self._session(target, crate, "a5", "svh5")
+        w = hygiene.Watcher(self.ctx, "run-777777777777", "pipe-run-777777777777.scope")
+        w.tick()
+        for p in newest:
+            self.assertFalse(os.path.exists(p), p)
+        for p in newer + held + working:
+            self.assertTrue(os.path.exists(p), p)
+
+    def test_hygiene_prunes_aux_targets(self):
+        aux = [os.path.join(self.root, "aux", n) for n in ("clippy", "iso")]
+        for t in aux:
+            self._session(t, "meclaw_core-1zz", "b1", "svh1")
+            self._session(t, "meclaw_core-1zz", "b2", "svh2")
+        data = hygiene.check(self.ctx, reserve_g=60, expected_g=35)
+        self.assertEqual(data["verdict"], "collected")
+        for t in aux:
+            inc = os.path.join(t, "debug", "incremental", "meclaw_core-1zz")
+            self.assertEqual(sorted(os.listdir(inc)), ["s-b2-rb2-svh2", "s-b2-rb2.lock"])
+        # The generations sweep at the reserve knows them too.
+        gen = TestGenerations._unit
+        old = gen(self, aux[0], "foo", "1111111111111111", 3000, kind="test")
+        new = gen(self, aux[0], "foo", "2222222222222222", 1000, kind="test")
+        res = hygiene.generations(self.ctx)
+        self.assertIn(aux[0], [r["target"] for r in res])
+        self.assertFalse(any(os.path.exists(p) for p in old))
+        self.assertTrue(all(os.path.exists(p) for p in new))
+
+
+class TestGuardOrder(HygieneTestBase):
+    """d82 platte (#1683, OR-W3-7/-40): 9 of 46 core runs built cold (300 to 400 s
+    more), mostly right after a soul2me run -- the guard cleared the run's own warm
+    target while the trees of the runs without cargo (the guests' worktrees and the
+    labs run in them) stayed. They go first; the own target only when room is short
+    even then, and that is said (leser-kaltbau section 1)."""
+
+    def guest(self, rel, g, held=False):
+        p = os.path.join(self.root, "wt", rel)
+        self.disk.add(p, g)
+        with open(os.path.join(p, ".git"), "w") as fh:  # a worktree's gitfile
+            fh.write("gitdir: ../../meclaw.git/worktrees/x\n")
+        if held:
+            fd = os.open(p + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.addCleanup(os.close, fd)
+        return p
+
+    def check(self, tgt):
+        argv = ["check", "--root", self.root, "--reserve-g", "60", "--expected-g", "35",
+                "--own-tree", os.path.join(self.root, "tree"), "--own-target", tgt,
+                "--own-last", "35"]
+        return hygiene.main(argv, ctx=self.ctx)
+
+    def test_guest_leftovers_fall_before_the_own_target(self):
+        tgt = self.make_target("target", 40, 100)
+        s2m = self.guest("s2m-strand", 20)
+        nested = self.guest("d82/orga", 10)             # a strand name with a slash
+        busy = self.guest("d82/busy", 5, held=True)     # a pass runs in it
+        self.disk.cap_g = 160.0                         # free 85 < 60 + 35; the guests give 30
+        self.assertEqual(0, self.check(tgt))
+        self.assertTrue(os.path.exists(tgt), "the own warm target stays")
+        self.assertFalse(os.path.exists(s2m))
+        self.assertFalse(os.path.exists(nested))
+        self.assertTrue(os.path.exists(busy), "never a tree whose lock is held")
+        gone = [(c["path"], c.get("why")) for c in
+                (e["data"] for e in self.events("workspace_changed")) if c["kind"] == "tree"]
+        self.assertEqual(sorted(gone), sorted([(s2m, "guest"), (nested, "guest")]))
+        self.assertNotIn("own-target-evicted", self.err.getvalue() + self.out.getvalue())
+        # Short even after the guests: then, and only then, the own target goes.
+        self.guest("s2m-strand", 5)
+        self.disk.cap_g = 60 + 35 + 40 + 5 + 5 - 10     # free 85 again; guest 5 is not enough
+        self.assertEqual(0, self.check(tgt))
+        self.assertFalse(os.path.exists(tgt))
+        self.assertIn("own-target-evicted", self.err.getvalue() + self.out.getvalue())
+
+    def test_a_guest_tree_stays_locked_over_its_removal(self):
+        """Review B I1: the guard probed `<tree>.lock` and let it go before the
+        walk and the rmtree; a pass taking `lane.hold` in between lost its tree
+        under a held lock. A pass asking during the removal must get busy."""
+        tgt = self.make_target("target", 40, 100)
+        s2m = self.guest("s2m-strand", 20)
+        self.disk.cap_g = 145.0                         # free 85 < 60 + 35; the guest gives 20
+        seen = []
+        real_remove = hygiene._remove
+
+        def remove(ctx, path):
+            if path == s2m:  # a pass reaches for the tree right now
+                fd = os.open(s2m + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    seen.append("pass-holds")
+                    self.addCleanup(os.close, fd)
+                except OSError:
+                    seen.append("pass-busy")
+                    os.close(fd)
+            return real_remove(ctx, path)
+
+        with mock.patch.object(hygiene, "_remove", remove):
+            self.assertEqual(0, self.check(tgt))
+        self.assertEqual(seen, ["pass-busy"], "the guard holds the tree's lock while it removes")
+        self.assertFalse(os.path.exists(s2m))
+
+
 class TestCli(HygieneTestBase):
 
     def test_register_adds_hygiene_command(self):
@@ -1872,6 +2031,50 @@ class TestEvictRankAndWtPrune(HygieneTestBase):
         closed = hygiene.wt_prune(self.ctx, done=["open", "leased"], keep=["leased"])
         self.assertEqual(["open"], [r["name"] for r in closed])
         self.assertEqual([], hygiene.wt_prune(self.ctx, done=["open"]), "the second run removes nothing")
+
+    def test_wt_prune_locks_only_a_tree_that_goes(self):
+        # D82 close (#1712, lease delta N1): the lock was taken for every tree,
+        # also one that stays -- over two git calls; a gate's `lane.hold`
+        # (flock -n) meeting it then ended ABORTED
+        self.make_bare()
+        for name in ("merged", "open"):
+            os.makedirs(os.path.join(self.root, "wt", name))
+        taken = []
+        real = hygiene._take_lock
+        with mock.patch.object(hygiene, "_take_lock",
+                               side_effect=lambda p: taken.append(p) or real(p)):
+            done = hygiene.wt_prune(self.ctx, keep=("leased",))
+        self.assertEqual(["merged"], [r["name"] for r in done])
+        self.assertEqual([os.path.join(self.root, "wt", "merged") + ".lock"], taken)
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "wt", "open")))
+
+    def test_wt_prune_holds_the_tree_lock_over_its_removal(self):
+        """Same gap as review B I1 in wt_prune: `<tree>.lock` was probed and let
+        go before the walk and the rmtree, so a pass taking `lane.hold` in between
+        lost its tree under a held lock. A pass asking during the removal gets busy."""
+        self.make_bare()
+        merged = os.path.join(self.root, "wt", "merged")
+        os.makedirs(merged)
+        seen = []
+        real_remove = hygiene._remove
+
+        def remove(ctx, path):
+            if path == merged:  # a pass reaches for the tree right now
+                fd = os.open(merged + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    seen.append("pass-holds")
+                    self.addCleanup(os.close, fd)
+                except OSError:
+                    seen.append("pass-busy")
+                    os.close(fd)
+            return real_remove(ctx, path)
+
+        with mock.patch.object(hygiene, "_remove", remove):
+            done = hygiene.wt_prune(self.ctx)
+        self.assertIn("merged", [r["name"] for r in done])
+        self.assertEqual(seen, ["pass-busy"], "wt_prune holds the tree's lock while it removes")
+        self.assertFalse(os.path.exists(merged))
 
     def test_wt_prune_keeps_a_strand_at_the_master_tip(self):
         """A lane ref at master's own commit has nothing of its own: a fresh strand,

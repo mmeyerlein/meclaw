@@ -1,4 +1,4 @@
-# `org@2.2.34`
+# `org@2.3.0`
 
 The namespace, and nothing else.
 
@@ -62,8 +62,8 @@ Each lane's `because` says the same thing in the hive's own words: **the level i
 boundary and a namespace, not a participant.** It reads nothing, decides nothing and
 holds nothing, and it translates nothing -- hop and context cross untouched.
 
-The internal graph is twenty-seven edges and nothing else: **ten doors** `.` into
-`./members`, one per accepted lane, and **seventeen exits** `./members` back out to `.`, one
+The internal graph is thirty edges and nothing else: **ten doors** `.` into
+`./members`, one per accepted lane, and **twenty exits** `./members` back out to `.`, one
 per emitted lane. The pair that arrived with GH #425, the three with GH #447, `pack_ack`
 with GH #458 (gone again since GH #877), `in_import` with GH #467, `bundle` with GH #533 and
 `in_stats`/`stats` with GH #926 add no cell
@@ -183,7 +183,7 @@ the first second.
 
 Two mutations, in this order.
 
-1. **The organisation.** One `add_nodes` with the template `org@2.2.34`, plus the transit
+1. **The organisation.** One `add_nodes` with the template `org@2.3.0`, plus the transit
    edges -- one per accepted lane onto the org's own path, and one per emitted lane
    back out to whoever asked. Nothing is registered as a cell: both directories become
    hive scopes, and a hive is a scope marker, not an actor. The inbound edges carry

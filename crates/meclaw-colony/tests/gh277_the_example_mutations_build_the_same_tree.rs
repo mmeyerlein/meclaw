@@ -551,7 +551,14 @@ const TEMPLATE_REFERENCES_IN_THE_FIVE: usize = 12;
 /// Moved 113 -> 116 with w3 wandtraeger (GH #1659, the wall travels): every
 /// curator gained the cell `porter` (3 x 1: the curators of both `talky`s
 /// and of `cogny`). Measured in the strand's run (116 against 113).
-const TEMPLATE_BORN_ROWS: usize = 116;
+///
+/// Moved 116 -> 112 with w4 schirmrichter (#1719, the screen judge is gone):
+/// every `talky` lost `screen_judge` and `screen_model` (2 x 2). Measured by
+/// `print_the_measurement` in the strand (112).
+/// Moved 112 -> 110 on the pruef stack with w4 zweitrichter (GH #1718, the
+/// second judge is taken out): every `talky` loses `second_judge` (2 x 1).
+/// Measured by `print_the_measurement` on the stack (110).
+const TEMPLATE_BORN_ROWS: usize = 110;
 
 /// Distinct `registry.template` values across those rows. Fewer than the
 /// eleven references above, because three scopes instantiate the same
@@ -1172,7 +1179,16 @@ const REFERENCED_SUB_UNITS: [&str; 5] = [
 /// Moved 963 -> 966 with GH #1673 (review A I2, rest): every `curator`
 /// one edge more, `./policy -> ./policy` on `code_more` (a script goes on in
 /// the next message); 3 x 1: +3. Measured in the strand's run (966).
-const EDGES: usize = 966;
+///
+/// Moved 966 -> 944 with w4 schirmrichter (#1719): every `talky` lost the
+/// eleven edges of its screen judge and model (2 x 11): -22. Measured by
+/// `print_the_measurement` in the strand (944).
+/// Moved 944 -> 924 on the pruef stack with w4 zweitrichter (GH #1718): every
+/// `talky` ten edges fewer (the model and params doors of `./second_judge`,
+/// its three exits, the call and the verdict back, the second `view_ask` and
+/// its view home, the hold `./route -> ./collector`); 2 x 10: -20. Measured by
+/// `print_the_measurement` on the stack (924).
+const EDGES: usize = 924;
 
 /// Cells that were on disk before the first declaration — the three seeds' own
 /// cells (`hard-shell`'s `probe`, `never-forgets`'s `replay`,

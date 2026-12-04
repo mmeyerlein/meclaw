@@ -243,38 +243,13 @@ fn gh_d54g_stamp_route_an_owed_family_stands_on_the_stamp() {
         "and the decide call after it"
     );
 
-    // And through the second judge: out with its call, back with its verdict.
-    let judging = [owing.clone(), vec![("second_judge", json!("second_judge"))]].concat();
-    let first = json!({"path": {"choice": "talk", "p": 0.3}, "families.peer": {"yes": 0.091}});
-    let now = now_ms().to_string();
-    let mut second_view = lane(
-        "in_second_view",
-        json!({"state": "the result", "asked_at": now, "second_at": now,
-               "first": first.to_string(), "owed": "peer"}),
-        json!({"turn_id": "c-1"}),
-        json!([]),
-    );
-    second_view["system"] = json!({});
-    let out = run_cell(ROUTE, &judging, second_view).0;
-    assert_eq!(
-        head_str(on_route(&out, "second_judge"), "owed"),
-        "peer",
-        "the second judge's call carries it"
-    );
-    let second = lane(
-        "in_second",
-        json!({"finish_reason": "stop", "asked_at": now, "second_at": now,
-               "first": first.to_string(), "owed": "peer"}),
-        json!({"turn_id": "c-1"}),
-        json!([{"origin": "assistant", "type": "text",
-                "text": "{\"path\": {\"choice\": \"talk\", \"p\": 0.9}}"}]),
-    );
-    let (fams, _) = stamped(&run_cell(ROUTE, &judging, second).0);
-    assert_eq!(
-        fams,
-        json!(["peer"]),
-        "the second verdict's stamp keeps the duty"
-    );
+    // GH #1718 (was: through the second judge, out with its call and back with
+    // its verdict): a verdict under the set's bar leaves at once -- no second
+    // judge -- and the duty stands on its stamp all the same.
+    let barred = [owing.clone(), vec![("sure", json!({"path": 0.9841}))]].concat();
+    let (fams, why) = stamped(&run_cell(ROUTE, &barred, decision("talk", 0.9, Some("peer"))).0);
+    assert_eq!(fams, json!(["peer"]), "the unsure stamp keeps the duty");
+    assert_eq!(why, "unsure", "under the bar, at once");
 
     // The composite carries the hop key out and back on every leg the moment of
     // the ask (`asked_at`) travels: into the context where the route leaves, back
@@ -315,7 +290,7 @@ fn gh_d54g_stamp_route_an_owed_family_stands_on_the_stamp() {
         }
     }
     assert!(
-        out_legs >= 5 && back_legs >= 5,
+        out_legs >= 3 && back_legs >= 3,
         "check of the setup: legs {out_legs}/{back_legs}"
     );
 }

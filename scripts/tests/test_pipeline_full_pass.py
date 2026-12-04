@@ -602,6 +602,41 @@ REPO_ROOT = SCRIPTS.parent
 _TERM = __import__("re").compile(r"binary(?:_id)?\([^)]*\)|test\(/[^)]*\)")
 
 
+class SatelliteMarkTest(unittest.TestCase):
+    """d82 vollauf (#1688, Entscheid K): a satellite's pass plans full while
+    `full_pass` holds an open mark for its wave (the night's red full pass
+    marks the repository's open waves, OR-d82.rahmen.3) -- as the core's plan
+    does through `full_pass.for_plan`; without a mark and without `--full`
+    it plans as before."""
+
+    def plan(self, mark, flag=False):
+        import types
+        o = types.SimpleNamespace(mode="strand", base=None, slots="", only=None, cache="on",
+                                  full=flag, strand="s", wave="welle-x-2026-09-19")
+        seen = {}
+
+        def build(repo, mode, base, **kw):
+            seen.update(kw)
+            return {"stations": []}
+        with mock.patch.object(gate.satellites, "build_plan", side_effect=build), \
+                mock.patch.object(gate.full_pass, "for_plan", return_value=mark) as fp:
+            self.doc = gate._satellite_plan(o, "/nonexistent/sat")
+        return seen, fp
+
+    def test_an_open_mark_plans_the_satellite_full(self):
+        seen, fp = self.plan({"why": "night full pass red", "since": None, "run": "r1"})
+        self.assertTrue(seen["full"])
+        self.assertEqual("welle-x", fp.call_args[0][1])
+        # the plan says why it runs full (delta review M1)
+        self.assertIn("full pass: the wave's full-pass mark is open (night full pass red)",
+                      self.doc["notes"])
+
+    def test_no_mark_plans_as_before_and_full_by_hand_stays_full(self):
+        self.assertFalse(self.plan(None)[0]["full"])
+        self.assertNotIn("notes", self.doc)
+        self.assertTrue(self.plan({"why": "by hand", "since": None, "run": None}, flag=True)[0]["full"])
+
+
 class ReleaseIsSupersetTest(unittest.TestCase):
     """OR-RT-5: a wave that releases runs ONE full pass, `release`. That holds only
     while `release` plans every station `integration` plans on the same diff, in
@@ -626,8 +661,10 @@ class ReleaseIsSupersetTest(unittest.TestCase):
                 return None
             return "gate-selftest is neither the integration's nor its private-tree part"
         if name == "export-audit":
-            # the dry audit (`--skip-cargo --rev HEAD`) vs the wet one
-            want = [c.replace(" --skip-cargo", "").replace(" --rev HEAD", "") for c in flat_i]
+            # the dry audit (`--skip-cargo --rev HEAD`) vs the wet one: since
+            # D82 #1686 both audit `--rev HEAD`, the difference is exactly
+            # `--skip-cargo`
+            want = [c.replace(" --skip-cargo", "") for c in flat_i]
             return None if want == flat_r else "export-audit is not the wet form"
         if any("all()" in c for c in flat_r) and not any("all()" in c for c in flat_i):
             return None     # the full suite (minus the scenario class) holds a selection

@@ -16,16 +16,17 @@
 //!
 //! The `route` mark of the ledger (`{call, path, way, reason?}`) is the one
 //! place a running colony keeps what the early verdict did. It gains the
-//! stamp's trail -- first verdict, confidence, fallback reason, whether a
-//! second judge sharpened it, that judge's verdict and how long it took --
-//! so the bars can be calibrated from the ledger. Never the person's words.
+//! stamp's trail -- first verdict, confidence, fallback reason -- so the bars
+//! can be calibrated from the ledger. Never the person's words. GH #1718 took
+//! the second judge out of talky, and with it the trail keys `sharpened`,
+//! `second` and `second_ms`: the mark no longer takes them.
 //!
 //! THE NAMES THESE PINS FIX (strand ruling OR-d54g.stamp.1, one block with
 //! `gh_d54g_stamp_route.rs`): the stamp's move reaches the curate seam as
 //! `hop.move`, its trail as `hop.trail` (the JSON text of an object, as
 //! `needs_yes` travels); a `class_notes` key with a move is
-//! `<class>/<move>`; the params of `talky/route` are `sure`, `sharpen`,
-//! `second_judge`, `second_wait_ms` and `moves`.
+//! `<class>/<move>`; the params of `talky/route` are `sure` and `moves`
+//! (GH #1718: `sharpen`, `second_judge`, `second_wait_ms` are gone).
 //!
 //! Runs the shipped curator hive (`support/curator_hive.rs`); no model.
 
@@ -299,8 +300,9 @@ fn gh_d54g_stamp_a_move_never_changes_target_tools_or_way() {
         ));
     }
     // ... and with one it says what the early verdict did, beside the way.
-    let trail = json!({"first": "clarify", "p": 0.97, "fallback": "", "sharpened": true,
-                       "second": "talk", "second_ms": 812});
+    // GH #1718 (was: the trail also carried `sharpened`, `second`,
+    // `second_ms` of a second judge; the route has none any more).
+    let trail = json!({"first": "clarify", "p": 0.97, "fallback": ""});
     let words = "It was a long day, truly.";
     let sharp = curate_stamped(
         &mut h,
@@ -395,6 +397,41 @@ fn gh_d54g_stamp_a_move_never_changes_target_tools_or_way() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// GH #1718: the route has no second judge any more, so the `route` mark takes
+/// only `first`, `p` and `fallback` of the trail. A trail that still carries
+/// the judge's keys `sharpened`, `second` and `second_ms` -- a stamp of a
+/// route from before -- leaves them out of the mark.
+#[test]
+fn gh1718_the_route_mark_takes_no_judge_keys() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::with(&[("policy", "class_notes", notes())]);
+    announce_profile(&mut h, "seat", json!({"notes_share": 0.02, "speaks": true}));
+    let trail = json!({"first": "clarify", "p": 0.97, "fallback": "unsure",
+                       "sharpened": true, "second": "talk", "second_ms": 812});
+    let call = curate_stamped(
+        &mut h,
+        "t1",
+        "It was a long day.",
+        json!({"path": "chat", "trail": trail.to_string()}),
+    );
+    let mark = route_mark(&h, &call);
+    for key in ["first", "p", "fallback"] {
+        assert_eq!(
+            mark[key], trail[key],
+            "the route mark keeps `{key}`: {mark}"
+        );
+    }
+    for key in ["sharpened", "second", "second_ms"] {
+        assert!(
+            mark.get(key).is_none(),
+            "the route mark takes the judge's `{key}`: {mark}"
+        );
+    }
+    close(&mut h, &call);
+}
+
 fn shipped_registry() -> TemplatesRegistry {
     let scanned = scan_templates_dir(&repo("templates")).unwrap_or_default();
     TemplatesRegistry::from_entries(
@@ -425,9 +462,10 @@ fn refused(template: &str, cell: &str, over: Value) -> Option<String> {
         .map(|why| format!("a set's {over} on {template}/{cell} must pass the door: {why:?}"))
 }
 
-/// Contract points 1, 2, 4, 5 and 9: bars, the list of moves, the second
-/// judge and its wait bound are the composition's -- declared by the route
-/// with a neutral default, so a set can turn them.
+/// Contract points 1, 2, 4, 5 and 9: bars and the list of moves are the
+/// composition's -- declared by the route with a neutral default, so a set can
+/// turn them. GH #1718 (was: the second judge and its wait bound as well): the
+/// judge's knobs are gone, and the door refuses a set that still names them.
 #[test]
 fn gh_d54g_stamp_a_set_override_of_the_new_params_passes_the_door() {
     if !shipped() {
@@ -435,13 +473,7 @@ fn gh_d54g_stamp_a_set_override_of_the_new_params_passes_the_door() {
     }
     let mut failures = Vec::new();
     let route = read_json(&repo("templates/talky/route/config.json"));
-    for (name, neutral) in [
-        ("sure", Some(json!({}))),
-        ("sharpen", Some(json!([]))),
-        ("second_judge", Some(json!(""))),
-        ("moves", Some(json!({}))),
-        ("second_wait_ms", None),
-    ] {
+    for (name, neutral) in [("sure", Some(json!({}))), ("moves", Some(json!({})))] {
         let param = &route["params"][name];
         let setting = &route["contract"]["settings"][name];
         if param.is_null() {
@@ -449,9 +481,6 @@ fn gh_d54g_stamp_a_set_override_of_the_new_params_passes_the_door() {
         }
         if neutral.as_ref().is_some_and(|n| param != n) {
             failures.push(format!("the route ships `{name}` neutral: {param}"));
-        }
-        if name == "second_wait_ms" && !param.is_number() {
-            failures.push(format!("the route ships `{name}` as a number: {param}"));
         }
         if setting.is_null() || &setting["default"] != param {
             failures.push(format!(
@@ -466,14 +495,19 @@ fn gh_d54g_stamp_a_set_override_of_the_new_params_passes_the_door() {
         }
     }
     let over = json!({
-        "sure": {"path": 0.92, "move": 0.9, "second": 0.9},
-        "sharpen": ["path"],
-        "second_judge": "judge_two",
-        "second_wait_ms": 4000,
+        "sure": {"path": 0.92, "move": 0.9},
         "moves": {"mirror": "the person shares a feeling and wants to be heard"}
     });
     if let Some(why) = refused("talky", "route", over) {
         failures.push(why);
+    }
+    for gone in ["sharpen", "second_judge", "second_wait_ms"] {
+        if route["params"].get(gone).is_some() {
+            failures.push(format!("the route still declares `{gone}`"));
+        }
+        if refused("talky", "route", json!({gone: ""})).is_none() {
+            failures.push(format!("a set naming `{gone}` passes the door"));
+        }
     }
     // A note keyed by class and move is a `class_notes` entry like any other.
     if let Some(why) = refused(

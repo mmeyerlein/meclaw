@@ -101,7 +101,7 @@
         },
         {
           "route": "in_model",
-          "because": "a model package for the brain, pushed by the colony's llm-registry (GH #855): a PARAMS-ONLY body -- an empty `system` slot, no `messages` -- that the brain merges into its live params and answers with nothing. It goes from this path straight to `./brain`, past the collector: a params body is not a turn, and the collector has no business holding, stamping or dropping one. It is the one way a model package reaches the brain; the brain applies package keys only from a params-only message (GH #853), so a turn on any other lane cannot change the model it talks to. Draw it only from the registry's `update` lane, restamped `in_model`. GH #1279: a package whose `hop.subscriber` ends on `/screen_model` takes the screen judge's own door into `./screen_model`; the brain's door lets it pass. D54g GH #1506: a package whose `hop.subscriber` ends on `/second_judge` takes the second judge's own door into `./second_judge` the same way"
+          "because": "a model package for the brain, pushed by the colony's llm-registry (GH #855): a PARAMS-ONLY body -- an empty `system` slot, no `messages` -- that the brain merges into its live params and answers with nothing. It goes from this path straight to `./brain`, past the collector: a params body is not a turn, and the collector has no business holding, stamping or dropping one. It is the one way a model package reaches the brain; the brain applies package keys only from a params-only message (GH #853), so a turn on any other lane cannot change the model it talks to. Draw it only from the registry's `update` lane, restamped `in_model`."
         },
         {
           "route": "in_params",
@@ -129,9 +129,7 @@
             "./quick_bridge",
             "./curator/summarizer",
             "./curator/relevance",
-            "./decide",
-            "./screen_model",
-            "./second_judge"
+            "./decide"
           ],
           "because": "the answer half of the same lane (GH #560): the broker's `ack` for `vault.deliver` carrying the sealed box, renamed at the boundary to the name this rim knows it by. It lands on the cell that asked (`./brain` or `./curator/summarizer`) and on nothing else -- the box is sealed against the ephemeral key of the cell that asked, so a delivery anywhere else is a box nobody can open plus a receipt the asker never gets. Address the edge with `hop.grant_id`, which the broker stamps: one grant per consumer, or two brains are handed each other's rounds. A consumer nested in a sealed child names its full path here, because every sealed level an edge crosses must open for it (GH #559 rule table)"
         },
@@ -179,11 +177,11 @@
         },
         {
           "route": "stamp",
-          "because": "the route stamp of every turn for a reader outside (GH #1304): raised by `./route` only when its knob `stamp_out` is \"1\", one message per turn -- body `stamp` = `{turn_id, session_id, channel, audience_set, path, intent, choices, duration}`, never the turn's text and never the turn notes, hop `turn_id`, `path` and (on a fallback stamp) `fallback`. `audience_set` says which round the turn belongs to. Nothing travels while the knob is \"0\" (shipped); set it only where a parent draws the edge, or every turn dead-letters one message. GH #1279: with `./route`'s `judge_context` \"1\" the stamp also carries `screen {topic, confidence, lead, further}` when the decider named a topic, and `screen_form` when the product asks a choice of that name; with `./screen_judge`'s `enabled` \"1\" a SECOND message of the same turn, `{stamp: {turn_id, audience_set, screen_form}}` with `hop.turn_id`, follows ONLY on `verdict`, never on this route -- the route stamp never waits for it. The presenter is bound to `verdict`, not to this route: a set that draws `stamp` to `in_verdict` loses the second stamp"
+          "because": "the route stamp of every turn for a reader outside (GH #1304): raised by `./route` only when its knob `stamp_out` is \"1\", one message per turn -- body `stamp` = `{turn_id, session_id, channel, audience_set, path, intent, choices, duration}`, never the turn's text and never the turn notes, hop `turn_id`, `path` and (on a fallback stamp) `fallback`. `audience_set` says which round the turn belongs to. Nothing travels while the knob is \"0\" (shipped); set it only where a parent draws the edge, or every turn dead-letters one message. GH #1279: with `./route`'s `judge_context` \"1\" the stamp also carries `screen {topic, confidence, lead, further}` when the decider named a topic, and `screen_form` when the product asks a choice of that name -- the decider's one call is the only source of the screen form (w4 #1719). The presenter is bound to `verdict`, not to this route"
         },
         {
           "route": "verdict",
-          "because": "GH #1279: the stamp for the presenter's `in_verdict` -- the rim copy of a route stamp that carries `screen` or `screen_form`, and with `./route`'s `judge_context` \"1\" of every route stamp (clarify, topic `none`, an unsure topic: the presenter closes such a turn as `no_topic`) -- `./route` marks it `hop.verdict` \"1\", the same stamp still leaves on `stamp` as well, without that hop key, and the screen judge's second stamp of a turn, `{stamp: {turn_id, audience_set, screen_form}}`, which leaves ONLY here. Hop `turn_id`. The set draws it to the presenter's `in_verdict`; with `stamp_out` and `screen_judge.enabled` off nothing leaves here"
+          "because": "GH #1279: the stamp for the presenter's `in_verdict` -- the rim copy of a route stamp that carries `screen` or `screen_form`, and with `./route`'s `judge_context` \"1\" of every route stamp (clarify, topic `none`, an unsure topic: the presenter closes such a turn as `no_topic`) -- `./route` marks it `hop.verdict` \"1\", the same stamp still leaves on `stamp` as well, without that hop key; `./route` is its only source (w4 #1719). Hop `turn_id`. The set draws it to the presenter's `in_verdict`; with `stamp_out` off nothing leaves here"
         },
         {
           "route": "seed",
@@ -199,7 +197,7 @@
         },
         {
           "route": "propose",
-          "because": "GH #1279: the curator's proposal out of a `clarify` question and its answer, in the form of `templates/affinity/README.md` § in_propose. The set draws it to affinity's `in_propose`"
+          "because": "GH #1279: the curator's proposal out of a `clarify` question and its answer, in the form of `templates/affinity/README.md` \u00a7 in_propose. The set draws it to affinity's `in_propose`"
         },
         {
           "route": "recall",
@@ -219,7 +217,7 @@
         },
         {
           "route": "partial",
-          "because": "GH #1411: a sentence of an answer while the model still streams it -- the `partial` lane of `./quick` or `./brain` (`docs/cell-types.md` § llm), handed STRAIGHT from the model to this rim; never through `./splitter`, `./dispatcher` or `./collector` and never into a ledger, window, memory or counselor of `./curator`, so none of them ever holds a half answer. Hop `route` \"partial\", `seq`, `final` false, `partial_of`; body one assistant message whose `text` is cumulative and a prefix of the finished answer that follows on `answer`. It carries no `finish_reason`, so no edge drawn on one fires on it. Only a model whose `partial_unit` is switched on emits it (off as shipped: nothing travels here); a parent draws it to the surface channel that asked for the turn and to nothing else"
+          "because": "GH #1411: a sentence of an answer while the model still streams it -- the `partial` lane of `./quick` or `./brain` (`docs/cell-types.md` \u00a7 llm), handed STRAIGHT from the model to this rim; never through `./splitter`, `./dispatcher` or `./collector` and never into a ledger, window, memory or counselor of `./curator`, so none of them ever holds a half answer. Hop `route` \"partial\", `seq`, `final` false, `partial_of`; body one assistant message whose `text` is cumulative and a prefix of the finished answer that follows on `answer`. It carries no `finish_reason`, so no edge drawn on one fires on it. Only a model whose `partial_unit` is switched on emits it (off as shipped: nothing travels here); a parent draws it to the surface channel that asked for the turn and to nothing else"
         },
         {
           "route": "error",
@@ -231,7 +229,7 @@
         },
         {
           "route": "pack_ack",
-          "because": "the receipt of one pack, unconditionally -- accepted and refused alike (GH #458). `hop.pack_owner` is the sender off the envelope, `hop.pack_slots` what was named, `hop.error_code` empty or `slot_unknown` / `pack_empty`, `hop.pack_unknown` the slots that were refused. It answers even on success because from the sending side a push that landed and a push that reached nothing are otherwise the same silence, which is the failure class `docs/development-rules.md` § 2c names. Every key is present and empty rather than absent, so a CEL guard on an edge never fails on a missing hop key"
+          "because": "the receipt of one pack, unconditionally -- accepted and refused alike (GH #458). `hop.pack_owner` is the sender off the envelope, `hop.pack_slots` what was named, `hop.error_code` empty or `slot_unknown` / `pack_empty`, `hop.pack_unknown` the slots that were refused. It answers even on success because from the sending side a push that landed and a push that reached nothing are otherwise the same silence, which is the failure class `docs/development-rules.md` \u00a7 2c names. Every key is present and empty rather than absent, so a CEL guard on an edge never fails on a missing hop key"
         },
         {
           "route": "schemas",
@@ -253,9 +251,7 @@
             "./quick_bridge",
             "./curator/summarizer",
             "./curator/relevance",
-            "./decide",
-            "./screen_model",
-            "./second_judge"
+            "./decide"
           ],
           "because": "the ask half of the credential lane (GH #421/#452/#560): the brain that spends a grant holds no bearer of its own, mints an ephemeral X25519 recipient key per ask and sends the grant handle out with it. This is a V-LANE (GH #559) and `at` is what makes it one: `params.ports` stays literally `[]`, and `./brain` is the one address this sealed rim opens for this one lane -- an opening the template pronounces about ITSELF, never one a caller helps itself to. Whoever draws the edge points it at the access hive that owns the person's keys and stamps `context.requester` on it, because the requester comes from the EDGE and never from the body (R-AC-1). A consumer nested in a sealed child names its full path here, because every sealed level an edge crosses must open for it (GH #559 rule table)"
         },
@@ -373,7 +369,7 @@
         {
           "from": ".",
           "to": "./brain",
-          "condition": "has(hop.route) && hop.route == 'in_model' && !(has(hop.subscriber) && (hop.subscriber.endsWith('/curator/summarizer') || hop.subscriber.endsWith('/curator/relevance') || hop.subscriber.endsWith('/decide') || hop.subscriber.endsWith('/quick') || hop.subscriber.endsWith('/quick_bridge') || hop.subscriber.endsWith('/screen_model') || hop.subscriber.endsWith('/second_judge')))"
+          "condition": "has(hop.route) && hop.route == 'in_model' && !(has(hop.subscriber) && (hop.subscriber.endsWith('/curator/summarizer') || hop.subscriber.endsWith('/curator/relevance') || hop.subscriber.endsWith('/decide') || hop.subscriber.endsWith('/quick') || hop.subscriber.endsWith('/quick_bridge')))"
         },
         {
           "from": ".",
@@ -672,10 +668,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -794,11 +787,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -831,11 +821,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -958,11 +945,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -992,11 +976,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1114,11 +1095,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1151,11 +1129,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1188,11 +1163,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1252,11 +1224,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1286,11 +1255,8 @@
               "inner_source",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "turn_notes",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1325,11 +1291,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1359,11 +1322,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1417,10 +1377,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1456,10 +1413,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1489,11 +1443,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1523,11 +1474,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1558,11 +1506,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1592,11 +1537,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1629,11 +1571,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1663,11 +1602,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1703,10 +1639,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1736,11 +1669,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1770,11 +1700,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1824,11 +1751,8 @@
               "inner_source",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "turn_notes",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1858,11 +1782,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1892,11 +1813,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1926,11 +1844,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -1960,11 +1875,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -2025,10 +1937,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -2096,11 +2005,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -2130,11 +2036,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -2164,11 +2067,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -2206,11 +2106,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -2223,31 +2120,8 @@
           "condition": "has(hop.route) && hop.route == 'in_model' && has(hop.subscriber) && hop.subscriber.endsWith('/decide')"
         },
         {
-          "from": ".",
-          "to": "./screen_model",
-          "condition": "has(hop.route) && hop.route == 'in_model' && has(hop.subscriber) && hop.subscriber.endsWith('/screen_model')"
-        },
-        {
-          "from": ".",
-          "to": "./second_judge",
-          "condition": "has(hop.route) && hop.route == 'in_model' && has(hop.subscriber) && hop.subscriber.endsWith('/second_judge')"
-        },
-        {
           "from": "./session-keeper",
           "to": "./route",
-          "condition": "has(hop.route) && hop.route == 'turn'",
-          "modifier": {
-            "set_hop": {
-              "route": "'in_turn'"
-            },
-            "set_context": {
-              "session_id": "hop.session_id"
-            }
-          }
-        },
-        {
-          "from": "./session-keeper",
-          "to": "./screen_judge",
           "condition": "has(hop.route) && hop.route == 'turn'",
           "modifier": {
             "set_hop": {
@@ -2343,85 +2217,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
-              "summarize",
-              "summary_call",
-              "summary_token"
-            ]
-          }
-        },
-        {
-          "from": "./screen_model",
-          "to": ".",
-          "condition": "has(hop.refused_subscriber) && !has(hop.params_answer)",
-          "modifier": {
-            "set_hop": {
-              "route": "'model_refused'"
-            },
-            "delete_context": [
-              "tool_answerer",
-              "curator_call",
-              "curator_target",
-              "call_kind",
-              "call_sections",
-              "call_check",
-              "recall_input_soft",
-              "interim",
-              "input_soft",
-              "path",
-              "route_asked_at",
-              "tools_folded",
-              "tools_hinted",
-              "tools_refused",
-              "turn_notes",
-              "route_state",
-              "route_owed",
-              "route_second_at",
-              "route_first",
-              "inner_source",
-              "delta",
-              "judge_for",
-              "summarize",
-              "summary_call",
-              "summary_token"
-            ]
-          }
-        },
-        {
-          "from": "./second_judge",
-          "to": ".",
-          "condition": "has(hop.refused_subscriber) && !has(hop.params_answer)",
-          "modifier": {
-            "set_hop": {
-              "route": "'model_refused'"
-            },
-            "delete_context": [
-              "tool_answerer",
-              "curator_call",
-              "curator_target",
-              "call_kind",
-              "call_sections",
-              "call_check",
-              "recall_input_soft",
-              "interim",
-              "input_soft",
-              "path",
-              "route_asked_at",
-              "tools_folded",
-              "tools_hinted",
-              "tools_refused",
-              "turn_notes",
-              "route_state",
-              "route_owed",
-              "route_second_at",
-              "route_first",
-              "inner_source",
-              "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -2451,168 +2248,32 @@
         {
           "from": "./route",
           "to": "./curator",
-          "condition": "has(hop.route) && hop.route == 'view_ask' && !has(hop.first)",
-          "modifier": {
-            "set_hop": {
-              "route": "'in_view_ask'"
-            },
-            "set_context": {
-              "route_asked_at": "has(hop.asked_at) ? hop.asked_at : ''",
-              "route_state": "has(hop.state) ? hop.state : ''",
-              "route_owed": "has(hop.owed) ? hop.owed : ''"
-            }
-          }
-        },
-        {
-          "from": "./route",
-          "to": "./curator",
-          "condition": "has(hop.route) && hop.route == 'view_ask' && has(hop.first)",
-          "modifier": {
-            "set_hop": {
-              "route": "'in_view_ask'"
-            },
-            "set_context": {
-              "judge_for": "'second_judge'",
-              "route_asked_at": "has(hop.asked_at) ? hop.asked_at : ''",
-              "route_state": "has(hop.state) ? hop.state : ''",
-              "route_first": "hop.first",
-              "route_second_at": "has(hop.second_at) ? hop.second_at : ''",
-              "route_owed": "has(hop.owed) ? hop.owed : ''"
-            }
-          }
-        },
-        {
-          "from": "./route",
-          "to": "./collector",
-          "condition": "has(hop.route) && hop.route == 'view_ask' && has(hop.first) && has(hop.wait_ms)",
-          "modifier": {
-            "set_hop": {
-              "route": "'in_route'",
-              "wait_from": "has(hop.second_at) ? hop.second_at : ''"
-            },
-            "delete_hop": [
-              "state",
-              "first",
-              "second_at",
-              "asked_at",
-              "owed"
-            ]
-          }
-        },
-        {
-          "from": "./curator",
-          "to": "./route",
-          "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'view' && !(has(context.judge_for) && (context.judge_for == 'screen_judge' || context.judge_for == 'second_judge'))",
-          "modifier": {
-            "set_hop": {
-              "route": "'in_view'",
-              "state": "has(context.route_state) ? context.route_state : ''",
-              "asked_at": "has(context.route_asked_at) ? context.route_asked_at : ''",
-              "owed": "has(context.route_owed) ? context.route_owed : ''"
-            },
-            "delete_context": [
-              "route_state",
-              "route_asked_at",
-              "route_owed"
-            ]
-          }
-        },
-        {
-          "from": "./curator",
-          "to": "./route",
-          "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'view' && has(context.judge_for) && context.judge_for == 'second_judge'",
-          "modifier": {
-            "set_hop": {
-              "route": "'in_second_view'",
-              "state": "has(context.route_state) ? context.route_state : ''",
-              "asked_at": "has(context.route_asked_at) ? context.route_asked_at : ''",
-              "first": "has(context.route_first) ? context.route_first : ''",
-              "second_at": "has(context.route_second_at) ? context.route_second_at : ''",
-              "owed": "has(context.route_owed) ? context.route_owed : ''"
-            },
-            "delete_context": [
-              "route_state",
-              "route_asked_at",
-              "route_first",
-              "route_second_at",
-              "judge_for",
-              "route_owed"
-            ]
-          }
-        },
-        {
-          "from": "./screen_judge",
-          "to": "./curator",
           "condition": "has(hop.route) && hop.route == 'view_ask'",
           "modifier": {
             "set_hop": {
               "route": "'in_view_ask'"
             },
             "set_context": {
-              "judge_for": "'screen_judge'",
-              "route_state": "has(hop.state) ? hop.state : ''"
-            }
-          }
-        },
-        {
-          "from": "./curator",
-          "to": "./screen_judge",
-          "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'view' && has(context.judge_for) && context.judge_for == 'screen_judge'",
-          "modifier": {
-            "set_hop": {
-              "route": "'in_view'",
-              "state": "has(context.route_state) ? context.route_state : ''"
-            },
-            "delete_context": [
-              "route_state",
-              "judge_for"
-            ]
-          }
-        },
-        {
-          "from": "./screen_judge",
-          "to": "./screen_model",
-          "condition": "has(hop.route) && hop.route == 'screen_model'"
-        },
-        {
-          "from": "./screen_model",
-          "to": "./screen_judge",
-          "condition": "!(has(hop.route) && hop.route == 'credential_request') && !has(hop.refused_subscriber) && !has(hop.params_answer)",
-          "modifier": {
-            "set_hop": {
-              "route": "'in_verdict'"
-            }
-          }
-        },
-        {
-          "from": "./route",
-          "to": "./second_judge",
-          "condition": "has(hop.route) && hop.route == 'second_judge'",
-          "modifier": {
-            "set_context": {
               "route_asked_at": "has(hop.asked_at) ? hop.asked_at : ''",
-              "route_first": "has(hop.first) ? hop.first : ''",
-              "route_second_at": "has(hop.second_at) ? hop.second_at : ''",
+              "route_state": "has(hop.state) ? hop.state : ''",
               "route_owed": "has(hop.owed) ? hop.owed : ''"
             }
           }
         },
         {
-          "from": "./second_judge",
+          "from": "./curator",
           "to": "./route",
-          "condition": "!(has(hop.route) && hop.route == 'credential_request') && !has(hop.refused_subscriber) && !has(hop.params_answer)",
+          "condition": "!has(hop.refused_subscriber) && has(hop.route) && hop.route == 'view'",
           "modifier": {
             "set_hop": {
-              "route": "'in_second'",
+              "route": "'in_view'",
+              "state": "has(context.route_state) ? context.route_state : ''",
               "asked_at": "has(context.route_asked_at) ? context.route_asked_at : ''",
-              "first": "has(context.route_first) ? context.route_first : ''",
-              "second_at": "has(context.route_second_at) ? context.route_second_at : ''",
               "owed": "has(context.route_owed) ? context.route_owed : ''"
             },
             "delete_context": [
+              "route_state",
               "route_asked_at",
-              "route_first",
-              "route_second_at",
               "route_owed"
             ]
           }
@@ -2646,11 +2307,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -2683,45 +2341,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
-              "summarize",
-              "summary_call",
-              "summary_token"
-            ]
-          }
-        },
-        {
-          "from": "./screen_judge",
-          "to": ".",
-          "condition": "has(hop.route) && hop.route == 'verdict'",
-          "modifier": {
-            "delete_context": [
-              "tool_answerer",
-              "curator_call",
-              "curator_target",
-              "call_kind",
-              "call_sections",
-              "call_check",
-              "recall_input_soft",
-              "interim",
-              "input_soft",
-              "path",
-              "route_asked_at",
-              "tools_folded",
-              "tools_hinted",
-              "tools_refused",
-              "turn_notes",
-              "route_state",
-              "route_owed",
-              "route_second_at",
-              "route_first",
-              "inner_source",
-              "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -2812,11 +2433,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -2849,11 +2467,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -2886,11 +2501,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -2920,11 +2532,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -2995,11 +2604,8 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "inner_source",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token"
@@ -3058,16 +2664,6 @@
         },
         {
           "from": ".",
-          "to": "./screen_model",
-          "condition": "has(hop.route) && hop.route == 'in_params' && has(hop.subscriber) && hop.subscriber.endsWith('/screen_model')"
-        },
-        {
-          "from": ".",
-          "to": "./second_judge",
-          "condition": "has(hop.route) && hop.route == 'in_params' && has(hop.subscriber) && hop.subscriber.endsWith('/second_judge')"
-        },
-        {
-          "from": ".",
           "to": "./session-keeper",
           "condition": "has(hop.route) && hop.route == 'in_params' && has(hop.subscriber) && hop.subscriber.matches('/session-keeper/[^/]+$')"
         },
@@ -3097,10 +2693,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token",
@@ -3134,10 +2727,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token",
@@ -3168,10 +2758,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token",
@@ -3202,10 +2789,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token",
@@ -3239,10 +2823,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token",
@@ -3276,10 +2857,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token",
@@ -3310,10 +2888,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token",
@@ -3347,10 +2922,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token",
@@ -3384,10 +2956,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token",
@@ -3421,10 +2990,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token",
@@ -3458,158 +3024,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
-              "summarize",
-              "summary_call",
-              "summary_token",
-              "inner_source"
-            ]
-          }
-        },
-        {
-          "from": "./screen_model",
-          "to": ".",
-          "condition": "has(hop.params_answer) && hop.params_answer == 'params_applied'",
-          "modifier": {
-            "set_hop": {
-              "route": "'params_applied'"
-            },
-            "delete_context": [
-              "tool_answerer",
-              "curator_call",
-              "curator_target",
-              "call_kind",
-              "call_sections",
-              "call_check",
-              "recall_input_soft",
-              "interim",
-              "input_soft",
-              "path",
-              "route_asked_at",
-              "tools_folded",
-              "tools_hinted",
-              "tools_refused",
-              "turn_notes",
-              "route_state",
-              "route_owed",
-              "route_second_at",
-              "route_first",
-              "delta",
-              "judge_for",
-              "summarize",
-              "summary_call",
-              "summary_token",
-              "inner_source"
-            ]
-          }
-        },
-        {
-          "from": "./screen_model",
-          "to": ".",
-          "condition": "has(hop.params_answer) && hop.params_answer == 'params_refused'",
-          "modifier": {
-            "set_hop": {
-              "route": "'params_refused'"
-            },
-            "delete_context": [
-              "tool_answerer",
-              "curator_call",
-              "curator_target",
-              "call_kind",
-              "call_sections",
-              "call_check",
-              "recall_input_soft",
-              "interim",
-              "input_soft",
-              "path",
-              "route_asked_at",
-              "tools_folded",
-              "tools_hinted",
-              "tools_refused",
-              "turn_notes",
-              "route_state",
-              "route_owed",
-              "route_second_at",
-              "route_first",
-              "delta",
-              "judge_for",
-              "summarize",
-              "summary_call",
-              "summary_token",
-              "inner_source"
-            ]
-          }
-        },
-        {
-          "from": "./second_judge",
-          "to": ".",
-          "condition": "has(hop.params_answer) && hop.params_answer == 'params_applied'",
-          "modifier": {
-            "set_hop": {
-              "route": "'params_applied'"
-            },
-            "delete_context": [
-              "tool_answerer",
-              "curator_call",
-              "curator_target",
-              "call_kind",
-              "call_sections",
-              "call_check",
-              "recall_input_soft",
-              "interim",
-              "input_soft",
-              "path",
-              "route_asked_at",
-              "tools_folded",
-              "tools_hinted",
-              "tools_refused",
-              "turn_notes",
-              "route_state",
-              "route_owed",
-              "route_second_at",
-              "route_first",
-              "delta",
-              "judge_for",
-              "summarize",
-              "summary_call",
-              "summary_token",
-              "inner_source"
-            ]
-          }
-        },
-        {
-          "from": "./second_judge",
-          "to": ".",
-          "condition": "has(hop.params_answer) && hop.params_answer == 'params_refused'",
-          "modifier": {
-            "set_hop": {
-              "route": "'params_refused'"
-            },
-            "delete_context": [
-              "tool_answerer",
-              "curator_call",
-              "curator_target",
-              "call_kind",
-              "call_sections",
-              "call_check",
-              "recall_input_soft",
-              "interim",
-              "input_soft",
-              "path",
-              "route_asked_at",
-              "tools_folded",
-              "tools_hinted",
-              "tools_refused",
-              "turn_notes",
-              "route_state",
-              "route_owed",
-              "route_second_at",
-              "route_first",
-              "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token",
@@ -3640,10 +3055,7 @@
               "turn_notes",
               "route_state",
               "route_owed",
-              "route_second_at",
-              "route_first",
               "delta",
-              "judge_for",
               "summarize",
               "summary_call",
               "summary_token",

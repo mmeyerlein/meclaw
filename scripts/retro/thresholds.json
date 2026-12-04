@@ -61,8 +61,8 @@
       "unit": "%",
       "cmp": "<=",
       "threshold": 30,
-      "source": "findings in the wave's review documents, classified by wording vocabulary",
-      "source_de": "Funde in den Review-Dokumenten der Welle, klassifiziert über ein Form-Vokabular",
+      "source": "findings in the first review section of every strand, by the reviewer's mark [Form] or [Inhalt]; findings without a mark counted apart (d82 R-82-2)",
+      "source_de": "Funde im ersten Review-Abschnitt je Strang nach der Marke des Reviewers [Form] oder [Inhalt]; Funde ohne Marke eigene Zahl (d82 R-82-2)",
       "advice": "Wording, changelog lines and comment nits belong in a mechanical pre-check, not in a human review round.",
       "advice_de": "Wortlaut, CHANGELOG-Zeilen und Kommentar-Nits gehören in eine mechanische Vorprüfung, nicht in eine Review-Runde."
     },
@@ -175,17 +175,17 @@
       "advice_de": "Ein Strang, den der Bau nachschieben musste, ist eine Frage, die die Planung offen ließ: die Nachträge vor der nächsten Planung lesen."
     }
   ],
-  "store_metrics_note": "Q14..Q17 come from the pipeline store (scripts/pipeline/retro.py), not from transcripts; start values by OR-DT.W11.10 (2026-10-09), changed by ruling only.",
+  "store_metrics_note": "Q14..Q17 come from the pipeline store (scripts/pipeline/retro.py), not from transcripts; start values by OR-DT.W11.10 (2026-10-09), changed by ruling only; Q14 and Q16 redefined by R-82-2 (2026-11-27), thresholds unchanged.",
   "store_metrics": [
     {
       "id": "Q14",
-      "title": "lane hours of the busiest day of one lane",
-      "title_de": "Lane-Stunden am stärksten Tag einer Lane",
+      "title": "occupied hours of the busiest day of one lane",
+      "title_de": "belegte Stunden am stärksten Tag einer Lane",
       "unit": "h/day",
       "cmp": "<=",
       "threshold": 8,
-      "source": "pass_ended.lane_seconds per runner and UTC day of the pass end in the wave window; the limit holds per lane, the sum over all lanes is shown next to it (OR-DT.ORCH.15)",
-      "source_de": "pass_ended.lane_seconds je Runner und UTC-Tag des Pass-Endes im Wellen-Fenster; die Schwelle gilt je Lane, die Summe über alle Lanes steht daneben (OR-DT.ORCH.15)",
+      "source": "union of the lane passes' intervals (pass_planned to pass_ended) per runner and UTC day in the wave window, cut at midnight -- passes side by side count their overlap once (R-82-2); the limit holds per lane (OR-DT.ORCH.15); the old sum of pass_ended.lane_seconds stands next to it as lane_station_hours_peak_day_per_lane",
+      "source_de": "Vereinigung der Lauf-Intervalle der Lane-Passes (pass_planned bis pass_ended) je Runner und UTC-Tag im Wellen-Fenster, an Mitternacht geschnitten — nebeneinander laufende Passes zählen ihre Überlappung einmal (R-82-2); die Schwelle gilt je Lane (OR-DT.ORCH.15); die alte Summe der pass_ended.lane_seconds steht daneben als lane_station_hours_peak_day_per_lane",
       "advice": "More than a working day of time on one lane on one day is a queue: cut the reruns or let the cache carry the green part.",
       "advice_de": "Mehr als ein Arbeitstag Zeit auf einer Lane an einem Tag ist eine Schlange: Wiederholungen streichen oder den grünen Teil dem Cache überlassen."
     },
@@ -203,15 +203,15 @@
     },
     {
       "id": "Q16",
-      "title": "cache quota of integration passes",
-      "title_de": "Cache-Quote der Integrations-Passes",
+      "title": "cache share of the release pass seconds",
+      "title_de": "Cache-Anteil an den Sekunden des Release-Laufs",
       "unit": "%",
       "cmp": ">=",
       "threshold": 50,
-      "source": "CACHED stations over all stations of the integration passes in the window (pass_ended.stations)",
-      "source_de": "CACHED-Stationen über allen Stationen der Integrations-Passes im Fenster (pass_ended.stations)",
-      "advice": "An integration pass that rebuilds what its strands proved green pays twice: check the cache keys.",
-      "advice_de": "Ein Integrations-Pass, der neu baut, was die Stränge grün bewiesen, zahlt doppelt: die Cache-Schlüssel prüfen."
+      "source": "seconds from the cache over all test and station seconds of the release passes in the window: a cache_hit weighs what its source run spent on the part (test_result.secs) or the station (station_ended.secs), a hit without a source second is counted apart; the same share for strand gates, merge gates and integration passes stands next to it without a limit, because a gate after a change in a widely shared crate must rerun nearly everything (R-82-2, plans/d82-2026-11-27/anker/leser-treffer.md)",
+      "source_de": "Sekunden aus dem Cache über allen Test- und Stations-Sekunden der Release-Läufe im Fenster: ein cache_hit wiegt, was sein Quell-Lauf für den Part (test_result.secs) oder die Station (station_ended.secs) brauchte, ein Treffer ohne Quell-Sekunde zählt getrennt; derselbe Anteil für Strang-Gates, Merge-Gates und Integrations-Passes steht daneben ohne Schwelle, weil ein Gate nach einer Änderung in einem breit geteilten Crate fast alles neu fahren muss (R-82-2, plans/d82-2026-11-27/anker/leser-treffer.md)",
+      "advice": "A release pass that reruns what its green merge gate proved pays twice: check that the version lines leave the cache keys alone.",
+      "advice_de": "Ein Release-Lauf, der neu fährt, was sein grünes Merge-Gate bewiesen hat, zahlt doppelt: prüfen, dass die Versionszeilen die Cache-Schlüssel nicht bewegen."
     },
     {
       "id": "Q17",

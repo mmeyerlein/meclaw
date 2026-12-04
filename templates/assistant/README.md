@@ -1,4 +1,4 @@
-# `assistant@4.1.3`
+# `assistant@4.1.4`
 
 One generation of one person's agent.
 **Four refs at three templates, one cell with its own store, no container at all,** and one hundred and fifty-six edges.
@@ -341,7 +341,7 @@ door `. -> <generation>` every growth recipe draws.
 | `closed` | a conversation of a talky surface ended, right behind its `write` (GH #1305): only when the surface's curator writer knob `conversation_events` is `"1"`; hop `session_id`, `channel`, `channel_node`, `audience_set`, `opened_at`, `closed_at`, `reason`, `turns_person`, `turns_assistant`, `last_turn_id`, `degraded`, no text |
 | `inner_silent` | an inner turn a talky surface answered with silence -- nothing went to the channel (GH #1305): hop `inner_source`, `turn_id`, no text; only when that surface's dispatcher knob `conversation_events` is `"1"` |
 | `turn_write` | one finished turn per message, after every stored turn and every stored answer — never a batch (GH #298, ruling Q11) |
-| `sidecar` | **one section** of the block the answer carried, one message per section, since 2.6.0 ([#607](https://github.com/mmeyerlein/meclaw/issues/607)). It is `extraction` grown a dimension: the same fence, opened with ```` ```sidecar ```` rather than ```` ```memory ````, holding ONE object with one key per section, cut up by the splitter inside `./talky` and stamped with `hop.section`. This level neither reads a section nor knows which ones exist — the sections a turn may carry are the OFFERS its answerers made, and an answerer may sit outside this generation entirely — so the lane leaves undivided and the MEMBER sorts it. It REPLACES `extraction`, which `talky@9.0.3` no longer has; the member still carries an `extraction` edge for a generation grown against an older surface |
+| `sidecar` | **one section** of the block the answer carried, one message per section, since 2.6.0 ([#607](https://github.com/mmeyerlein/meclaw/issues/607)). It is `extraction` grown a dimension: the same fence, opened with ```` ```sidecar ```` rather than ```` ```memory ````, holding ONE object with one key per section, cut up by the splitter inside `./talky` and stamped with `hop.section`. This level neither reads a section nor knows which ones exist — the sections a turn may carry are the OFFERS its answerers made, and an answerer may sit outside this generation entirely — so the lane leaves undivided and the MEMBER sorts it. It REPLACES `extraction`, which `talky@10.0.0` no longer has; the member still carries an `extraction` edge for a generation grown against an older surface |
 | `answer_check` | the **sent answer** for the checker the member binds, since [#1255](https://github.com/mmeyerlein/meclaw/issues/1255): one message per section the splitter inside `./talky` or `./talky-chat` names in its knob `answer_check`, after the answer -- hop `{route, section, turn_id, section_written}`, body `{"messages": [], "section", "verify_answer"}`. Carried out of both surfaces unchanged, on the same terms as `sidecar` and never sorted with it: it holds the answer text, and a section on `sidecar` reaches every app of the member. Without the knob nothing travels; `./cogny` raises none |
 | `stamp` | the **route stamp** of every turn for a reader the member binds, since [#1304](https://github.com/mmeyerlein/meclaw/issues/1304): one message per turn when the route cell inside `./talky` or `./talky-chat` has its knob `stamp_out` `"1"` -- body `stamp` = `{turn_id, session_id, channel, audience_set, path, intent, choices, duration}`, no text and no turn notes. Carried out of both surfaces unchanged. Without the knob nothing travels; `./cogny` has no route cell |
 | `seed` | the answer to one `in_seed_ask` (`{messages: [{role, text}], est_tokens, judge}`, `hop.live`, `hop.session_id`, `hop.renewal_n` back, `context.call_id` set by the surface from the handle), for the voice channel's `in_seed`. Since [#1279](https://github.com/mmeyerlein/meclaw/issues/1279) |
@@ -857,7 +857,11 @@ twelve times (`error`, since #552 the memory road's `tool` and `schemas`, since 
 `. -> ./cogny` ten times (the two answers coming back, on one edge guarded by
 `context.tool_caller`, the mutation receipt since #553, another hive's pin since #916, since #926 a stats question whose `hop.stats_role` names the core, and since #949 a push candidate and an app's ledger read whose `hop.organ` names the core, since #1303 another hive's notes, and since #1616 a model package whose `hop.subscriber` names a cell of the core, and since #1659 `in_export` and `in_import` for the core's curator), `./tools -> .` on
 `build`, and `. -> ./tools` on `in_build_result` — which makes **one hundred and fifty-six**
-for the level. The one that moved last is `./talky -> .`: it carried `extraction`
+for the level. The three `in_note` edges of the rim lane (#1303), `. -> ./talky`, `. -> ./talky-chat` and
+`. -> ./cogny`, restore the budget (GH #1727): a note comes at the end of a long trace and reached a
+curator with 5 left. Nothing answers a note and nothing of this generation carries one back to its
+level, so the door cannot circle; the `./followup` edges that hand a held note on do not restore.
+The one that moved last is `./talky -> .`: it carried `extraction`
 until 2.6.0 and carries `sidecar` now, since #908 it carries the `file_` tools
 as well, since #926 the curator's `stats`, since #949 `thing_seen`, since #950 the `lib_`
 tools, since #951 the `object_` tools and since #1255 `answer_check`, since #1304 `stamp`, since #1279 `seed`, `live_feed`, `verdict` and `propose` and since #1411 `partial`, which is why the exits row above counts twenty.
@@ -920,7 +924,7 @@ comes afterwards.**
  "ctx": {"model": "<the reasoning core's model>",
          "model_surface": "<the conversation surface's model>"},
  "diff": {
-  "add_nodes": [{"name": "assistants/scribe", "template": "assistant@4.1.3",
+  "add_nodes": [{"name": "assistants/scribe", "template": "assistant@4.1.4",
                  "override_params": {"cogny/brain": {"temperature": 0.2}}}],
   "add_edges": [
     {"from": "./assistants", "to": "./assistants/scribe",
@@ -989,7 +993,9 @@ parent of its own draws that edge from this level's path; set without one, every
 dead-letters one message.
 With `answer_check_sources` `turn+recall` on the same splitter the check takes its
 surface's curator on the way and arrives at the same path with `verify_turn` and
-`verify_recall` ([#1306](https://github.com/mmeyerlein/meclaw/issues/1306)); the edge stays the same.
+`verify_recall` ([#1306](https://github.com/mmeyerlein/meclaw/issues/1306)), with `turn+recall+calls`
+also with `verify_calls`, `verify_sources` and `verify_turn_parts`
+([#1715](https://github.com/mmeyerlein/meclaw/issues/1715)); the edge stays the same.
 
 **`recall` and `in_bundle` are drawn differently since 2.4.0, and that is the
 whole of what changed for whoever writes this mutation

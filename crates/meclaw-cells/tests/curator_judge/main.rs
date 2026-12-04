@@ -22,7 +22,7 @@ pub mod gh_d58_judge_mutant_a_name_inside_a_phase_or_lane_trips_the_lock;
 pub mod gh_d58_judge_parts_are_one_text;
 pub mod gh_d58_judge_parts_in_a_curate_cost_no_message_of_their_own;
 pub mod gh_d58_judge_the_feed_and_the_live_facts_name_what_the_seed_names;
-pub mod gh_d58_judge_the_two_judges_read_a_view_with_one_text;
+pub mod gh_d58_judge_the_route_holds_the_one_text_of_the_view_helpers;
 #[path = "../support/history_judge.rs"]
 pub mod history_judge;
 #[path = "../support/history_view.rs"]

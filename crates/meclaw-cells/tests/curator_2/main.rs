@@ -15,7 +15,6 @@ pub mod curator_llm;
 pub mod curator_profiles;
 #[path = "../support/curator_target.rs"]
 pub mod curator_target;
-pub mod gh1225_kr_an_old_ledger_heals_and_the_index_follows;
 pub mod gh1225_kr_p_a_sweep_names_only_what_went;
 pub mod gh1225_kr_p_an_unread_part_of_the_window_is_a_cut;
 pub mod gh1225_kr_seq_never_falls_below_the_ledger;
@@ -61,6 +60,8 @@ pub mod gh1566_a_copied_frame_of_an_own_answer_is_not_filed;
 pub mod gh1657_the_line_of_a_target_names_its_provider;
 pub mod gh1660_every_episode_names_its_row;
 pub mod gh1706_the_rounds_own_recall_pairs_stay_in_the_window;
+pub mod gh1715_quellen_the_check_carries_its_calls;
+pub mod gh1719_a_not_read_back_tool_leaves_only_its_name_and_ok;
 pub mod gh892_the_window_follows_its_role_and_the_models_trim;
 pub mod gh896_a_session_starts_with_its_handover;
 pub mod gh901_a_broken_file_is_never_written;

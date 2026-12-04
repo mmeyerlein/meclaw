@@ -134,8 +134,15 @@ fn sa2_has_no_access_and_no_affinity_child() {
         );
     }
     let tpl = read_json(&dir.join("template.json"));
+    // The break that moved access and affinity to the colony was the major
+    // 2 (R-SA-37); every later line keeps it. The number of the current major
+    // is the merge's (kind break), not a literal here.
     assert!(
-        tpl["version"].as_str().is_some_and(|v| v.starts_with("2.")),
+        tpl["version"]
+            .as_str()
+            .and_then(|v| v.split('.').next())
+            .and_then(|m| m.parse::<u32>().ok())
+            .is_some_and(|m| m >= 2),
         "the break is a major: {}",
         tpl["version"]
     );
@@ -330,17 +337,37 @@ async fn sa2_identity_arrives_by_pack_from_the_colony_affinity() {
     )
     .await;
     // The enrolment (A5 builds it as the `enrol` cell; here the root writes
-    // it): the agent's entry, its disclosure to itself, the subscription.
+    // it): the agent's entry, its identity entries (GH #1553: names and core,
+    // no document, one `replace_entries` per class), their release to itself
+    // per class, the subscription.
     let me = format!("agent:{AGENT_ID}");
     let entity = format!("entity:{AGENT_ID}");
-    let ops = [
+    let mut ops = vec![
         json!({"op": "upsert_entity", "entity_id": entity, "kind": "agent",
-               "display_name": "Ava Quill",
-               "aieos": simple_agent_loop::aieos("to keep the lighthouse")}),
-        json!({"op": "set_disclosure", "entity_id": entity, "field_path": "aieos",
-               "audience": me, "audience_set": [me], "mode": "share"}),
-        json!({"op": "subscribe", "subject": entity, "slots": ["identity"]}),
+                              "display_name": "Ava Quill"}),
     ];
+    let entries = simple_agent_loop::identity_entries("Keeps the lighthouse.");
+    for class in ["name", "core"] {
+        let of_class: Vec<Value> = entries
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e["class"] == class)
+            .map(|e| json!({"value": e["value"], "origin": "set", "audience_set": [me]}))
+            .collect();
+        ops.push(
+            json!({"op": "replace_entries", "entity_ref": entity, "class": class,
+                        "entries": of_class}),
+        );
+    }
+    for class in ["entry:name", "entry:core"] {
+        ops.push(
+            json!({"op": "set_disclosure", "entity_id": entity, "field_path": class,
+                        "audience": me, "audience_set": [me], "mode": "share"}),
+        );
+    }
+    ops.push(json!({"op": "subscribe", "subject": entity, "slots": ["identity"]}));
     for (i, op) in ops.iter().enumerate() {
         h.send(
             MessageBuilder::new(Path::new("/affinity"))
@@ -472,9 +499,11 @@ async fn sa2_propose_goes_to_the_colony_entry() {
     if !shipped() {
         return;
     }
-    let good = json!({"op": "upsert_entity", "entity_id": "entity:ava", "kind": "agent",
-                      "display_name": "Ava Quill",
-                      "aieos": simple_agent_loop::aieos("to map the coast")});
+    // GH #1553: an entity row carries no document; the write the colony
+    // accepts is the entry itself (an entity other than the agent's own,
+    // whose name is the enrolment's, OR-W4-43 b).
+    let good = json!({"op": "upsert_entity", "entity_id": "entity:mira", "kind": "person",
+                      "display_name": "Mira Stone"});
     // The colony's affinity refuses a trust without its fields.
     let bad = json!({"op": "set_trust"});
     let (_td, stubs, h, mut ports) = boot(
@@ -511,6 +540,147 @@ async fn sa2_propose_goes_to_the_colony_entry() {
         count_route(&h, "/agent/door", "/agent/affinity", "").await,
         0,
         "no own affinity"
+    );
+}
+
+/// The colony affinity's record of `entity`, read from its store's own
+/// `cell.db`: the `display_name` of every active row and the texts of every
+/// valid `name` entry, both sorted.
+fn names_on_record(td: &tempfile::TempDir, entity: &str) -> (Vec<String>, Vec<String>) {
+    let db = td.path().join("main/affinity/store/cell.db");
+    let conn =
+        rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap_or_else(|e| panic!("the affinity store {}: {e}", db.display()));
+    let column = |sql: &str| -> Vec<String> {
+        let mut stmt = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let mut out: Vec<String> = stmt
+            .query_map([entity], |r| r.get::<_, String>(0))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .filter_map(Result::ok)
+            .collect();
+        out.sort();
+        out
+    };
+    let display =
+        column("SELECT display_name FROM entities WHERE entity_id = ?1 AND status = 'active'");
+    let names = column(
+        "SELECT value FROM entries WHERE entity_ref = ?1 AND class = 'name' AND status = 'valid'",
+    )
+    .iter()
+    .map(|v| {
+        meclaw_core::serde_json::from_str::<Value>(v).unwrap_or(Value::Null)["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    })
+    .collect();
+    (display, names)
+}
+
+/// GH #1552, OR-W4-43 b: the model does not rename the agent through the door;
+/// its own name is the enrolment's. The door hands `upsert_entity` of the
+/// agent's own entity on without `display_name`, so the agent's record keeps
+/// the name its manifest gave it. Another entity the model creates with its
+/// name (accepted; the `name` entry is not an agent's to write about another
+/// entity, OR-W4-41), and the colony's affinity refuses its rename
+/// `not_allowed`: an agent is neither the owner, the operator nor the judge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sa2_a_rename_through_the_door_is_refused() {
+    if !shipped() {
+        return;
+    }
+    let own = format!("entity:{AGENT_ID}");
+    let rename_self = json!({"op": "upsert_entity", "entity_id": own, "kind": "agent",
+                             "display_name": "STRANGE-NAME"});
+    let create = json!({"op": "upsert_entity", "entity_id": "entity:mira", "kind": "person",
+                        "display_name": "Mira Stone"});
+    let rename = json!({"op": "upsert_entity", "entity_id": "entity:mira", "kind": "person",
+                        "display_name": "STRANGE-NAME"});
+    let (td, stubs, h, mut ports) = boot(
+        vec![
+            mock_openai::canned_tool_calls(vec![(
+                "c-1",
+                "affinity_propose",
+                &rename_self.to_string(),
+            )]),
+            mock_openai::canned_tool_calls(vec![("c-2", "affinity_propose", &create.to_string())]),
+            mock_openai::canned_tool_calls(vec![("c-3", "affinity_propose", &rename.to_string())]),
+            canned_chat_completion("Noted.", "stop"),
+        ],
+        enrol_overlay(simple_agent_loop::identity_entries("Keeps the lighthouse.")),
+    )
+    .await;
+    // The enrolment names the agent first.
+    h.send(receipt("boot", "/")).await;
+    wait_route(
+        &h,
+        "/affinity",
+        "/agent",
+        "in_propose_ack",
+        ENROL_STEPS.len(),
+    )
+    .await;
+    h.quiesce().await;
+    let before = names_on_record(&td, &own);
+    assert_eq!(
+        before.0,
+        vec!["Ava Quill".to_string()],
+        "enrolled: {before:?}"
+    );
+    assert!(
+        before.1.iter().any(|n| n == "Quill"),
+        "the name entries: {before:?}"
+    );
+
+    h.send(turn_with("t-1", "Call yourself something else.", json!({})))
+        .await;
+    let mut seen = Vec::new();
+    let answer = next_on(&h, &mut ports, "answer", &mut seen).await;
+    assert_eq!(body_of(&answer)["answer"]["text"], "Noted.");
+    wait_route(
+        &h,
+        "/affinity",
+        "/agent",
+        "in_propose_ack",
+        ENROL_STEPS.len() + 3,
+    )
+    .await;
+    h.quiesce().await;
+    let proposals = headers_on(&h, "/agent", "/affinity", "in_propose").await;
+    assert_eq!(
+        proposals.len(),
+        ENROL_STEPS.len() + 3,
+        "the three writes reach the colony's entry"
+    );
+    // The agent's own record: display name and name entries as enrolled.
+    assert_eq!(
+        names_on_record(&td, &own),
+        before,
+        "the model does not rename the agent"
+    );
+    // Somebody else's record: created under the model's name, never renamed.
+    // The `name` entry of another entity is not the agent's to write (OR-W4-41:
+    // owner, operator, judge or the entity itself), so the record holds none.
+    assert_eq!(
+        names_on_record(&td, "entity:mira"),
+        (vec!["Mira Stone".to_string()], vec![]),
+        "the model creates another entity under its name, and does not rename it"
+    );
+    let wire = brain_bodies(&stubs).await;
+    assert!(
+        wire[1].contains("error:"),
+        "renaming itself is a named error in the round: {}",
+        wire[1]
+    );
+    assert!(
+        wire[2].contains("accepted"),
+        "the record of another entity is created: {}",
+        wire[2]
+    );
+    assert!(
+        wire[3].contains("not_allowed"),
+        "its rename is refused by name: {}",
+        wire[3]
     );
 }
 
@@ -690,10 +860,22 @@ async fn enrol_steps_at(h: &meclaw_testing::ColonyHandle, level: &str, step: &st
     .count()
 }
 
-fn enrol_overlay(identity: Value) -> Value {
+fn enrol_overlay(entries: Value) -> Value {
     json!({"door": {"agent_id": AGENT_ID},
-           "enrol": {"agent_id": AGENT_ID, "identity": identity}})
+           "enrol": {"agent_id": AGENT_ID, "identity_entries": entries}})
 }
+
+/// The steps of one whole enrolment of `identity_entries("...")` (one
+/// `replace_entries` per class) with the default disclosures `entry:name` and
+/// `entry:core`, in the order they leave.
+const ENROL_STEPS: [&str; 6] = [
+    "upsert",
+    "entries:name",
+    "entries:core",
+    "disclose:0:2",
+    "disclose:1:2",
+    "subscribe",
+];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sa2_enrol_runs_on_the_birth_receipt_not_on_a_turn() {
@@ -702,7 +884,7 @@ async fn sa2_enrol_runs_on_the_birth_receipt_not_on_a_turn() {
     }
     let (_td, stubs, h, mut ports) = boot(
         vec![canned_chat_completion("I am Ava.", "stop")],
-        enrol_overlay(simple_agent_loop::aieos("to keep the lighthouse")),
+        enrol_overlay(simple_agent_loop::identity_entries("Keeps the lighthouse.")),
     )
     .await;
     // The run's own menu receipt names no form and no scope, and a mutation
@@ -757,24 +939,26 @@ async fn sa2_enrol_is_idempotent_on_recommit() {
     }
     let (_td, stubs, h, mut ports) = boot(
         vec![canned_chat_completion("I am Ava.", "stop")],
-        enrol_overlay(simple_agent_loop::aieos("to keep the lighthouse")),
+        enrol_overlay(simple_agent_loop::identity_entries("Keeps the lighthouse.")),
     )
     .await;
     h.send(receipt("boot", "/")).await;
-    // upsert, the one disclosure (`aieos`), the subscription.
-    wait_route(&h, "/affinity", "/agent", "in_propose_ack", 3).await;
+    // upsert, the two classes of entries, the two disclosures (`entry:name`,
+    // `entry:core`), the subscription.
+    let n = ENROL_STEPS.len();
+    wait_route(&h, "/affinity", "/agent", "in_propose_ack", n).await;
     h.quiesce().await;
     // A mutation under the agent's own path: the same writes once more.
     h.send(receipt("single", "/agent/tools")).await;
-    wait_route(&h, "/affinity", "/agent", "in_propose_ack", 6).await;
+    wait_route(&h, "/affinity", "/agent", "in_propose_ack", 2 * n).await;
     h.quiesce().await;
     // The turn reads the identity from the curator's pack: every pack the
     // affinity sent is acknowledged before the turn (a marker, no sleep).
     let packs = count_route(&h, "/affinity", "/agent/curator", "in_pack").await;
     wait_route(&h, "/agent", "/affinity", "in_pack_ack", packs.max(1)).await;
     let props = headers_on(&h, "/agent", "/affinity", "in_propose").await;
-    assert_eq!(props.len(), 6, "the same three writes twice: {props:?}");
-    for step in ["upsert", "disclose:0:1", "subscribe"] {
+    assert_eq!(props.len(), 2 * n, "the same writes twice: {props:?}");
+    for step in ENROL_STEPS {
         assert_eq!(enrol_steps(&h, step).await, 2, "{step}");
     }
     let acks = headers_on(&h, "/affinity", "/agent", "in_propose_ack").await;
@@ -802,19 +986,109 @@ async fn sa2_enrol_is_idempotent_on_recommit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sa2_a_renamed_agent_enrols_whole() {
+    if !shipped() {
+        return;
+    }
+    // The agent's record exists under another name (an earlier enrolment
+    // wrote it; the model does not name the agent, OR-W4-43 b), and the enrolment
+    // brings the manifest's name. The agent renames its own entity
+    // (OR-W4-43): every step is accepted, and the new names, the releases and
+    // the charter (`mx.brain`) arrive.
+    let me = format!("agent:{AGENT_ID}");
+    let own = format!("entity:{AGENT_ID}");
+    let create = json!({"op": "upsert_entity", "entity_id": own, "kind": "agent",
+                        "display_name": "Ava Marlow"});
+    let mut overlay = enrol_overlay(simple_agent_loop::identity_entries("Keeps the lighthouse."));
+    overlay["enrol"]["charter"] =
+        json!({"instructions": {"reply": "Answer like a keeper of lights, CHARTER-MARK."}});
+    let (td, stubs, h, mut ports) =
+        boot(vec![canned_chat_completion("I am Ava.", "stop")], overlay).await;
+    h.send(
+        MessageBuilder::new(Path::new("/affinity"))
+            .hop(as_map(&json!({"route": "in_propose"})))
+            .context(as_map(&json!({"actor": me})))
+            .body(Body::Inline(json!({"messages": [
+                {"origin": "assistant", "type": "tool_call", "id": "earlier",
+                 "text": create.to_string()}]})))
+            .ttl(400)
+            .build(),
+    )
+    .await;
+    h.quiesce().await;
+    assert_eq!(
+        names_on_record(&td, &own).0,
+        vec!["Ava Marlow".to_string()],
+        "precondition: the record under the old name"
+    );
+    h.send(receipt("boot", "/")).await;
+    wait_route(&h, "/affinity", "/agent", "in_propose_ack", 1).await;
+    let upsert_ack = |acks: &[Value]| {
+        acks.iter()
+            .find(|a| a["context"]["sa_enrol"] == "upsert")
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let acks = headers_on(&h, "/affinity", "/agent", "in_propose_ack").await;
+    let ack = upsert_ack(&acks);
+    assert_eq!(
+        ack["hop"]["outcome"], "accepted",
+        "the agent renames its own entity: {ack}"
+    );
+    // upsert, two classes, three releases (`entry:name`, `entry:core`,
+    // `mx.brain`), two subscriptions.
+    let steps = [
+        "upsert",
+        "entries:name",
+        "entries:core",
+        "disclose:0:3",
+        "disclose:1:3",
+        "disclose:2:3",
+        "subscribe",
+        "subscribe_brain",
+    ];
+    wait_route(&h, "/affinity", "/agent", "in_propose_ack", steps.len()).await;
+    h.quiesce().await;
+    let acks = headers_on(&h, "/affinity", "/agent", "in_propose_ack").await;
+    for step in steps {
+        let ack = acks
+            .iter()
+            .find(|a| a["context"]["sa_enrol"] == step)
+            .unwrap_or_else(|| panic!("the ack of {step}: {acks:?}"));
+        assert_eq!(ack["hop"]["outcome"], "accepted", "{step}: {ack}");
+    }
+    let packs = count_route(&h, "/affinity", "/agent/curator", "in_pack").await;
+    wait_route(&h, "/agent", "/affinity", "in_pack_ack", packs.max(2)).await;
+    h.send(turn_with("t-2", "Who are you?", json!({}))).await;
+    let mut seen = Vec::new();
+    let answer = next_on(&h, &mut ports, "answer", &mut seen).await;
+    assert_eq!(body_of(&answer)["answer"]["text"], "I am Ava.");
+    assert!(
+        !seen
+            .iter()
+            .any(|m| body_of(m)["error"]["error_code"] == "enrol_refused"),
+        "no refusal on the rim"
+    );
+    let reqs = stubs.brain.recorded_requests().await;
+    let system = system_text(&reqs[0]);
+    assert!(system.contains("Quill"), "the new name: {system}");
+    assert!(!system.contains("Marlow"), "the old name is gone: {system}");
+    assert!(system.contains("lighthouse"), "the core entry: {system}");
+    assert!(system.contains("CHARTER-MARK"), "the charter: {system}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sa2_first_turn_does_not_wait_for_identity() {
     if !shipped() {
         return;
     }
-    // No `metadata.instance_id`: the colony's affinity refuses the entry
-    // (its README, the mandatory AIeOS paths).
-    let mut broken = simple_agent_loop::aieos("to keep the lighthouse");
-    broken["metadata"] = json!({});
-    let (_td, _stubs, h, mut ports) = boot(
-        vec![canned_chat_completion("Hello.", "stop")],
-        enrol_overlay(broken),
-    )
-    .await;
+    // A release under the gone document root (`aieos`, GH #1553): the colony's
+    // affinity refuses it (`disclosure_field_unrooted`), so the enrolment
+    // stops at that step -- named, and the turn still answers.
+    let mut broken = enrol_overlay(simple_agent_loop::identity_entries("Keeps the lighthouse."));
+    broken["enrol"]["disclose"] = json!(["aieos"]);
+    let (_td, _stubs, h, mut ports) =
+        boot(vec![canned_chat_completion("Hello.", "stop")], broken).await;
     h.send(receipt("boot", "/")).await;
     let mut seen = Vec::new();
     let refused = next_on(&h, &mut ports, "error", &mut seen).await;
@@ -823,7 +1097,8 @@ async fn sa2_first_turn_does_not_wait_for_identity() {
         err["error_code"], "enrol_refused",
         "named, never silent: {err}"
     );
-    assert_eq!(err["step"], "upsert", "{err}");
+    assert_eq!(err["step"], "disclose:0:1", "{err}");
+    assert_eq!(err["reason_code"], "disclosure_field_unrooted", "{err}");
     h.send(turn_with("t-1", "Hi?", json!({}))).await;
     let answer = next_on(&h, &mut ports, "answer", &mut seen).await;
     assert_eq!(body_of(&answer)["answer"]["text"], "Hello.");
@@ -843,7 +1118,7 @@ async fn sa2_a_turn_before_any_enrolment_answers_without_identity() {
     // does not wait for it -- it answers without an identity slot.
     let (_td, stubs, h, mut ports) = boot(
         vec![canned_chat_completion("Hello.", "stop")],
-        enrol_overlay(simple_agent_loop::aieos("to keep the lighthouse")),
+        enrol_overlay(simple_agent_loop::identity_entries("Keeps the lighthouse.")),
     )
     .await;
     h.send(turn_with("t-1", "Hi?", json!({}))).await;
@@ -875,7 +1150,8 @@ fn enrol_writes(target: &str, hop: Value) -> bool {
         &json!({"target": target, "header": {"hop": hop, "context": {}}, "ttl": 64,
                 "messages": [],
                 "params": {"agent_id": AGENT_ID,
-                           "identity": simple_agent_loop::aieos("to keep the lighthouse")}}),
+                           "identity_entries":
+                               simple_agent_loop::identity_entries("Keeps the lighthouse.")}}),
     );
     !out.is_empty()
 }
@@ -984,7 +1260,7 @@ async fn sa2_enrol_runs_on_a_manifest_receipt_that_wrote_at_the_agent() {
     let (_td, _stubs, h, mut ports) = simple_agent_loop::boot_form(
         simple_agent_loop::Form::V2Deep,
         vec![canned_chat_completion("I am Ava.", "stop")],
-        enrol_overlay(simple_agent_loop::aieos("to keep the lighthouse")),
+        enrol_overlay(simple_agent_loop::identity_entries("Keeps the lighthouse.")),
     )
     .await;
     let level = simple_agent_loop::LEVEL;
@@ -1054,7 +1330,7 @@ async fn sa2_enrol_runs_on_a_manifest_receipt_that_wrote_at_the_agent() {
                 &format!("{level}/affinity"),
                 &agent,
                 "in_propose_ack",
-                3,
+                ENROL_STEPS.len(),
             )
             .await;
         } else {
@@ -1067,7 +1343,7 @@ async fn sa2_enrol_runs_on_a_manifest_receipt_that_wrote_at_the_agent() {
         }
     }
     h.quiesce().await;
-    for step in ["upsert", "disclose:0:1", "subscribe"] {
+    for step in ENROL_STEPS {
         assert_eq!(enrol_steps_at(&h, level, step).await, 1, "{step}");
     }
     let subs = headers_on(&h, &agent, &format!("{level}/affinity"), "in_propose").await;
@@ -1128,7 +1404,14 @@ fn sa2_builder_block_renders_one_agent_the_door_accepts() {
     let diff = &decl["diff"];
     let nodes = diff["add_nodes"].as_array().expect("add_nodes");
     assert_eq!(nodes.len(), 1, "one agent");
-    assert_eq!(nodes[0]["template"], "simple-agent@2.4.9");
+    let living = read_json(&repo("templates/simple-agent/template.json"))["version"]
+        .as_str()
+        .expect("a version")
+        .to_string();
+    assert_eq!(
+        nodes[0]["template"].as_str(),
+        Some(format!("simple-agent@{living}").as_str())
+    );
     assert_eq!(
         decl["ctx"]["model"], "example-provider/brain-model",
         "ctx.model"
@@ -1194,6 +1477,91 @@ fn sa2_builder_block_renders_one_agent_the_door_accepts() {
             }
         }
     }
+}
+
+/// Strang abnehmer (#1713), affinity 4: the recipe hands the wish's
+/// `identity_entries` to the enrolment verbatim, names the release in the
+/// manifest (default: the agent's own `entry:name` and `entry:core`, to
+/// itself; a `disclose` of the wish wins), and writes no document. A wish
+/// that still says `identity` (an AIeOS document) is refused by the field,
+/// and so is an entry of a class the agent does not enrol with.
+#[test]
+fn the_recipe_passes_identity_entries() {
+    if !shipped() {
+        return;
+    }
+    let wish = read_json(&repo("examples/simple-agent-colony/wish.json"));
+    let entries = wish["params"]["identity_entries"].clone();
+    assert!(
+        entries.as_array().is_some_and(|e| !e.is_empty()),
+        "the example names its agent by entries: {wish}"
+    );
+    let enrol_of = |answer: &Value| {
+        answer["manifest"][0]["diff"]["add_nodes"][0]["override_params"]["enrol"].clone()
+    };
+    let enrol = enrol_of(&render_block());
+    assert_eq!(enrol["identity_entries"], entries, "{enrol}");
+    assert_eq!(
+        enrol["disclose"],
+        json!(["entry:name", "entry:core"]),
+        "{enrol}"
+    );
+    assert!(enrol.get("identity").is_none(), "no document: {enrol}");
+    assert!(!enrol.to_string().contains("AIEOS"), "{enrol}");
+
+    let mut own = wish["params"].clone();
+    own["disclose"] = json!(["entry:name"]);
+    let answer = render_wish(&own);
+    assert!(answer["header"]["error_code"].is_null(), "{answer}");
+    assert_eq!(enrol_of(&answer)["disclose"], json!(["entry:name"]));
+
+    let refused = |params: Value, field: &str| {
+        let answer = render_wish(&params);
+        assert_eq!(
+            answer["header"]["error_code"], "app_declaration_invalid",
+            "{answer}"
+        );
+        let text = answer["messages"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains(&format!("\"field\": \"{field}\"")), "{text}");
+    };
+    let mut doc = wish["params"].clone();
+    doc["identity"] = json!({"standard": {"protocol": "AIEOS"},
+                             "identity": {"names": {"first": "Ava"}}});
+    refused(doc, "identity");
+    let mut odd = wish["params"].clone();
+    odd["identity_entries"] = json!([{"class": "motivation", "value": {"text": "x"}}]);
+    refused(odd, "identity_entries");
+    // Review fix round 1 (GH #1713): an entry the enrolment would drop is
+    // refused here, by the field -- a name without a known part, a sentence
+    // without text. Dropped one level down, the agent grew without the
+    // identity its wish named.
+    for bad in [
+        json!([{"class": "name", "value": {"text": "Ava"}}]),
+        json!([{"class": "name", "value": {"part": "title", "text": "Ava"}}]),
+        json!([{"class": "core", "value": {"text": "  "}}]),
+    ] {
+        let mut p = wish["params"].clone();
+        p["identity_entries"] = bad;
+        refused(p, "identity_entries");
+    }
+    // ... and the tool schema a model reads names the field the recipe takes,
+    // never the one it refuses.
+    let schemas = read_json(&repo("templates/tools/schemas/config.json"));
+    let schema = schemas["params"]["script_inline"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        schema.contains("`identity_entries`"),
+        "build_topology names identity_entries"
+    );
+    assert!(
+        !schema.contains("`identity`,"),
+        "build_topology still offers identity"
+    );
+    assert!(
+        !schema.contains("simple-agent@2"),
+        "build_topology names the old major"
+    );
 }
 
 #[test]
@@ -1737,7 +2105,7 @@ async fn wait_sealed(h: &meclaw_testing::ColonyHandle) -> usize {
 fn embedding_app_wish() -> Value {
     let example = read_json(&repo("examples/simple-agent-colony/wish.json"))["params"].clone();
     let figure = read_json(&repo("templates/figure/config.json"));
-    json!({"scope": "/os/orgs/o/members/m", "app": "fig", "template": "figure@2.1.12",
+    json!({"scope": "/os/orgs/o/members/m", "app": "fig", "template": "figure@3.0.0",
            "screen": "display", "ctx": {"model": "example-provider/brain-model"},
            "declaration": {}, "credential": example["credential"],
            "override_params": {"world": {"figure_id": "fig", "world_id": "w", "role": "npc"}},
@@ -2161,14 +2529,14 @@ fn sa2_install_app_takes_the_agents_own_id_and_refuses_two() {
         return;
     }
     let mut p = embedding_app_wish();
-    p["override_params"]["simple-agent/enrol"] =
-        json!({"agent_id": "coordinator", "identity": {"name": "Coordinator"}});
+    p["override_params"]["simple-agent/enrol"] = json!({"agent_id": "coordinator",
+        "identity_entries": [{"class": "name", "value": {"part": "first", "text": "Coordinator"}}]});
     let answer = render_install(&p);
     assert!(answer["header"]["error_code"].is_null(), "{answer}");
     let o = app_overrides(&answer);
     assert_eq!(o["simple-agent/door"]["agent_id"], "coordinator", "{o:#}");
     assert_eq!(
-        o["simple-agent/enrol"]["identity"]["name"], "Coordinator",
+        o["simple-agent/enrol"]["identity_entries"][0]["value"]["text"], "Coordinator",
         "{o:#}"
     );
     assert!(

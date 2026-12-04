@@ -18,6 +18,9 @@
 //! `conversations`) and the door `in_conversations`: nine doors, seventeen
 //! exits, twenty-six edges, read off the two contracts by
 //! `a_grown_container_level_carries_every_rim_lane_its_template_declares`.
+//! GH #1552 adds the three entry lanes of the affinity record
+//! (`entry_proposed`, `entry_changed`, `entries_result`) as exits org and
+//! member declare: nine doors, twenty exits, twenty-nine edges.
 //!
 //! Nothing was red, and the reason is worth naming: the table is pinned byte
 //! for byte against `examples/organism/grow-*.json`
@@ -171,9 +174,9 @@ fn a_grown_container_level_draws_no_exit_for_pack_ack_or_prune() {
         }
         assert_eq!(
             (down(edges, name).len(), exits.len(), edges.len()),
-            (9, 17, 26),
+            (9, 20, 29),
             "a {level} grown by grow_level no longer renders nine doors and \
-             seventeen exits: the exits are {exits:?}"
+             twenty exits: the exits are {exits:?}"
         );
     }
     // One level further in, GH #889 took the same exit: an assistant grown by
@@ -240,8 +243,8 @@ fn the_recipe_and_the_import_tool_render_the_same_member_edges() {
     };
     assert_eq!(
         want.len(),
-        26,
-        "the import tool stopped writing twenty-six edges — re-read it before \
+        29,
+        "the import tool stopped writing twenty-nine edges — re-read it before \
          trusting this comparison"
     );
     assert_eq!(

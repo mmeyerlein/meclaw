@@ -767,3 +767,347 @@ fn simple_agent_keeps_the_collector_without_the_wake() {
         "no cell of simple-agent declares `contract.parks_context` (OR-NL-187): {privileged:?}"
     );
 }
+
+// ───────────────────────────── the frozen affinity (W4 abnehmer, GH #1713)
+
+/// The frozen affinity the frozen `simple-agent@1.1.4` keeps (affinity 4.0.0
+/// takes entries instead of a whole document; the 1.x door still enrols with
+/// `upsert_entity` and an `aieos` document).
+const FROZEN_AFFINITY: &str = "affinity@3.13.0";
+
+/// W4 abnehmer (#1713): `simple-agent@1.1.4` pins `affinity@3.13.0`, the tree
+/// ships that number as a frozen directory, and the instantiated agent resolves
+/// its `./affinity` there -- a gate that still takes the whole-document
+/// `upsert_entity` the frozen door sends -- not at the living line.
+#[test]
+fn the_frozen_simple_agent_still_enrols_at_its_frozen_affinity() {
+    if !shipped() || !repo("templates/simple-agent@1.1.4/config.json").is_file() {
+        return;
+    }
+    let pin = read_json(&repo("templates/simple-agent@1.1.4/affinity/config.json"));
+    assert_eq!(
+        pin["cell"]["template"], FROZEN_AFFINITY,
+        "the frozen simple-agent stays on its frozen affinity"
+    );
+    let frozen = repo(&format!("templates/{FROZEN_AFFINITY}"));
+    let decl = read_json(&frozen.join("template.json"));
+    assert_eq!(
+        (decl["name"].as_str(), decl["version"].as_str()),
+        (
+            Some("affinity"),
+            FROZEN_AFFINITY.split_once('@').map(|(_, number)| number)
+        ),
+        "the frozen directory declares its own name and number"
+    );
+    let door = std::fs::read_to_string(repo("templates/simple-agent@1.1.4/door/config.json"))
+        .expect("the frozen door");
+    assert!(
+        door.contains("upsert_entity") && door.contains("aieos"),
+        "the frozen door enrols with a whole document"
+    );
+    let (_td, agent) = instantiated_from("templates/simple-agent@1.1.4");
+    for cell in ["gate", "store", "brief", "push", "porter"] {
+        let mut got = read_json(&agent.join("affinity").join(cell).join("config.json"));
+        let mut want = read_json(&frozen.join(cell).join("config.json"));
+        // The ref's `override_params` (runner_mode) is the only difference.
+        got["params"]["runner_mode"] = Value::Null;
+        want["params"]["runner_mode"] = Value::Null;
+        assert_eq!(got, want, "affinity/{cell} resolves to {FROZEN_AFFINITY}");
+    }
+    let gate = std::fs::read_to_string(frozen.join("gate/config.json")).expect("gate");
+    assert!(
+        gate.contains("upsert_entity"),
+        "the frozen gate takes the document"
+    );
+}
+
+/// W4 abnehmer (#1713): the cascade never raises a pin that names a frozen
+/// number (`scripts/pipeline/versions.py`), so every live pin on
+/// `affinity@3.13.0` is raised by hand. Outside the frozen directories, every
+/// `"affinity@<x.y.z>"` in `templates/` and `examples/` names the living
+/// affinity, and none names the frozen one. Red until the living affinity is
+/// 4.0.0 (the merge of the akte bundle gives that number).
+#[test]
+fn no_live_pin_is_left_on_the_frozen_affinity() {
+    if !shipped() || !repo("templates").is_dir() || !repo("examples").is_dir() {
+        eprintln!("SKIP: templates/ or examples/ is not in this tree");
+        return;
+    }
+    let living = read_json(&repo("templates/affinity/template.json"))["version"]
+        .as_str()
+        .expect("a version")
+        .to_string();
+    let frozen = read_json(&repo(&format!("templates/{FROZEN_AFFINITY}/template.json")))["version"]
+        .as_str()
+        .expect("a frozen version")
+        .to_string();
+    fn jsons(dir: &std::path::Path, top: bool, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("readable") {
+            let p = entry.expect("entry").path();
+            if p.is_dir() {
+                // A frozen version directory keeps its pins (`<name>@<x.y.z>`).
+                if top
+                    && p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().contains('@'))
+                {
+                    continue;
+                }
+                jsons(&p, false, out);
+            } else if p.extension().is_some_and(|e| e == "json") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    jsons(&repo("templates"), true, &mut files);
+    jsons(&repo("examples"), false, &mut files);
+    let needle = "\"affinity@";
+    let mut wrong = Vec::new();
+    let mut seen = 0;
+    for f in files {
+        let raw = std::fs::read_to_string(&f).expect("a json file");
+        for (at, _) in raw.match_indices(needle) {
+            let ver: String = raw[at + needle.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            seen += 1;
+            if ver != living || ver == frozen {
+                wrong.push(format!("{}: affinity@{ver}", f.display()));
+            }
+        }
+    }
+    assert!(seen > 0, "the member and the example pin affinity");
+    assert!(
+        wrong.is_empty(),
+        "live pins not on the living affinity@{living}:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// Strang abnehmer (#1713, affinity 4.0.0) -- the answer of affinity's `list`
+/// keeps its form across the move from a document to entries.
+///
+/// `presenter/stage` reads the screen topic `people` off that answer and is
+/// not rebuilt for affinity 4: its candidates ask `{"op": "list"}`, take the
+/// rows under `people`, bind `$.name` per row and `people.0` as the card
+/// (`person.name`). So the answer is `{op: "list", ok: true, people: [{name}]}`
+/// -- one key per person, the name made of the released `name` entries.
+///
+/// Driven through the SHIPPED `affinity/brief` over stdin, one phase per run,
+/// against a store double that answers every read generically and holds no
+/// `aieos` column (a read of one fails, the way the real store refuses an
+/// unknown column). The person is invented.
+mod list_shape {
+    use meclaw_core::serde_json::{self, Value, json};
+    use meclaw_testing::{emit_all, shipped_script};
+
+    const BRIEF: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../templates/affinity/brief/config.json"
+    );
+    const STAGE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../templates/presenter/stage/config.json"
+    );
+
+    const ASKER: &str = "agent:sam";
+    const SUBJECT: &str = "entity:jonas";
+
+    fn read(path: &str) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).expect("readable")).expect("json")
+    }
+
+    fn params() -> Value {
+        let mut p = read(BRIEF)["params"].clone();
+        p.as_object_mut().expect("params").remove("script_inline");
+        p
+    }
+
+    /// The store: one person, its name entries, a release of `entry:name`.
+    fn tables() -> Vec<(&'static str, Vec<Value>)> {
+        let name = |id: &str, part: &str, text: &str| {
+            json!({"id": id, "entity_ref": SUBJECT, "class": "name",
+               "value": json!({"part": part, "text": text}).to_string(),
+               "origin": "said", "status": "valid",
+               "audience_set": json!([ASKER]).to_string(),
+               "release": "companion", "purpose": json!(["conduct"]).to_string(),
+               "supersedes": "", "superseded_by": "", "valid_from": "",
+               "valid_until": "", "expires_at": "",
+               "recorded_at": "2026-11-10T10:00:00Z"})
+        };
+        vec![
+            (
+                "entities",
+                vec![
+                    json!({"entity_id": SUBJECT, "kind": "person", "display_name": "Jonas Berg",
+                        "status": "active", "mx": "{}",
+                        "recorded_at": "2026-11-01T00:00:00Z"}),
+                ],
+            ),
+            (
+                "disclosure",
+                vec![
+                    json!({"id": "d1", "entity_id": SUBJECT, "field_path": "entry:name",
+                        "mode": "share", "decided_at": "2026-11-01T00:00:00Z",
+                        "audience": "*", "audience_set": null}),
+                ],
+            ),
+            (
+                "entries",
+                vec![
+                    name("en-000000000001", "first", "Jonas"),
+                    name("en-000000000002", "last", "Berg"),
+                ],
+            ),
+            ("trust", vec![]),
+        ]
+    }
+
+    fn matches(row: &Value, filter: &Value) -> bool {
+        let Some(filter) = filter.as_object() else {
+            return true;
+        };
+        filter.iter().all(|(col, want)| {
+            let have = row.get(col).cloned().unwrap_or(Value::Null);
+            match want.get("in").and_then(Value::as_array) {
+                Some(any) => any.contains(&have),
+                None => &have == want,
+            }
+        })
+    }
+
+    /// A generic read: filter and project; a column the table lacks fails.
+    fn answer(op: &Value) -> Value {
+        if op["operation"] == "traverse" {
+            return json!([]);
+        }
+        assert_eq!(op["operation"], "select", "an unexpected store call: {op}");
+        let table = op["table"].as_str().unwrap_or_default();
+        let rows = tables()
+            .into_iter()
+            .find(|(t, _)| *t == table)
+            .unwrap_or_else(|| panic!("the list read an unknown table: {op}"))
+            .1;
+        let cols: Vec<String> = op["columns"]
+            .as_array()
+            .map(|c| {
+                c.iter()
+                    .filter_map(|c| c.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Value::Array(
+            rows.into_iter()
+                .filter(|r| matches(r, &op["where"]))
+                .map(|r| {
+                    if cols.is_empty() {
+                        return r;
+                    }
+                    let mut out = json!({});
+                    for c in &cols {
+                        out[c] = r
+                            .get(c)
+                            .unwrap_or_else(|| panic!("`{table}` holds no column `{c}`: {op}"))
+                            .clone();
+                    }
+                    out
+                })
+                .collect(),
+        )
+    }
+
+    /// `{"op": "list"}` on `in_brief`, run to its answer.
+    fn list() -> Value {
+        let mut doc = json!({
+            "target": "/m/affinity/brief", "ttl": 64, "params": params(),
+            "header": {"hop": {"route": "in_brief"},
+                       "context": {"asker": ASKER, "audience_set": json!([ASKER]).to_string()}},
+            "messages": [{"origin": "assistant", "type": "tool_call", "id": "c1",
+                          "text": "{\"op\": \"list\"}"}],
+        });
+        for _ in 0..16 {
+            let out = emit_all(&shipped_script(BRIEF), &doc);
+            if let Some(a) = out.iter().find(|m| m["header"]["route"] == "answer") {
+                return a.clone();
+            }
+            let asked: Vec<&Value> = out
+                .iter()
+                .filter(|m| {
+                    m["header"]["route"] == "astore"
+                        && m["header"]["phase"].as_str() != Some("audit")
+                })
+                .collect();
+            assert_eq!(asked.len(), 1, "one store read per phase: {out:#?}");
+            let h = &asked[0]["header"];
+            let op: Value = serde_json::from_str(
+                asked[0]["messages"][0]["text"]
+                    .as_str()
+                    .expect("a store op"),
+            )
+            .expect("json");
+            doc = json!({
+                "target": "/m/affinity/brief", "ttl": 64, "params": params(),
+                "header": {"hop": {"route": "result", "operation": op["operation"]},
+                           "context": {"affinity_origin": "brief", "aff_phase": h["phase"],
+                                       "aff_subject": h["subject"], "aff_audience": h["audience"],
+                                       "aff_channel": h["channel"], "aff_slots": h["slots"],
+                                       "aff_carry": h["carry"], "aff_subscriber": h["subscriber"]}},
+                "messages": [{"origin": "tool", "type": "tool_result", "id": "s",
+                              "text": answer(&op).to_string()}],
+            });
+        }
+        panic!("the list never answered");
+    }
+
+    /// Every candidate of the screen topic `people`, wherever the stage lists it.
+    fn people_candidates(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Object(o) => {
+                if o.get("topic").and_then(Value::as_str) == Some("people")
+                    && let Some(c) = o.get("candidates").and_then(Value::as_array)
+                {
+                    out.extend(c.iter().cloned());
+                }
+                o.values().for_each(|x| people_candidates(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| people_candidates(x, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_list_answer_keeps_its_shape() {
+        if !std::path::Path::new(BRIEF).is_file() || !std::path::Path::new(STAGE).is_file() {
+            return;
+        }
+        // The reader's half: what the stage takes from the answer.
+        let mut candidates = Vec::new();
+        people_candidates(&read(STAGE), &mut candidates);
+        assert!(!candidates.is_empty(), "the stage shows `people`");
+        for c in &candidates {
+            let source = &c["source"];
+            assert_eq!(source["read"], "affinity", "{c}");
+            assert_eq!(
+                source["body"]["messages"][0]["text"], "{\"op\": \"list\"}",
+                "{c}"
+            );
+            match c["key"].as_str() {
+                Some("known") => {
+                    assert_eq!(source["rows"], "people", "{c}");
+                    assert_eq!(c["children"][0]["bind"]["k"], "$.name", "{c}");
+                }
+                Some("person") => {
+                    assert_eq!(source["value"], "people.0", "{c}");
+                    assert_eq!(c["bind"]["title"], "person.name", "{c}");
+                }
+                other => panic!("a candidate the pin does not know: {other:?} {c}"),
+            }
+        }
+        // The writer's half: the answer the brief gives on entries.
+        let a = list();
+        assert_eq!(a["op"], "list", "{a:#}");
+        assert_eq!(a["ok"], true, "{a:#}");
+        assert_eq!(a["people"], json!([{"name": "Jonas Berg"}]), "{a:#}");
+    }
+}

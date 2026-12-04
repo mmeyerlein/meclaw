@@ -1,17 +1,25 @@
-//! #1417 -- the screen judge tells each form by what the person asks for.
+//! #1417 -- the screen form is told by what the person asks for.
 //!
 //! WHY this file exists (live-2 T5, round 2b: form 0.80 under the 0.85 bar): the
 //! set's json_schema `description` of `screen_form` told each form by the
 //! REQUEST (asks to be shown / asks about entries of their own / asks about the
-//! world / asks for nothing to look up), while the core's `FORMS` -- the lines
-//! `INSTRUCTIONS` is built from -- told `referring` by the RESULT ("a list or a
-//! plan too long to read aloud") and called "anything personal" `none`. The two
-//! texts the judge read in one call contradicted each other.
+//! world / asks for nothing to look up), while the core's screen judge told
+//! `referring` by the RESULT ("a list or a plan too long to read aloud") and
+//! called "anything personal" `none`. The two texts in one call contradicted
+//! each other.
 //!
-//! 1. The instructions the judge sends are pinned byte for byte (golden below).
-//! 2. A lock on their shape: four forms in the order active, accompanying,
-//!    referring, none (the json_schema enum order), each told by what the person
-//!    asks for, `referring` by the person's own entries.
+//! w4 #1719 (contract moved): the screen judge and its model are gone; the form
+//! is the product choice `screen_form` that `./route` asks in the decider's one
+//! call. The core keeps no text of its own for the forms, so there is nothing
+//! left to contradict: the pin now holds that the product's words reach the
+//! decider unchanged (was: the screen judge's instructions, byte for byte, and
+//! their shape).
+//!
+//! 1. The question and the four forms the product writes are the decider's
+//!    question and options, byte for byte.
+//! 2. The core adds no form text of its own: whatever forms a product writes
+//!    are the decider's whole question (fix round 1, review B M3: the request
+//!    wording itself is the set's, pinned in the set's tests).
 
 // harness_fold: #[path = "support/assemble_cell.rs"]
 #[allow(unused_imports)]
@@ -20,60 +28,67 @@ use crate::assemble_cell; // harness_fold: mod assemble_cell;
 use assemble_cell::{lane, run_cell};
 use serde_json::{Value, json};
 
-const JUDGE: &str = "templates/talky/screen_judge/config.json";
+const ROUTE: &str = "templates/talky/route/config.json";
 
-const INSTRUCTIONS: &str = "You decide at once how the screen beside a spoken answer takes part in the answer to one request. Each form is told by what the person asks for, never by how long the answer is. Answer only with the JSON object {\"screen_form\": <form>}, the form one of:\n- active: the person asks to see something or to be shown it (show me ...): the screen is the answer and takes the focus\n- accompanying: the person asks about the world (the weather, a price, a place, a timer): the voice answers by itself and the screen adds a picture beside it\n- referring: the person asks about entries of their own (their appointments, their free time, their tasks, their lists): the voice says the gist or the next one and the screen holds them all\n- none: the person asks for nothing to look up or keep: talk that wants something felt, told or shared\nSmall talk, greetings, feelings, thanks and stories: none. A short follow-up means what the earlier conversation and the screen make of it. When no screen topic fits what the person wants: none. Never guess.";
+const QUESTION: &str = "How does the screen beside the spoken answer take part in it?";
 
-fn judged_turns() -> Value {
-    let mut doc = lane(
-        "in_view",
-        json!({"state": "What is on tomorrow?", "asked_at": "1800000000000"}),
+fn forms() -> Value {
+    json!({
+        "active": "the person asks to see something or to be shown it (show me ...): the screen is the answer and takes the focus",
+        "accompanying": "the person asks about the world (the weather, a price, a place, a timer): the voice answers by itself and the screen adds a picture beside it",
+        "referring": "the person asks about entries of their own (their appointments, their free time, their tasks, their lists): the voice says the gist or the next one and the screen holds them all",
+        "none": "the person asks for nothing to look up or keep: talk that wants something felt, told or shared"
+    })
+}
+
+fn asked() -> Value {
+    let choice = json!({"screen_form": {"question": QUESTION, "options": forms(),
+                                        "fallback": "unknown"}});
+    let turn = lane(
+        "in_turn",
+        json!({}),
         json!({"turn_id": "c-1", "channel": "tg:1", "audience_set": "[\"m-1\"]"}),
-        json!([]),
+        json!([{"origin": "user", "type": "text", "text": "What is on tomorrow?"}]),
     );
-    // D58 GH #1480: the curator's view for talky's target `decide`, the
-    // screen topics as the leaf of the source `presenter`.
-    doc["system"] = json!({"decide": {"presenter": {"text": json!([
-        {"name": "calendar", "purpose": "the person's appointments"}]).to_string()}}});
-    doc
-}
-
-fn instructions() -> String {
-    let out = run_cell(JUDGE, &[("enabled", json!("1"))], judged_turns()).0;
+    let out = run_cell(ROUTE, &[("choices", choice)], turn).0;
     assert_eq!(out.len(), 1, "{out:?}");
-    out[0]["system"]["instructions"]["text"]
-        .as_str()
-        .expect("instructions")
-        .to_string()
+    out[0]["decide"]["questions"]["choices.screen_form"].clone()
 }
 
 #[test]
-fn the_screen_judge_instructions_are_pinned() {
-    assert_eq!(instructions(), INSTRUCTIONS);
+fn the_screen_form_choice_reaches_the_decider_as_written() {
+    let q = asked();
+    assert_eq!(q["kind"], "choice", "{q}");
+    assert_eq!(q["instructions"], QUESTION, "{q}");
+    assert_eq!(q["options"], forms(), "{q}");
 }
 
+/// Fix round 1 (w4 #1719, review B M3; was: the forms the test itself wrote
+/// are told by the request -- a property of the fixture, not of the core): the
+/// core adds no form text of its own. Whatever the product writes -- here
+/// forms that say nothing of a request -- is the decider's whole question, no
+/// key and no word beside it.
 #[test]
-fn the_forms_are_told_by_what_the_person_asks_for() {
-    let text = instructions();
-    let forms: Vec<(&str, &str)> = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("- "))
-        .filter_map(|l| l.split_once(": "))
-        .collect();
-    let names: Vec<&str> = forms.iter().map(|(n, _)| *n).collect();
-    assert_eq!(
-        names,
-        ["active", "accompanying", "referring", "none"],
-        "{text}"
+fn the_core_adds_no_form_text_of_its_own() {
+    let own = json!({
+        "first": "form one",
+        "second": "form two -- a list or a plan too long to read aloud",
+        "third": "form three"
+    });
+    let choice = json!({"screen_form": {"question": "Pick one.", "options": own.clone(),
+                                        "fallback": "unknown"}});
+    let turn = lane(
+        "in_turn",
+        json!({}),
+        json!({"turn_id": "c-1", "channel": "tg:1", "audience_set": "[\"m-1\"]"}),
+        json!([{"origin": "user", "type": "text", "text": "What is on tomorrow?"}]),
     );
-    for (name, says) in &forms {
-        assert!(
-            says.starts_with("the person asks"),
-            "{name} is told by the request: {says}"
-        );
-    }
-    let referring = forms[2].1;
-    assert!(referring.contains("entries of their own"), "{referring}");
-    assert!(!referring.contains("too long"), "{referring}");
-    assert!(!text.contains("anything personal"), "{text}");
+    let out = run_cell(ROUTE, &[("choices", choice)], turn).0;
+    assert_eq!(out.len(), 1, "{out:?}");
+    let q = &out[0]["decide"]["questions"]["choices.screen_form"];
+    assert_eq!(
+        q,
+        &json!({"kind": "choice", "instructions": "Pick one.", "options": own}),
+        "the product's words and nothing else"
+    );
 }

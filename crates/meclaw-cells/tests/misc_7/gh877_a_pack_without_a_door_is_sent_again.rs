@@ -264,7 +264,7 @@ fn entities_round(retry: &str, recorded_at: &str, booked: &str) -> Vec<Value> {
                                    "aff_carry": json!({"subs": [sub]}).to_string()}},
             "ttl": 64,
             "messages": [{"origin": "tool", "type": "tool_result", "id": "",
-                          "text": json!([{"entity_id": "entity:alex", "aieos": "{}",
+                          "text": json!([{"entity_id": "entity:alex",
                                           "mx": "{}", "recorded_at": recorded_at}])
                                   .to_string()}],
         }),
@@ -1033,10 +1033,12 @@ fn the_seeded_row_has_the_derived_id() {
                                          "slots": ["identity"]}).to_string()}],
         }),
     );
+    // GH #1728: the writes of an act ride as the turns of one store message.
     let inserted: Vec<Value> = out
         .iter()
         .filter(|m| m["header"]["route"] == "astore")
-        .map(store_args)
+        .flat_map(|m| m["messages"].as_array().cloned().unwrap_or_default())
+        .map(|t| store_args(&json!({"messages": [t]})))
         .filter(|a| a["operation"] == "insert" && a["table"] == "subscribers")
         .collect();
     assert_eq!(inserted.len(), 1, "{out:?}");
@@ -2310,7 +2312,7 @@ async fn a_persona_after_the_birth_reaches_every_rim() {
         &mut s.sink,
         json!({"op": "upsert_entity", "entity_id": "entity:aiden", "kind": agent["kind"],
                "display_name": agent["display_name"], "owner_member": agent["owner_member"],
-               "aieos": agent["aieos"], "mx": mx, "source": "curated", "confidence": 100}),
+               "mx": mx, "source": "curated", "confidence": 100}),
     )
     .await;
 

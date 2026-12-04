@@ -75,7 +75,17 @@ const SCHEMAS_CONFIG: &str = "../../templates/memory-hive/schemas/config.json";
 /// open keys), so the model now classifies the fact itself (`wellbeing:
 /// true`). The rule and its two examples -- one fact that says how the person
 /// is doing, one that does not -- cost 257 characters: 2,341 became 2,598.
-const LENGTH_BOUND: usize = 2_600;
+///
+/// Raised a fifth time for GH #1724: `subject` was required and explained
+/// nowhere, and the rendered example showed it empty, so a model left it out
+/// and `extract-glue` refused the fact. The rule and its one example cost 126
+/// characters: 2,598 became 2,724.
+///
+/// Raised a sixth time for GH #1724 (OR-W4-101): with the rule in place a
+/// measured model still wrote "Person" for the person it talks to, or left the
+/// subject out on the turns about them. One example by name for your person
+/// and one line against role words cost 145 characters: 2,724 became 2,869.
+const LENGTH_BOUND: usize = 2_875;
 
 /// `${VAR:-default}` becomes the default, a bare `${VAR}` becomes the empty string --
 /// the same substitution the colony performs when it instantiates the template.

@@ -439,6 +439,7 @@ class MeasuredOnTheLane(GateCase):
         patcher = mock.patch.object(gate.lane, "exec_stream", side_effect=exec_stream)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.lane_guard_without_disk()
 
     def test_the_kern_sends_the_measured_durations(self):
         self.kern_plan()

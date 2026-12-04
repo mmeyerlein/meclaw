@@ -5,6 +5,7 @@
 pub mod file_road;
 pub mod gh1225_every_fact_of_an_agent_round_keeps_its_source;
 pub mod gh1276_a_member_turn_passes_no_cold_code_cell;
+pub mod gh1727_a_late_note_reaches_the_curators;
 pub mod gh929_every_budget_segment_fits_its_reserve;
 pub mod gh946_a_round_change_close_fits_its_budget;
 pub mod gh953_a_round_change_closes_after_the_last_answer;

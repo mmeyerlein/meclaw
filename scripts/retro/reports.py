@@ -10,10 +10,17 @@ to be able to read:
 Anything else in the folder -- a plan, a hand-over, a preparation note -- is
 not a strand and is left alone.
 
-The form/substance split of the findings is a HEURISTIC over a wording
-vocabulary, not a judgement: finding 01 section 3.4 classified 111 findings by
-hand and found 45 percent form. The number here is meant to move with that
-share, not to reproduce it exactly, and the README says so.
+The form/substance split of the findings is the reviewer's own mark, set per
+finding as `[Form]` or `[Inhalt]` (d82 R-82-2). Only the first review round
+counts: every section whose heading names a review before the first fix
+round (a review in two parts counts whole); a fix round after it is no
+review. A finding is every bullet, numbered item or table row under a
+severity heading (Critical, Important, Minor, ...) of that round, with or
+without an id; "checked and ok", the verdict and the outsourced line are no
+findings. A review without severity headings (the older id shape) counts its
+id'd findings. A finding without a mark, or with both, is counted apart and
+never classified from its words: a word list measured noise
+(plans/d82-2026-11-27/anker/leser-form.md section 1).
 """
 
 from __future__ import annotations
@@ -41,13 +48,37 @@ FINDING = re.compile(
     r"(C|M|N|F|I|R\d-[CMNF]|Critical|Blocker|Major|Minor|Nit|Fund|Befund)"
     r"\s?(\d+)\b", re.IGNORECASE)
 
-#: Wording, not behaviour: the vocabulary of a form finding.
-FORM_WORDS = re.compile(
-    r"wortlaut|formulier|tippfehler|schreibweise|changelog|kommentar|docstring"
-    r"|jsdoc|doc-comment|rustfmt|\bfmt\b|byte-deckel|deckel|namen?sgebung"
-    r"|benennung|heisst|umbenenn|readme|satzstellung|sprache|englisch|deutsch"
-    r"|typo|link|zeilenumbruch|markdown",
-    re.IGNORECASE)
+#: The reviewer's mark on a finding: `[Form]` or `[Inhalt]`, anywhere in the
+#: finding's block (heading, table row or the sentences under it).
+MARK = re.compile(r"\[(form|inhalt)\]", re.IGNORECASE)
+
+#: A markdown heading and its level.
+HEADING = re.compile(r"^(#+)\s")
+
+#: The heading that opens the review section.
+REVIEW_HEADING = re.compile(r"^(#+)\s.*\bReview\b", re.IGNORECASE)
+
+#: The heading of a later round: from here on nothing is the first review.
+FIX_ROUND = re.compile(r"^#+\s.*\b(?:Fix-Runde|Fix round|Re-Review|Delta-Review)\b",
+                       re.IGNORECASE)
+
+#: A severity heading: the findings of the review stand under it. This names
+#: the structure of the review form, not the meaning of a finding.
+SEVERITY = re.compile(r"^(#+)\s*(?:\d+[.)]\s*)?(?:\*\*)?"
+                      r"(?:Critical|Important|Minor|Blocker|Major|Nits?)\b", re.IGNORECASE)
+
+#: A top-level list item (bullet or numbered) or a table row.
+ITEM = re.compile(r"^ ?(?:[-*+]|\d+[.)])\s+\S")
+ROW = re.compile(r"^\s*\|")
+SEPARATOR = re.compile(r"^\s*\|[\s:|-]+\|?\s*$")
+
+#: An item that says there is nothing: `(keine)`, `- none`, `- —`.
+EMPTY_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])?\s*\(?\s*(?:keine|none|—|-)?\s*\)?\s*$",
+                        re.IGNORECASE)
+
+#: The verdict and the outsourced line end a finding; they are none.
+CLOSING = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*)?(?:Verdikt|Verdict|Outsourced findings)\b",
+                     re.IGNORECASE)
 
 
 def head_block(text: str) -> dict:
@@ -136,45 +167,137 @@ def strands(wave_dir: Path) -> list[dict]:
     return found
 
 
+def _first_section(text: str) -> str | None:
+    """The first review round: every section whose heading names a review,
+    up to the next heading of the same or a higher level, before the first
+    fix round; joined. None when no heading names a review."""
+    lines = text.splitlines()
+    stop = next((i for i, line in enumerate(lines) if FIX_ROUND.match(line)), len(lines))
+    lines = lines[:stop]
+    parts = []
+    i = 0
+    while i < len(lines):
+        hit = REVIEW_HEADING.match(lines[i])
+        if not hit:
+            i += 1
+            continue
+        level = len(hit.group(1))
+        end = len(lines)
+        for j in range(i + 1, len(lines)):
+            head = HEADING.match(lines[j])
+            if head and len(head.group(1)) <= level:
+                end = j
+                break
+        parts.append("\n".join(lines[i + 1:end]))
+        i = end
+    return "\n".join(parts) if parts else None
+
+
 def _review_text(strand: dict) -> str:
-    """The review of a strand: its own document, else the report's section."""
+    """The first review round of a strand: in its own review document (the
+    whole document up to a fix round when no heading names the review), else
+    in its report."""
     if strand["review"] is not None:
-        return strand["review"].read_text(encoding="utf-8", errors="replace")
+        text = strand["review"].read_text(encoding="utf-8", errors="replace")
+        section = _first_section(text)
+        if section is not None:
+            return section
+        lines = text.splitlines()
+        stop = next((i for i, line in enumerate(lines) if FIX_ROUND.match(line)), len(lines))
+        return "\n".join(lines[:stop])
     text = strand["report"].read_text(encoding="utf-8", errors="replace")
-    hit = re.search(r"^##+\s*Review\b(.*)", text, re.MULTILINE | re.DOTALL)
-    return hit.group(1) if hit else ""
+    return _first_section(text) or ""
 
 
-def _blocks(text: str) -> dict[str, list[str]]:
-    """The findings of one review, keyed by their id.
+def _id(hit) -> str:
+    return hit.group(1).upper()[:1] + hit.group(2)
 
-    A review names a finding up to three times -- once in a summary table,
-    once as the heading of its own section, once in a closing list. They are
-    ONE finding, so the id is the key and every mention feeds the same block.
-    Everything under a heading until the next one belongs to it: the sentence
-    that says what is wrong lives there, not in the heading.
+
+def _blocks(text: str) -> dict:
+    """The findings of one review round, each with the lines that belong to it.
+
+    Under a severity heading every top-level bullet, numbered item, table
+    row (not its header or separator) and sub-heading opens a finding; the
+    lines after it until the next one belong to it. A heading of the same or
+    a higher level ends the severity zone ("checked and ok" is no finding).
+    A finding with an id (`C1`, `M2`, `Critical 1` ...) is keyed by it: a
+    review that names it in a summary table, a heading and a closing list
+    names ONE finding. A review without any severity heading counts its id'd
+    findings only.
     """
-    out: dict[str, list[str]] = {}
+    lines = text.splitlines()
+    zoned = any(SEVERITY.match(line) for line in lines)
+    out: dict = {}
+    zone = None
     current = None
-    for line in text.splitlines():
+    for i, line in enumerate(lines):
+        head = HEADING.match(line)
+        if head:
+            level = len(head.group(1))
+            current = None
+            if SEVERITY.match(line):
+                zone = level
+                continue
+            if zone is not None and level <= zone:
+                zone = None
+            if zone is None and zoned:
+                continue
+            hit = FINDING.match(line)
+            if hit:
+                current = _id(hit)
+            elif zone is not None:
+                current = ("heading", i)
+            if current is not None:
+                out.setdefault(current, []).append(line)
+            continue
+        if CLOSING.match(line):
+            current = None
+            continue
+        if zone is None and zoned:
+            continue
         hit = FINDING.match(line)
         if hit:
-            current = (hit.group(1).upper()[:1] + hit.group(2))
+            current = _id(hit)
             out.setdefault(current, []).append(line)
             continue
-        if line.startswith("#"):
-            current = None
-        elif current:
+        if zone is not None:
+            if ROW.match(line):
+                header = i + 1 < len(lines) and SEPARATOR.match(lines[i + 1])
+                current = None
+                if not header and not SEPARATOR.match(line):
+                    current = ("row", i)
+                    out[current] = [line]
+                continue
+            if ITEM.match(line):
+                current = None
+                if not EMPTY_ITEM.match(line):
+                    current = ("item", i)
+                    out[current] = [line]
+                continue
+        if current is not None:
             out[current].append(line)
     return out
 
 
-def findings(wave_dir: Path) -> tuple[int, int]:
-    """(all findings, form findings) over every review of the wave."""
-    total = form = 0
+def findings(wave_dir: Path) -> dict[str, int]:
+    """The findings of every review of the wave by the reviewer's mark:
+    {"form", "content", "unmarked"}. The mark comes from the line that
+    opens the finding: one kind of mark there counts, both kinds there make
+    the finding unmarked; a mark quoted below it changes nothing. Only an
+    opening line without a mark lets the first mark of the body count (an id
+    heading with the mark in the sentence below it). A block without any
+    mark is unmarked."""
+    out = {"form": 0, "content": 0, "unmarked": 0}
     for strand in strands(wave_dir):
         for lines in _blocks(_review_text(strand)).values():
-            total += 1
-            if FORM_WORDS.search("\n".join(lines)):
-                form += 1
-    return total, form
+            kinds = {m[1].lower() for m in MARK.finditer(lines[0])} if lines else set()
+            if not kinds:
+                first = MARK.search("\n".join(lines[1:]))
+                kinds = {first[1].lower()} if first else set()
+            if len(kinds) != 1:
+                out["unmarked"] += 1
+            elif kinds == {"form"}:
+                out["form"] += 1
+            else:
+                out["content"] += 1
+    return out

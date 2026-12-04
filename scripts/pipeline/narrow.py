@@ -86,7 +86,9 @@ lines, every test term's reasons) and in the selection's narrowing state:
         source closure, not the SHA); the parents merge without a conflict and
         the merge commit changes no Rust path beyond that union (the merge
         point's version, changelog and corpus files are non-Rust and planned by
-        the floor). Planned over `<merge base>..HEAD` plus `<base>..HEAD`.
+        the floor). Planned over `<merge base>..HEAD` plus `<base>..HEAD`;
+        from the strand tip (`merge.gate_base`, base = the second parent)
+        over `<tip>..HEAD` alone, like a strand gate (d82 mergeplan).
         Any doubt -- also no fitting map -- keeps the merge unnarrowed: the
         resolver floor, as before.
     integration_decision  `stage:integration narrowed since=<sha>`
@@ -99,9 +101,10 @@ lines, every test term's reasons) and in the selection's narrowing state:
         crate (part 0).
 
 The narrowing state of a narrowed merge or integration is `on` whenever a
-fitting map was in use, also when no rdeps was left to replace: the cache key
-reads `on` and `map` (`cache._narrow_state`), so a narrowed and an unnarrowed
-merge never share a key (V12).
+fitting map was in use, also when no rdeps was left to replace (V12). The cache
+key reads neither (d82 huelle, GH #1685): a part keys its own filter
+(`cache._part_filter`), so a part run whole serves a whole request whatever the
+narrowing, and a module cut never does.
 """
 
 import glob
@@ -357,6 +360,172 @@ def _strip_versions(doc, lock):
                 pins(value)
     pins(doc)
     return doc
+
+
+def manifest_file(rel):
+    """Is `rel` a Cargo manifest or the lock file the bump writes?"""
+    return bool(_VERSION_ONLY.match(rel))
+
+
+def version_neutral(rel, text):
+    """`text` of the Cargo manifest or lock file `rel` without the values the
+    merge point's bump writes (`_strip_versions`), as canonical JSON -- the one
+    rule of version-line neutrality, read by the cache key of a part as well
+    (d82 huelle, GH #1685). None when `rel` is no such file or `text` no TOML:
+    the caller keys the raw bytes then (fail-closed)."""
+    import tomllib
+    if not manifest_file(rel):
+        return None
+    try:
+        doc = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError):
+        return None
+    return json.dumps(_strip_versions(doc, rel == "Cargo.lock"), sort_keys=True,
+                      separators=(",", ":"), default=str)
+
+
+# d82 huelle mergeplan (GH #1685, OR-W2-16): what the merge point writes itself
+# besides the Cargo bump -- the template versions and their history sentence
+# (`versions.assign`, `write_history`), the pin cascade (`"<t>@x.y.z"` in JSON,
+# Rust tests and Markdown, `versions.cascade`), the catalogue row, the corpus
+# that copies them, the CHANGELOG line (`versions.changelog_line`) and the
+# ROADMAP lines of the closed issues (`merge.clean_roadmap`). OR-W2-16: master
+# unmoved, 24 such pins in 10 files planned the template, Rust-test, docs and
+# corpus readers (1 204 s). Read neutral, a file whose difference is those
+# values alone plans only the stations that check exactly them (precheck's
+# pin-lock and version-lock over every file, corpus-committed, catalogue;
+# `gate_plan.plan(neutral=)`). ONE rule for every kind of file: the Cargo
+# manifests go through `version_neutral` above. A shorthand `name@N` is history
+# by definition and no write. The Zug reads the same function.
+_MP_SEMVER = r"[0-9]+\.[0-9]+\.[0-9]+"
+_MP_PIN = re.compile(r"(?<![A-Za-z0-9_./-])([a-z][a-z0-9-]*)@%s(?![0-9.]*[0-9])" % _MP_SEMVER)
+_MP_ISSUE = r"(?:\[#[0-9]+\]\([^()\s]*\)|#[0-9]+)"
+_MP_HISTORY = re.compile(
+    r" ?Since %s \((?:revert of )?(?:this merge|%s(?:, %s)*)\) the template [^;]*; "
+    r"it is the (?:first|second|third) digit\." % (_MP_SEMVER, _MP_ISSUE, _MP_ISSUE))
+_MP_VERSION_KEY = re.compile(r'(\\?"version\\?"\s*:\s*\\?")%s(\\?")' % _MP_SEMVER)
+_MP_CATALOGUE = re.compile(r"(?m)^(\| \[`[^`]+`\]\([^)]*\) \| )%s( \|)" % _MP_SEMVER)
+_MP_CHANGELOG = re.compile(r"(?m)^- \*\*Template versions \([^)]*\):\*\* .*$")
+_MP_SUFFIXES = (".md", ".json", ".jsonl", ".rs")
+
+
+def merge_point_file(rel):
+    """Can `rel` carry a merge point's write (`merge_point_neutral`)?"""
+    return manifest_file(rel) or rel.endswith(_MP_SUFFIXES)
+
+
+def _roadmap_neutral(text):
+    """ROADMAP.md without the issue lines of § Now (what `clean_roadmap` drops)."""
+    keep, now = [], False
+    for line in text.split("\n"):
+        if line.startswith("## "):
+            now = line.strip() == "## Now"
+        if now and line.lstrip().startswith(("- ", "* ")) and re.search(r"#[0-9]+\b", line):
+            continue
+        keep.append(line)
+    return "\n".join(keep)
+
+
+_MP_TEMPLATE = re.compile(r"templates/([^/]+)/template\.json$")
+
+
+def _mp_version_file(rel):
+    """Does the merge point write a `"version"` value into `rel`? Only a
+    template's `template.json` (`versions.assign`) and the corpus that copies
+    it (`merge.CORPUS`) -- a cell's `contract.version` is no such write."""
+    from .merge import CORPUS
+    return bool(_MP_TEMPLATE.match(rel)) or rel in CORPUS
+
+
+def merge_point_neutral(rel, text, names=None):
+    """`text` of `rel` without the values the merge point writes itself -- the
+    one rule of their neutrality (d82 huelle mergeplan, GH #1685): a Cargo
+    manifest or the lock through `version_neutral`; every other text with the
+    full pins, the history sentences, the template versions of a
+    `template.json` and the corpus (also escaped, as the corpus copies them),
+    the catalogue rows, the CHANGELOG version lines and the ROADMAP § Now issue
+    lines blanked. `names` (Fix-Runde 1): blank only the pins of these
+    templates -- the ones the diff moves; None blanks every pin (the cache key
+    of `cache.NEUTRAL_TREE`, which checks no pin). None when `rel` can carry
+    no such write or `text` is no text (the caller keeps the raw file)."""
+    from .versions import CATALOGUE
+    if manifest_file(rel):
+        return version_neutral(rel, text)
+    if not rel.endswith(_MP_SUFFIXES) or "\x00" in text:
+        return None
+    if rel == "CHANGELOG.md":
+        text = "\n".join(l for l in _MP_CHANGELOG.sub("", text).split("\n") if l.strip())
+    elif rel == "ROADMAP.md":
+        text = _roadmap_neutral(text)
+    text = _MP_HISTORY.sub("", text)
+    if _mp_version_file(rel):
+        text = _MP_VERSION_KEY.sub(r"\1*\2", text)
+    if rel == CATALOGUE:
+        text = _MP_CATALOGUE.sub(r"\1*\2", text)
+    if names is None:
+        return _MP_PIN.sub(r"\1@*", text)
+    return _MP_PIN.sub(lambda m: m.group(1) + "@*" if m.group(1) in names else m.group(0), text)
+
+
+def _mp_moved(repo, a, b, files):
+    """The names of the templates whose `template.json` among `files` carries
+    another version at `b` than at `a` -- the pins the cascade raises."""
+    out = set()
+    for rel in files:
+        m = _MP_TEMPLATE.match(rel)
+        if not m:
+            continue
+        got = []
+        for rev in (a, b):
+            res = _git(repo, "show", "%s:%s" % (rev, rel))
+            try:
+                doc = json.loads(res.stdout) if res.returncode == 0 else None
+            except ValueError:
+                doc = None
+            got.append(doc if isinstance(doc, dict) else {})
+        if got[0].get("version") and got[1].get("version") \
+                and str(got[0]["version"]) != str(got[1]["version"]):
+            out.add(got[1].get("name") or m.group(1))
+    return out
+
+
+def merge_point_writes(repo, a, b, files, tip=None):
+    """The sorted paths of `files` whose difference between `a` and `b` is the
+    merge point's writes alone (`merge_point_neutral` equal on both sides,
+    pins only of the templates the diff moves). A path absent on one side,
+    unreadable or no text is no such write. `tip` is the strand's head (str)
+    or, in a train, the list of every member's head (plan.py: the second
+    parents of the merge commits on the first-parent line base..HEAD): a path
+    any `a..tip_i` touches (read with `-z`, names verbatim) is none either
+    -- a strand changed it, not the merge point alone. No head (None, an empty list) or a git error there
+    reads every path raw (fail-closed). The merge gate hands them to the
+    resolver as `neutral`."""
+    tips = [tip] if isinstance(tip, str) else list(tip or ())
+    if not tips:
+        return []
+    touched = set()
+    for head in tips:
+        rc, names = _git_z(repo, "diff", "--name-only", "-z", a, head)
+        if rc != 0:
+            return []
+        touched.update(names)
+    names = _mp_moved(repo, a, b, files)
+    out = []
+    for rel in sorted(set(files)):
+        if not merge_point_file(rel) or rel in touched:
+            continue
+        texts = []
+        for rev in (a, b):
+            res = _git(repo, "show", "%s:%s" % (rev, rel))
+            if res.returncode != 0:
+                break
+            texts.append(res.stdout)
+        if len(texts) != 2:
+            continue
+        left, right = (merge_point_neutral(rel, t, names) for t in texts)
+        if left is not None and left == right:
+            out.append(rel)
+    return out
 
 
 def _version_only(rel, repo, map_rev):
@@ -629,9 +798,9 @@ def narrow(select, files, repo, graph_doc, cov, cov_why=None, now=None, metadata
     out.update(binaries=sorted({b for t in terms for b in _BIN.findall(t)}),
                rdeps=rdeps_left,
                all="all()" in terms, filter=filt,
-               # review Z-I gap C-A: the cache key carries the narrowing state
                # V12: a narrowed merge/integration is `on` with its map even
-               # when no rdeps was left to replace
+               # when no rdeps was left to replace (no cache key input since
+               # d82 huelle: the part's own filter is, `cache._part_filter`)
                narrow=state(res["coverage"]["used"] or (narrowed and usable is not None
                                                         and "all()" not in terms),
                             (usable or {}).get("rev"), narrowed, counts),
@@ -1008,8 +1177,16 @@ def _tests_row(rows):
 
 
 def _swap_filter(row, old, new):
-    """The command runs the same filter the parts were cut by."""
+    """The command runs the same filter the parts were cut by. The t0 floor is
+    a tier (`test-tier.sh t0`) whose command names no filter: moved off the
+    floor, it runs the new filter (w4 floorfix, #1726)."""
     if old and new and new != old:
+        from . import impact as impact_mod
+        tier = ["scripts/test-tier.sh", "t0"]
+        if old == impact_mod.gate_plan.T0_FLOOR and row.get("cmd") == tier:
+            row["cmd"] = ["scripts/test-tier.sh", "filter", new]
+            row["scope"] = new
+            return
         if "cmd" in row:
             row["cmd"] = [new if a == old else a for a in row["cmd"]]
         if "cmds" in row:
@@ -1102,7 +1279,8 @@ def _commit(repo, rev):
 
 def merge_decision(repo, base, strand_run, db):
     """`(term, since, notes)` of a merge commit at HEAD: the reason term and the
-    merge base when the merge may plan like strand, else `(None, None, why)`."""
+    merge base (from the strand tip: the tip) when the merge may plan like
+    strand, else `(None, None, why)`."""
     from . import impact as impact_mod
 
     def no(why):
@@ -1116,13 +1294,13 @@ def merge_decision(repo, base, strand_run, db):
     if len(parents) > 2:
         return no("%d parents -- more than one strand parent" % len(parents))
     p1, p2 = parents
-    if base and _commit(repo, base) == p2:
-        # w1 stapelmerge (#1603): the merge point plans from the strand (or
-        # stack) tip its receipt covers (`merge.gate_base`) -- the diff is what
-        # the merge point writes plus master's move; nothing left to narrow.
-        return no("stage:merge from the tip %s -- its receipt covers it, the plan is "
-                  "%s..HEAD (the merge point's writes and master's move)" % (p2[:9], p2[:9]))
-    if not base or _commit(repo, base) != p1:
+    # w1 stapelmerge (#1603): the merge point may plan from the strand (or
+    # stack) tip its receipt covers (`merge.gate_base`). d82 mergeplan
+    # (OR-W2-16): that diff -- master's move plus the merge point's writes --
+    # is a strand gate's over foreign files, so it narrows like one, under the
+    # same conditions as from master; planned over tip..HEAD.
+    tip = bool(base) and _commit(repo, base) == p2
+    if not tip and (not base or _commit(repo, base) != p1):
         return no("the first parent %s is not the base %s" % (p1[:9], (base or "?")[:9]))
     if not strand_run:
         return no("no strand run (%s)" % STRAND_RUN_ENV)
@@ -1159,10 +1337,15 @@ def merge_decision(repo, base, strand_run, db):
     if rc != 0 or hand:
         return no("the merge tree is not the union of its parents (%s)"
                   % (", ".join(hand[:5]) or "no diff"))
+    term = "stage:merge narrowed parent=%s strand-run=%s" % (p2[:9], strand_run)
+    if tip:
+        return (term, p2, ["narrowing: %s -- from the tip %s, planned over %s..HEAD (master's "
+                           "move and the merge point's writes) like a strand gate"
+                           % (term, p2[:9], p2[:9])])
     since = _git(repo, "merge-base", p1, p2).stdout.strip()
     if not since:
         return no("no merge base")
-    return ("stage:merge narrowed parent=%s strand-run=%s" % (p2[:9], strand_run), since, [])
+    return (term, since, [])
 
 
 _WAVE_DATE = re.compile(r"-[0-9]{4}-[0-9]{2}-[0-9]{2}$")

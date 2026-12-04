@@ -27,7 +27,7 @@
 #[allow(unused_imports)]
 use crate::assemble_cell; // harness_fold: mod assemble_cell;
 
-use assemble_cell::{repo, run_cell};
+use assemble_cell::{landed, repo, run_cell};
 use meclaw_cells::code::CodeCellFactory;
 use meclaw_cells::store::StoreCellFactory;
 use meclaw_cells::timer::TimerCellFactory;
@@ -330,13 +330,14 @@ async fn stamps(h: &ColonyHandle, rx: &mut mpsc::Receiver<Message>, aud: &str) -
         .unwrap_or_default()
 }
 
-/// A release for the asking audience, so the brief has a `peer` slot to carry.
+/// A release for the asking audience, so the brief has a `peer` slot to carry:
+/// the class `name`, whose seeded entries of `entity:alex` are said to everybody.
 async fn release_names(h: &ColonyHandle, rx: &mut mpsc::Receiver<Message>, aud: &str) {
     let a = propose(
         h,
         rx,
         json!({"op": "set_disclosure", "entity_id": "entity:alex", "audience": aud,
-               "field_path": "aieos.identity.names", "mode": "share"}),
+               "field_path": "entry:name", "mode": "share"}),
     )
     .await;
     assert_eq!(a["outcome"], "accepted", "{a}");
@@ -644,20 +645,23 @@ fn every_level_has_a_rank_and_the_order_is_locked() {
                 "header": {"hop": {}, "context": {"actor": "member:alex"}}
             }),
         );
+        // GH #1728: the ack follows the store's answer to the write.
+        let out = landed(GATE, &[], out);
         let ack = out
             .iter()
             .find(|m| m["header"]["route"] == "ack")
             .expect("ack");
         assert_eq!(ack["header"]["outcome"], "accepted", "{level}: {out:?}");
 
-        // The brief's last phase, handed the level the trust read found.
+        // The brief's last phase, handed the level the trust read found and the
+        // name parts the entries phase released.
         let carry = json!({
             "trust": level, "call_id": "b1", "relations": [],
-            "allow": [{"field_path": "aieos.identity.names", "mode": "share"}]
+            "allow": [{"field_path": "entry:name", "mode": "share"}],
+            "names": {"first": "Alex"}, "core": []
         });
         let entity = json!([{"entity_id": "entity:alex", "kind": "person",
-                             "display_name": "Alex Kern",
-                             "aieos": {"identity": {"names": {"first": "Alex"}}}, "mx": {}}]);
+                             "display_name": "Alex Kern", "mx": {}}]);
         let (out, _) = run_cell(
             BRIEF,
             &[],

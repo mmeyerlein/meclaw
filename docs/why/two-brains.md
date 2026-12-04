@@ -21,7 +21,7 @@ strict second key, `ctx.model_surface`, and spends it in the ref marker for the 
 (`templates/assistant/talky/config.json`, trimmed):
 
 ```json
-{ "cell": { "type": "ref", "template": "talky@9.0.3" },
+{ "cell": { "type": "ref", "template": "talky@10.0.0" },
   "override_params": { "brain": { "model": "${ctx.model_surface}" } } }
 ```
 

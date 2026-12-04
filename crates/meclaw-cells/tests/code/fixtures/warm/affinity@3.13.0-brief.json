@@ -1,0 +1,51 @@
+{
+  "source": "hand: the frozen brief's door (a brief about a person, asked for two slots and for the default)",
+  "probes": [
+    {
+      "hop": {
+        "route": "in_brief"
+      },
+      "context": {
+        "asker": "agent:alpha",
+        "channel_node": "telegram",
+        "audience_set": "[\"agent:alpha\",\"member:e\"]",
+        "aff_phase": "",
+        "aff_carry": "",
+        "aff_subscriber": ""
+      },
+      "body": {
+        "messages": [
+          {
+            "origin": "assistant",
+            "type": "tool_call",
+            "id": "call-1",
+            "text": "{\"subject\":\"member:e\",\"slots\":[\"identity\",\"hints\"]}"
+          }
+        ]
+      }
+    },
+    {
+      "hop": {
+        "route": "in_brief"
+      },
+      "context": {
+        "asker": "agent:alpha",
+        "channel_node": "telegram",
+        "audience_set": "[\"agent:alpha\",\"member:e\"]",
+        "aff_phase": "",
+        "aff_carry": "",
+        "aff_subscriber": ""
+      },
+      "body": {
+        "messages": [
+          {
+            "origin": "assistant",
+            "type": "tool_call",
+            "id": "call-2",
+            "text": "{\"subject\":\"member:e\"}"
+          }
+        ]
+      }
+    }
+  ]
+}

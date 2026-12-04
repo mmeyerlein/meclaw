@@ -40,6 +40,7 @@ import unittest
 import unittest.mock
 import uuid
 from scripts.pipeline import lane
+from scripts.pipeline.candidate import SET_REPOS
 from scripts.tests import fake_ssh, kit_time, kit_tree, private_tree, store_isolation
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -283,6 +284,22 @@ def header_block(path):
         key, _, value = line.partition(":")
         out[key.strip()] = value.strip()
     return out
+
+
+def give_report_form(tree, name="kit"):
+    """The form the merge asks for before its review (GH #1688), in a strand's
+    worktree: a title in the strand file, an E-DT line in the report. Since d82
+    formlint `report` is red without them, as the merge is."""
+    wdir = pathlib.Path(tree) / "plans" / WAVE_DIR
+    sfile = wdir / "straenge" / ("%s.json" % name)
+    doc = json.loads(sfile.read_text())
+    doc["title"] = "%s: the change under test" % name
+    sfile.write_text(json.dumps(doc) + "\n")
+    report = wdir / "berichte" / ("%s.md" % name)
+    body = report.read_text()
+    if "\n## Strang-Rulings" not in body:
+        raise AssertionError("no `## Strang-Rulings` in %s" % report)
+    report.write_text(body.replace("\n## Strang-Rulings", "\nE-DT: keine\n## Strang-Rulings", 1))
 
 
 class StrandShTestCase(unittest.TestCase):
@@ -529,6 +546,14 @@ class TestMergeAndRevert(StrandShTestCase):
         out = run_strand(self.repo, "--help").stdout
         self.assertIn("strand.sh pre [--strand <S>]", out)
         self.assertEqual([], re.findall(r"strand\.sh [a-z-]+\[", out))
+
+    def test_the_usage_names_the_pool_hold_and_the_dry_question(self):
+        """D82 close (#1712, review lease Teil A M15): `token hold` (d82 force)
+        and the dry question (`lanes dry`, d82 vorrang) were missing."""
+        out = run_strand(self.repo, "--help").stdout
+        self.assertIn("token hold <holder> --reason <why> [--by <who>]", out)
+        self.assertIn("token hold --off", out)
+        self.assertIn("pipeline.py lanes dry --class", out)
 
     def test_merge_in_a_strand_tree_takes_the_strand_from_the_branch(self):
         """GH #1199 (a): `gate` and `report` read the strand from the branch
@@ -1285,11 +1310,160 @@ class TestReportAndClose(StrandShTestCase):
                          "--issue", "755")
         self.assertEqual(0, res.returncode, res.stderr)
         self.tree = self.worktree("kit")
+        self.give_form()
+
+    def strand_file(self, name="kit"):
+        return self.worktree(name) / "plans" / WAVE_DIR / "straenge" / ("%s.json" % name)
+
+    def give_form(self, name="kit"):
+        """The form the merge asks for before its review (GH #1688): a title in
+        the strand file and an E-DT line in the report. Since d82 formlint
+        `report` is red without them, as the merge is; the cases that pin
+        something else start from a report that has them."""
+        give_report_form(self.worktree(name), name)
+
+    def add_to_report(self, text, name="kit"):
+        """`text` as a line above the `## Strang-Rulings` heading."""
+        path = self.report(name)
+        body = path.read_text()
+        self.assertIn("\n## Strang-Rulings", body)
+        path.write_text(body.replace("\n## Strang-Rulings", "\n%s\n## Strang-Rulings" % text.rstrip("\n"), 1))
 
     def plan_file(self, text, name="plan.tsv"):
         path = pathlib.Path(self._tmp.name) / name
         path.write_text(text)
         return path
+
+    def test_a_report_is_red_while_the_merge_would_refuse_it(self):
+        # GH #1688, red trace W1 d80 and fehlerwort (OR-W1-38, -110): the merge
+        # refused for form -- a missing E-DT line, a missing title -- one hour
+        # forty after the review. `report` asks the merge's own checks
+        # (`merge.title_ok`, `merge.edt_problem`) and is red with its codes.
+        self.commit()
+        self.assertEqual(0, self.gate(PLAN_GREEN).returncode)
+        sfile = self.strand_file()
+        doc = json.loads(sfile.read_text())
+        doc["title"] = ""
+        sfile.write_text(json.dumps(doc) + "\n")
+        path = self.report("kit")
+        path.write_text(path.read_text().replace("E-DT: keine\n", ""))
+        res = run_strand(self.repo, "report", cwd=self.tree)
+        self.assertNotEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertIn("[strand_title_missing]", res.stderr)
+        self.assertIn("[no_edt]", res.stderr)
+        # An E-DT the wave does not define is refused the same way -- also on
+        # the line right under `Outsourced findings: none`, which
+        # `wave.EDT_NONE` read as `none E-DT` across the line break (#1688).
+        text = path.read_text()
+        self.assertIn("Outsourced findings: none\n", text)
+        path.write_text(text.replace("Outsourced findings: none\n",
+                                     "Outsourced findings: none\nE-DT-7 is answered here.\n", 1))
+        res = run_strand(self.repo, "report", cwd=self.tree)
+        self.assertIn("[no_edt]", res.stderr)
+        self.assertIn("E-DT-7", res.stderr)
+        self.give_form()
+        res = run_strand(self.repo, "report", cwd=self.tree)
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+
+    def test_a_report_is_red_on_the_branch_gaps_the_merge_refuses(self):
+        # D82 close (#1712, vorlauf Teil 2 M6): `foreign_commits` and
+        # `testing_register` stand before the review as well -- a report went
+        # green that the merge then refused
+        self.commit(".config/testing-rulings.toml", "# a strand writes the register\n")
+        self.assertEqual(0, self.gate(PLAN_GREEN).returncode)
+        res = run_strand(self.repo, "report", cwd=self.tree)
+        self.assertNotEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertIn("[testing_register]", res.stderr)
+
+    def give_siblings(self, *absent):
+        """A home for this case holding the kit's set repositories
+        (`candidate.SET_REPOS`, the core's siblings), each with one commit;
+        the ones in `absent` are not there. Returns (home, {repo: sha})."""
+        home = pathlib.Path(tempfile.mkdtemp(dir=self._tmp.name))
+        shas = {}
+        for rel in SET_REPOS:
+            if rel in absent:
+                continue
+            path = home / rel
+            path.mkdir(parents=True)
+            env = dict(os.environ, **GIT_ENV)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True, env=env)
+            subprocess.run(["git", "-C", str(path), "commit", "-q", "--allow-empty", "-m", rel],
+                           check=True, env=env)
+            shas[rel] = subprocess.run(["git", "-C", str(path), "rev-parse", "--short=10", "HEAD"],
+                                       check=True, env=env, capture_output=True,
+                                       text=True).stdout.strip()
+        return home, shas
+
+    def test_a_report_naming_a_commit_of_a_sibling_repo_is_not_red(self):
+        # GH #1688 (handback of auftrag 1): a report of a kit strand names the
+        # commit of a set repository (soul2me, orga-hive) as often as one of
+        # the core -- it exists, so it is no finding.
+        self.commit()
+        self.assertEqual(0, self.gate(PLAN_GREEN).returncode)
+        home, shas = self.give_siblings()
+        self.add_to_report("The set side: %s.\n" % ", ".join(shas.values()))
+        res = run_strand(self.repo, "report", cwd=self.tree, extra_env={"HOME": str(home)})
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertNotIn("REF", res.stderr)
+        # A sibling the machine does not have cannot say no: the commit no
+        # present repository has is a note, never red.
+        home, _ = self.give_siblings(SET_REPOS[-1])
+        self.add_to_report("And 0badc0de12.\n")
+        res = run_strand(self.repo, "report", cwd=self.tree, extra_env={"HOME": str(home)})
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertIn("NOTE", res.stderr)
+        self.assertIn("0badc0de12", res.stderr)
+
+    def test_a_report_naming_a_missing_commit_is_red(self):
+        # GH #1688 (Leser form K2, W2 judgeround M5: "names c23e0bb0, which does
+        # not exist"): a commit the report names is in the object store -- of
+        # the core or of a set repository, every one of them on this machine.
+        sha = self.commit()
+        self.assertEqual(0, self.gate(PLAN_GREEN).returncode)
+        self.add_to_report("First run on `%s`, then on 0badc0de12.\n" % sha)
+        home, _ = self.give_siblings()
+        res = run_strand(self.repo, "report", cwd=self.tree, extra_env={"HOME": str(home)})
+        self.assertNotEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertIn("0badc0de12", res.stderr)
+        self.assertNotIn("commit %s" % sha, res.stderr)
+        path = self.report("kit")
+        path.write_text(path.read_text().replace(", then on 0badc0de12", ""))
+        res = run_strand(self.repo, "report", cwd=self.tree, extra_env={"HOME": str(home)})
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+
+    def test_a_report_naming_a_missing_path_is_red(self):
+        # GH #1688 (W2 close-w2 M6: a file the report names is not there).
+        self.commit()
+        self.assertEqual(0, self.gate(PLAN_GREEN).returncode)
+        self.add_to_report("Changed `scripts/kit_change.txt:1`, read `scripts/no_such_file.py:12-14`.\n")
+        # the set repositories on this machine, as the commit pin gives them: a
+        # path they cannot hold either is red; without them on the machine (an
+        # export tree's own HOME) it would only be a NOTE (Gate afde11c, build02)
+        home, _ = self.give_siblings()
+        res = run_strand(self.repo, "report", cwd=self.tree, extra_env={"HOME": str(home)})
+        self.assertNotEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertIn("scripts/no_such_file.py", res.stderr)
+        self.assertNotIn("kit_change.txt", res.stderr)
+
+    def test_a_report_naming_a_run_outside_the_archive_is_red(self):
+        # GH #1688: a gate run the report names lies in the gate archive of
+        # its wave -- the run of another wave, or one never made, is red.
+        self.commit()
+        self.assertEqual(0, self.gate(PLAN_GREEN).returncode)
+        run = self.archive_root().joinpath("latest").resolve().name
+        self.add_to_report("Gate run %s; the old one was 20991231T000000Z-0badf00d.\n" % run)
+        res = run_strand(self.repo, "report", cwd=self.tree)
+        self.assertNotEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertIn("20991231T000000Z-0badf00d", res.stderr)
+        self.assertNotIn(run, res.stderr)
+        path = self.report("kit")
+        path.write_text(path.read_text().replace("; the old one was 20991231T000000Z-0badf00d", ""))
+        res = run_strand(self.repo, "report", cwd=self.tree)
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+
+    def archive_root(self, name="kit"):
+        return self.repo / "plans" / WAVE_DIR / "receipts" / name
 
     def commit(self, rel="scripts/kit_change.txt", text="a change\n"):
         target = self.tree / rel
@@ -4266,6 +4440,7 @@ class TestDelegation(TokenTestCase):
         _git(self.tree, "commit", "-q", "-m", "welle-x kit (#861): eine Änderung")
         self.assertEqual(0, self.gate().returncode)
         as_strand_run(self.repo, self.tree)
+        give_report_form(self.tree)
         res = run_strand(self.repo, "report", cwd=self.tree, extra_env=NO_LEGACY)
         self.assertEqual(0, res.returncode, res.stdout + res.stderr)
         self.assertNotIn("not armed", res.stderr)
@@ -4280,6 +4455,7 @@ class TestDelegation(TokenTestCase):
         _git(self.tree, "commit", "-q", "-m", "welle-x kit (#861): eine Änderung")
         self.assertEqual(0, self.gate().returncode)
         as_strand_run(self.repo, self.tree)
+        give_report_form(self.tree)
         self.assertEqual(0, self.tok("init", "--max", "1").returncode)
         record = self.stub()
         res = run_strand(self.repo, "report", cwd=self.tree,
@@ -4516,6 +4692,93 @@ class TestPreamble(unittest.TestCase):
             for m in re.finditer(r"strand\.sh gate integration", text):
                 self.assertTrue(text[m.end():m.end() + 40].lstrip(" `").startswith("--strand"),
                                 "%s: %r has no --strand" % (rel, text[m.start():m.end() + 40]))
+
+
+    def test_the_rules_name_the_queue_not_single_merges(self):
+        """Since d82 (GH #1684, #1690) K files every finished strand into the
+        queue and the train lands it; K no longer merges one strand after the
+        other. Section 6.5 of `plans/PREAMBLE-K.md` is the one place that says
+        so, and no rule text keeps the single merge or the hand merge beside
+        it (W3 waited 7 h for its first merge behind a process rule)."""
+        def flat(rel):
+            return " ".join((REPO / rel).read_text(encoding="utf-8").split())
+        k = flat("plans/PREAMBLE-K.md")
+        queue = "K reiht jeden fertigen Strang mit `strand.sh merge <S>` ein"
+        self.assertEqual(1, k.count(queue),
+                         "PREAMBLE-K.md does not name the queue in exactly one place")
+        self.assertIn("`--now` nur für einen Werkzeug-Fix der Welle", k)
+        for rel in ("plans/PREAMBLE.md", "plans/PREAMBLE-K.md", "plans/PLANUNG.md"):
+            text = flat(rel)
+            for old in ("Ein Merge nach dem anderen", "Hand-Merge auf"):
+                self.assertNotIn(old, text, "%s still says %r" % (rel, old))
+
+    def test_the_public_rules_name_the_train(self):
+        """The second half of the same strand (GH #1690): the public rule texts say
+        what the kit does after d82. `docs/development-rules.md` section 7 no
+        longer refuses every conflict of a batch (the merge resolves a
+        CHANGELOG conflict across a foreign cut, GH #1684) and names the queue,
+        the train and `--now`; `AGENTS.md` section Gates says the same in one
+        line. These two files travel with the export, so no skip."""
+        def flat(rel):
+            return " ".join((REPO / rel).read_text(encoding="utf-8").split())
+        rules = flat("docs/development-rules.md")
+        self.assertNotIn("any conflict of a batch still refuse", rules)
+        for phrase in ("`strand.sh merge <S>` files a request", "`merge --queue`",
+                       "`merge <S> --now`", "the admission picks the lane"):
+            self.assertIn(phrase, rules, "development-rules.md does not say %r" % phrase)
+        agents = flat("AGENTS.md")
+        self.assertIn("`--now`", agents)
+        self.assertNotIn("nach master nur über `strand.sh merge`", agents)
+
+    def test_the_rules_say_only_what_the_tool_does(self):
+        """Review of GH #1690: the rule texts keep a trap the tool does not
+        replace and drop a sentence the new rule replaces. Without `--wave` the
+        merge ends with `no_wave` once several waves know the strand, so the
+        trap stays in section 8 of `plans/PREAMBLE-K.md`; a cargo-free pass
+        names a lane only for a measurement (no second, older `--host` rule);
+        `report` is red on the form that stands before the review, the
+        review verdict stays a note there."""
+        def flat(rel):
+            return " ".join((REPO / rel).read_text(encoding="utf-8").split())
+        k = flat("plans/PREAMBLE-K.md")
+        traps = k[k.index("## 8. Kit-Fallen"):]
+        self.assertIn("`strand.sh merge <S> --wave <W>`", traps)
+        self.assertIn("`no_wave`", traps)
+        rules = flat("docs/development-rules.md")
+        self.assertNotIn("sobald `--host <lane>` gesetzt ist", k)
+        self.assertNotIn("as soon as `--host <lane>` names one", rules)
+        for rel in ("plans/PREAMBLE.md", "plans/PREAMBLE-K.md"):
+            text = flat(rel)
+            self.assertNotIn("aus Formgründen ablehnen würde", text, rel)
+            self.assertIn("das Review-Verdikt ist dort nur Hinweis", text, rel)
+
+    def test_the_rules_carry_the_final_lane_text(self):
+        """The lane bundle's final paragraph of d82 (GH #1690) replaces its
+        draft in PREAMBLE-K.md and development-rules.md: a guest first gets a
+        lane without cargo, the "narrow" fallback is gone from both,
+        `--any-lane` is gone, `light: true` overbooks only inside the run's
+        own booking, at most eight colonies per lane, `init --force` keeps
+        waiters too, the classes take turns merge, release, candidate,
+        program, and the hygiene alone clears the auxiliary targets. (D82
+        close #1712: the docstring said more -- "a strand first its warm one"
+        -- than the phrases pin.)"""
+        def flat(rel):
+            return " ".join((REPO / rel).read_text(encoding="utf-8").split())
+        k = flat("plans/PREAMBLE-K.md")
+        for phrase in ("ein Gast zuerst eine ohne cargo", "`--any-lane` ist ausgebaut",
+                       "innerhalb der eigenen Buchung", "Kolonien höchstens 8 je Lane",
+                       "behält Lebende und Wartende", "Reihenfolge merge, release, candidate, Programm",
+                       "räumt die Hygiene, niemand von Hand"):
+            self.assertIn(phrase, k, "PREAMBLE-K.md does not say %r" % phrase)
+        self.assertNotIn("sonst eine schmale", k)
+        rules = flat("docs/development-rules.md")
+        for phrase in ("a guest first one without cargo", "`--any-lane` is gone",
+                       "inside the run's own booking", "at most 8 colonies per lane",
+                       "keeps every live lease and every waiter",
+                       "merge, release, candidate, program",
+                       "the hygiene clears the auxiliary targets"):
+            self.assertIn(phrase, rules, "development-rules.md does not say %r" % phrase)
+        self.assertNotIn("else a narrow one", rules)
 
 
 class TestPublicHygiene(unittest.TestCase):

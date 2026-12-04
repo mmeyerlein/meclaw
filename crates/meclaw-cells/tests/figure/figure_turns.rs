@@ -37,7 +37,7 @@ use mock_openai::{
     MockOpenAI, OpenAiRequestSnapshot, canned_chat_completion, canned_error_status,
     canned_tool_calls,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -1580,14 +1580,13 @@ fn an_instance_override_reaches_the_agent_brain() {
     let ctx: HashMap<String, String> = [("model".to_string(), "the-template-model".to_string())]
         .into_iter()
         .collect();
-    let seed = json!({"standard": {"protocol": "AIEOS", "version": "1.1.0"},
-                      "identity": {"names": {"first": "Ava"}}});
+    let seed = json!([{"class": "name", "value": {"part": "first", "text": "Ava"}}]);
     let overrides = SubtreeOverrides::from_add_node(&json!({"override_params": {
         "world": world_params(&json!({})),
         "simple-agent/brain": {"model": "the-instance-model", "x_title": "figure-lab f1",
                         "http_referer": "https://meclaw.ai"},
         "simple-agent/door": {"agent_id": "ava"},
-        "simple-agent/enrol": {"agent_id": "ava", "identity": seed},
+        "simple-agent/enrol": {"agent_id": "ava", "identity_entries": seed},
         "simple-agent/tools/file": {"base_path": "ava-files"}
     }}));
     let staged = stage_subtree(
@@ -1627,11 +1626,11 @@ fn an_instance_override_reaches_the_agent_brain() {
     assert_eq!(brain["http_referer"], "https://meclaw.ai", "{brain}");
     let door = params_of("/main/ava/simple-agent/door");
     assert_eq!(door["agent_id"], "ava", "{door}");
-    // simple-agent@2: the identity is the enrolment's, written into the
-    // colony's affinity (A5), never a param of the door.
+    // simple-agent@3: the identity is the enrolment's entries, written into
+    // the colony's affinity (A5), never a param of the door.
     let enrol = params_of("/main/ava/simple-agent/enrol");
     assert_eq!(
-        enrol["identity"]["identity"]["names"]["first"], "Ava",
+        enrol["identity_entries"][0]["value"]["text"], "Ava",
         "{enrol}"
     );
     assert!(door.get("aieos").is_none(), "{door}");
@@ -1853,21 +1852,41 @@ async fn headers_on(h: &ColonyHandle, from: &str, to: &str, route: &str) -> Vec<
         .collect()
 }
 
-/// The AIEOS protocol version of the test persona, in two halves: as one
-/// literal it equals a template version, and the merge point's cascade check
-/// would read it as a pin left behind.
-const AIEOS_VERSION: &str = concat!("1.1", ".0");
-
-fn aieos(motivation: &str) -> Value {
-    json!({"standard": {"protocol": "AIEOS", "version": AIEOS_VERSION},
-           "metadata": {"instance_id": "ada-1"},
-           "identity": {"names": {"first": "Ada", "last": "Brook"}},
-           "motivations": {"core_drive": motivation}})
+/// The invented test figure's identity entries (affinity 4, no document):
+/// two name parts and one core sentence.
+fn identity_entries(core: &str) -> Value {
+    json!([{"class": "name", "value": {"part": "first", "text": "Ada"}},
+           {"class": "name", "value": {"part": "last", "text": "Brook"}},
+           {"class": "core", "value": {"text": core}}])
 }
 
-/// The figure's enrolment: its own id and its AIeOS document.
+/// The figure's enrolment: its own id and its identity entries.
 fn enrolled() -> Value {
-    json!({"enrol": {"agent_id": FIGURE_ID, "identity": aieos("to keep the lighthouse")}})
+    json!({"enrol": {"agent_id": FIGURE_ID,
+                     "identity_entries": identity_entries("I want to keep the lighthouse.")}})
+}
+
+/// The ops the figure's enrolment sent to the colony's affinity, in log
+/// order: each `in_propose` body's tool-call text, beside its step
+/// (`context.sa_enrol`).
+async fn enrol_ops(h: &ColonyHandle) -> Vec<(String, Value)> {
+    h.read_log(meclaw_colony::api_dto::MessageLogFilter::default())
+        .await
+        .iter()
+        .filter(|r| r.from_path.starts_with("/figure") && r.to_path.starts_with("/affinity"))
+        .filter_map(|r| {
+            let head = meclaw_core::serde_json::from_str::<Value>(&r.headers_json).ok()?;
+            if head["hop"]["route"] != "in_propose" {
+                return None;
+            }
+            let step = head["context"]["sa_enrol"].as_str()?.to_string();
+            let body =
+                meclaw_core::serde_json::from_str::<Value>(r.body_payload.as_deref()?).ok()?;
+            let text = body["messages"][0]["text"].as_str()?.to_string();
+            let op = meclaw_core::serde_json::from_str::<Value>(&text).ok()?;
+            Some((step, op))
+        })
+        .collect()
 }
 
 /// The commit receipt of the colony's boot at the figure's rim (the hop keys
@@ -1933,9 +1952,65 @@ async fn figure2_identity_is_its_own_colony_entry() {
     );
 }
 
+/// Strang abnehmer (#1713), affinity 4: the figure enrols with entries,
+/// never with a document. Its enrolment writes one `replace_entries` per
+/// class (`name`, `core`) into its own entry `entity:<figure>`, no op
+/// carries an AIeOS document, and the brain speaks under the name of its
+/// entries beside its core sentence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_figure_enrols_with_entries() {
+    if !shipped() {
+        return;
+    }
+    let (_td, stubs, h, mut ports) = boot_agent(
+        vec![canned_chat_completion("Ada keeps the light.", "stop")],
+        json!({}),
+        enrolled(),
+        None,
+    )
+    .await;
+    enrol(&h).await;
+    let ops = enrol_ops(&h).await;
+    let entity = format!("entity:{FIGURE_ID}");
+    for (class, words) in [("name", vec!["Ada", "Brook"]), ("core", vec!["lighthouse"])] {
+        let replaced: Vec<&Value> = ops
+            .iter()
+            .map(|(_, op)| op)
+            .filter(|op| op["op"] == "replace_entries" && op["class"] == class)
+            .collect();
+        assert_eq!(replaced.len(), 1, "one replace_entries of {class}: {ops:?}");
+        assert_eq!(
+            replaced[0]["entity_ref"],
+            entity.as_str(),
+            "{}",
+            replaced[0]
+        );
+        let entries = replaced[0]["entries"].to_string();
+        for w in words {
+            assert!(entries.contains(w), "{class} carries {w}: {entries}");
+        }
+    }
+    for (step, op) in &ops {
+        assert!(
+            op.get("aieos").is_none() && op.get("identity").is_none(),
+            "no document leaves the enrolment ({step}): {op}"
+        );
+    }
+    h.send(obs(3, "Morning at the coast.", json!([]))).await;
+    let mut seen = Vec::new();
+    next_on(&h, &mut ports, "intent", &mut seen).await;
+    let reqs = stubs.brain.recorded_requests().await;
+    let wire = wire_text(&reqs[0]);
+    assert!(
+        wire.contains("Ada") && wire.contains("lighthouse"),
+        "the name and the core sentence come from the entries: {wire}"
+    );
+}
+
 /// F3, figure -> member (Mess-Reinheit, R-SA-15): the figure asks the
 /// colony's affinity nothing about anyone else -- no brief on any turn -- and
-/// its enrolment discloses one field, its own AIeOS, to itself.
+/// its enrolment releases its own two identity classes, `entry:name` and
+/// `entry:core`, to itself and to no one else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn figure2_never_reads_the_member_entry() {
     if !shipped() {
@@ -1970,20 +2045,28 @@ async fn figure2_never_reads_the_member_entry() {
         road(&h).await
     );
     assert_eq!(count_route(&h, "", "/affinity", "in_brief").await, 0);
-    let props = headers_on(&h, "/figure", "/affinity", "in_propose").await;
-    let disclosures: Vec<&Value> = props
+    let ops = enrol_ops(&h).await;
+    let disclosures: Vec<&Value> = ops
         .iter()
-        .filter(|p| {
-            p["context"]["sa_enrol"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("disclose:"))
-        })
+        .filter(|(step, _)| step.starts_with("disclose:"))
+        .map(|(_, op)| op)
+        .collect();
+    let paths: BTreeSet<&str> = disclosures
+        .iter()
+        .filter_map(|d| d["field_path"].as_str())
         .collect();
     assert_eq!(
-        disclosures.len(),
-        1,
-        "one disclosure, the figure's own: {disclosures:?}"
+        paths,
+        BTreeSet::from(["entry:core", "entry:name"]),
+        "the figure's own two classes, nothing else: {disclosures:?}"
     );
+    assert_eq!(disclosures.len(), 2, "{disclosures:?}");
+    for d in &disclosures {
+        assert_eq!(
+            d["audience"], SUBSCRIBER,
+            "released to the figure only: {d}"
+        );
+    }
 }
 
 /// R-SA-18: the world's tools are client tools of the turn and leave the

@@ -165,10 +165,20 @@ def _q4(e):
 
 
 def _q5(e):
-    total, form = e["findings"]
-    if not total:
+    """Form findings over the marked findings (the reviewer's `[Form]` or
+    `[Inhalt]`); the unmarked ones stand apart in the note (d82 R-82-2)."""
+    found = e["findings"]
+    marked = found["form"] + found["content"]
+    if not marked:
+        if found["unmarked"]:
+            return None, f"keine Marke: {found['unmarked']} Funde ohne Marke"
         return None, "keine Review-Funde gefunden"
-    return 100.0 * form / total, None
+    return 100.0 * found["form"] / marked, None
+
+
+def _q5_note(value, metric, e) -> str:
+    """The findings without a mark: a number of their own, never classified."""
+    return f"{e['findings']['unmarked']} Funde ohne Marke (nicht gezählt)"
 
 
 def _q6(e):
@@ -287,7 +297,7 @@ def _q12(e, metric):
     return (units, hours, 100.0 * units / build if build else None), None
 
 
-def _q12_note(value, metric) -> str:
+def _q12_note(value, metric, e=None) -> str:
     """The share of the build tokens: a text beside the verdict, never a
     second threshold (plan R, contract Q12)."""
     target = metric["share_target"]
@@ -322,7 +332,7 @@ RULES = {"Q1": _q1, "Q2": _q2, "Q3": _q3, "Q4": _q4, "Q5": _q5,
 WITH_SPEC = frozenset(("Q12",))
 
 #: A text the suggestion column carries whatever the verdict.
-NOTES = {"Q12": _q12_note}
+NOTES = {"Q5": _q5_note, "Q12": _q12_note}
 
 
 def _value_text(spec, value) -> str:
@@ -412,7 +422,7 @@ def rows(evidence: dict, spec: dict) -> list[dict]:
             verdict = "VERSTOSS" if breached else "OK"
         advice = metric["advice_de"] if breached else "—"
         if metric["id"] in NOTES:
-            note = NOTES[metric["id"]](value, metric)
+            note = NOTES[metric["id"]](value, metric, evidence)
             advice = note if advice == "—" else f"{note}. {advice}"
         out.append({
             "id": metric["id"],

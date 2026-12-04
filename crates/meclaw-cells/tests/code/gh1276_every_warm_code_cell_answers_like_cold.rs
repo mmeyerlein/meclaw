@@ -238,6 +238,13 @@ warm_cells! {
     access_invoke: "access/invoke",
     affinity_porter: "affinity/porter",
     affinity_push: "affinity/push",
+    // The frozen `affinity@3.13.0` (W4 abnehmer, GH #1713), byte-equal to 3.13.0
+    // of the living line: its porter and push under the fixtures they had there,
+    // its brief and gate (warm before #1276 on the living line) with their own.
+    affinity_3_brief: "affinity@3.13.0/brief",
+    affinity_3_gate: "affinity@3.13.0/gate",
+    affinity_3_porter: "affinity@3.13.0/porter",
+    affinity_3_push: "affinity@3.13.0/push",
     archive_bridge: "archive-bridge",
     // D58 followup (GH #1479): the cell that asks after an open concern once.
     assistant_followup: "assistant/followup",
@@ -305,7 +312,6 @@ warm_cells! {
     simple_agent_tool_gate: "simple-agent/tool_gate",
     slack_agent_persona: "slack-agent/persona",
     summarizer_prep: "summarizer/prep",
-    talky_screen_judge: "talky/screen_judge",
     tools_build_apply: "tools/build-apply",
     tools_build_draft: "tools/build-draft",
     tools_unknown: "tools/unknown",

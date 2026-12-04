@@ -65,12 +65,15 @@ on the wire is a handle. [`security/secrets.md`](security/secrets.md) has both.
 
 ## Identities and permissions
 
-`affinity` is the curated record of who a colony knows: one AIeOS document per entity, plus
-relations, trust and disclosure as tables. A field reaches an audience because a `disclosure`
+`affinity` is the curated record of who a colony knows: no document, but one `entries` row per
+fact, each of a class and with its origin, status and the round it was made in, plus relations,
+trust and disclosure as tables. A proposed entry is written by no proposer: it waits until the
+judge the colony names decides it, its quote is gone after the verdict, and a class reaches an
+audience only through a release of `entry:<class>`. A field reaches an audience because a `disclosure`
 row named it, never because no rule forbade it, and the round it is asked in has to be
 declared or the read does not happen. A member releases a field by accepting a proposal: the
 accepted verdict writes the `disclosure` row itself, a proposal accepted on the system's own
-word never does, and a verdict releases one path below `aieos.` or `mx.` -- anything else,
+word never does, and a verdict releases one path below `mx.` -- anything else,
 `*` included, is refused (`disclosure_field_unrooted`, beside `disclosure_mode_unknown`); a
 release that wide is a `set_disclosure`. Trust is an ordered set of levels, and the lowest,
 `blocked`, says no on purpose; an answered brief reports the level with its rank and leaves the

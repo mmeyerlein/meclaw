@@ -282,12 +282,8 @@ fn gh1061_every_credential_consumer_of_a_member_is_granted() {
         // #1398: the quick voice's siblings (speculation, bridge) take theirs.
         "assistants/scribe/talky/quick_bridge",
         "assistants/scribe/talky-chat/quick_bridge",
-        // GH #1279: the screen judge's model takes its grant like quick.
-        "assistants/scribe/talky/screen_model",
-        "assistants/scribe/talky-chat/screen_model",
-        // D54g (GH #1506): the route stamp's second judge takes its grant.
-        "assistants/scribe/talky/second_judge",
-        "assistants/scribe/talky-chat/second_judge",
+        // GH #1718: the route stamp's second judge (D54g GH #1506) is gone and
+        // takes no grant.
         "assistants/scribe/cogny/brain",
         "assistants/scribe/cogny/curator/summarizer",
         "assistants/scribe/cogny/curator/relevance",

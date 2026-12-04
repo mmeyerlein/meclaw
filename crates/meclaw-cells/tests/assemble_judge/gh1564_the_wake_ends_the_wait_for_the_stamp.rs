@@ -7,8 +7,8 @@
 //! waited for its stamp, and with a decider of 5 000 ms the answer waited
 //! 5.0 s (lab os10, trace 01a1e851-0bbc) -- against "the answer waits only W"
 //! (R-TR-27). Now the fan-in that waits for the stamp orders ONE one-shot of
-//! the collector's own clock at the window leg + `route_wait_ms` (or at the end
-//! of a route-hold notice, whichever is later); its strike reads the round back
+//! the collector's own clock at the window leg + `route_wait_ms` (GH #1718: no
+//! route hold moves it any more); its strike reads the round back
 //! and fires the turn without the stamp. A stamp that lands or a turn that
 //! fires first takes the order back (`remove`); a strike for a fired turn does
 //! nothing. `route_wait_ms` 0: no order, no clock message, nothing changes.
@@ -188,16 +188,19 @@ fn gh1564_the_wake_fires_the_turn_without_its_stamp() {
     }
 }
 
+/// GH #1718, fix round 1 (was: a route-hold notice asks for more time and the
+/// wake strikes when it ends): the collector keeps no hold; a hold row left in
+/// a round moves the wake nowhere -- it strikes at the window leg +
+/// `route_wait_ms`.
 #[test]
-fn gh1564_a_hold_moves_the_wake_to_its_end() {
-    // A route-hold notice asks for more time: the wake strikes when it ends.
+fn gh1564_a_hold_row_moves_the_wake_nowhere() {
     let over = knob(150);
     let until = 32_472_144_000_000_i64 + 5_000; // 2999-01-01T00:00:05Z
     let hold = row("route-hold", json!({"until_ms": until}), 0, REC);
     let out = collect(&over, json!([window(0, REC), memory(REC), hold]));
     let orders = clock(&out);
     assert_eq!(orders.len(), 1, "{out:?}");
-    assert_eq!(orders[0]["at"], "2999-01-01T00:00:05.000Z", "{out:?}");
+    assert_eq!(orders[0]["at"], "2999-01-01T00:00:00.151Z", "{out:?}");
 }
 
 #[test]
@@ -295,19 +298,19 @@ fn gh1564_the_clock_route_is_in_the_contract() {
     }
 }
 
+/// GH #1718, fix round 1 (was: review R1 M1 -- a route-hold notice that landed
+/// after the order and still runs when the strike reads back makes the strike
+/// order anew at its end and claim nothing): a hold row beside the read-back
+/// moves no strike; the strike claims the turn.
 #[test]
-fn gh1564_a_hold_after_the_order_moves_the_strike() {
-    // Review R1 M1: a route-hold notice that landed after the order and still
-    // runs when the strike reads back -- the strike orders anew at its end and
-    // claims nothing.
+fn gh1564_a_hold_row_after_the_order_moves_no_strike() {
     let over = knob(150);
     let until = 32_472_144_000_000_i64 + 5_000; // 2999-01-01T00:00:05Z
     let hold = row("route-hold", json!({"until_ms": until}), 0, LATER);
     let out = wake_reply(&over, json!([window(0, REC), memory(REC), hold]));
     assert_eq!(out.len(), 1, "{out:?}");
-    assert_eq!(out[0]["header"]["route"], "clock", "{out:?}");
-    assert_eq!(out[0]["op"], "add", "{out:?}");
-    assert_eq!(out[0]["at"], "2999-01-01T00:00:05.000Z", "{out:?}");
+    assert_eq!(out[0]["header"]["phase"], "collect-wake-claim", "{out:?}");
+    assert!(clock(&out).is_empty(), "no order anew: {out:?}");
 }
 
 #[test]

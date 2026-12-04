@@ -1,4 +1,4 @@
-# `member@2.12.0`
+# `member@3.0.0`
 
 One person, as a level. **Eight holders, three open containers and no cell of
 its own** — eleven nodes and one hundred and seven edges.
@@ -79,6 +79,28 @@ may skip, because this level is where the round a recall is asked in gets stampe
 of the twenty-seven is a lane an occupant actually has at the version pinned above; nothing
 here describes a lane a holder lost.
 
+### The record's lanes stay inside
+
+Since [#1723](https://github.com/mmeyerlein/meclaw/issues/1723) the three entry lanes of the record
+(`entry_proposed`, `entry_changed`, `entries_result`) leave this level only when `./affinity`'s gate
+stamped them for the rim (`hop.entries_rim` "1"). The judge and the reader of the record usually
+sit inside the member, wired by the set that grows it; an exit that fired anyway sent every change
+a second time past the rim, where nobody reads it, and each copy died as `hive_no_route`. The
+knobs sit on `affinity/gate` and a set names them through `override_params`. Each of the three exits
+sets `hop.route` itself, which is how the lane-door check sees it as the lane's exit:
+
+| knob on `affinity/gate` | shipped | what it does at this level |
+|---|---|---|
+| `proposals_out` | `"0"` | `"1"` raises `entry_proposed`; it reaches a judge the set wired |
+| `changes_out` | `"0"` | `"1"` raises `entry_changed`; it reaches a reader the set wired |
+| `entries_rim` | `"0"` | `"1"` stamps all three lanes, and the level carries them out on `.` |
+
+A judge or a reader OUTSIDE the member sets `entries_rim` "1" beside the knob of its lane, in
+the same declaration that draws its edge. Pins:
+`crates/meclaw-cells/tests/member_road/gh974_a_person_round_leaves_no_dead_letter.rs`
+§ `gh1723_an_inner_reader_keeps_the_change_inside_the_member` and
+§ `gh1723_with_the_rim_knob_on_the_change_reaches_a_reader_outside`.
+
 ### The memory road has two legs (1.6.0)
 
 The AMBIENT one is older: `recall` up from an asker, `in_bundle` back down, one bundle per
@@ -132,7 +154,7 @@ road per generation, and an edge on disk is an edge an audit can read.
 | `in_turn` | the screen | `context.channel` — the chat or room this turn is in — and `context.user_id` if this colony has per-user firewall rules; on a channel with many counterparts `context.counterpart` as well — the entity the conversation is with (§ *The two channel keys*, since 1.10.0); on a channel that narrows its tools `context.tools_allow` / `context.tools_deny`, constant per channel (same §, since `collector` 4.4.0). The door edge promotes what it finds and falls back to the empty string, so an unpromoted channel costs one shared rate bucket rather than a vanished turn. A caller that wants the answer routed back into one of this member's own channels promotes `context.channel_node` as well (§ *The two channel keys*); an operator that does not gets the answer out of the level, which is what it asked for |
 | `in_recall` | the memory, as its own `in_query` | `hop.recall_query`, `hop.memory_tier`, `hop.recall_window_from`, `hop.recall_window_to`, plus the round: `context.audience_set` and `context.channel`. The lane carried a correlation id as well until 1.6.0; it does not any more ([#552](https://github.com/mmeyerlein/meclaw/issues/552)), because the hive's own `bundle` exit branches on exactly that key to tell a tool round from the ambient one, and a door that set it would send every outside question through the adapter. The answer comes back on `bundle` and the refusal on `reject`, both out of this level — see § *The asker outside* ([#533](https://github.com/mmeyerlein/meclaw/issues/533)); until then the lane promised an answer the level had no exit for |
 | `in_brief` | the record, to read | `context.asker` and `context.audience_set`. The door stamps `context.brief_caller = 'outside'` itself (since 1.10.0), which is what keeps the answer on this lane's exit rather than on the way into a generation |
-| `in_propose` | the record, to write | `context.actor`, and `context.subscriber` for a `subscribe` |
+| `in_propose` | the record, to write | `context.actor`, and `context.subscriber` for a `subscribe`. Since `affinity@4.0.0` ([#1552](https://github.com/mmeyerlein/meclaw/issues/1552)) the same door carries the entry ops (`propose` of a class, the judge's ops, `entries_query`, `open_proposals`); an `upsert_entity` carries no document any more, and one that still does is refused `unknown_field` |
 | `in_build_result` | `./assistants`, under the same name | nothing. Which generation it belongs to is decided by the per-instance edge inside the container, the same way `in_bundle` finds its way home |
 | `in_export` | **all three holders**, unchanged — and `./assistants` as a fourth when the caller names a generation | nothing, or `context.assistant`. All three holders declare an empty context: an export is about the whole member, never about a round. The fourth target is the exception and it is an ADDRESS rather than a round: a member with two generations has two session ledgers, so the keeper is named, never fanned to ([#475](https://github.com/mmeyerlein/meclaw/issues/475)). Since 1.4.0 the lane fans out — until [#471](https://github.com/mmeyerlein/meclaw/issues/471) only the memory answered it. Since [#1659](https://github.com/mmeyerlein/meclaw/issues/1659) a named generation's curators answer it beside its keepers (`talky/curator`, `talky-chat/curator`, `cogny/curator`), each writing its wall under its own path in the member (`templates/curator/README.md` § The wall travels) |
 | `in_import` | the holder `hop.import_hive` names, memory by default | nothing, or `context.assistant` when `hop.import_hive` ends in `/session-keeper` (`talky/session-keeper`, `talky-chat/session-keeper`) or, since #1659, in `/curator` (`talky/curator`, `talky-chat/curator`, `cogny/curator`; ONE message per wall, `hop.import_from` the run) — that part has to reach one generation, and the container reads the same key a turn is addressed with. One export part per message, idempotent; the receipt rides the `dump` lane this level already drains (since 1.4.0, GH #467, GH #471 and GH #475) |
@@ -143,6 +165,9 @@ road per generation, and an edge on disk is an edge an audit can read.
 | `answer` | the record **or** an assistant | **two producers since 1.3.0.** From `./affinity` it is the brief, told apart from a push by `hop.subscriber == ''`. From `./assistants` it is a turn ANSWERED whose caller named no channel of this member — an operator, a digest, a second person's agent — carried out by a **guarded default**. An answer that *does* name a channel never reaches this lane: it is carried into `./channels` instead |
 | `bundle` | the memory | the answer to a question that came in at this level's own `in_recall` door — the recalled material, on its way back to an asker OUTSIDE this member ([#533](https://github.com/mmeyerlein/meclaw/issues/533)). It leaves only for that asker: the exit is guarded on `hop.recall_caller == 'outside'`, and every other bundle goes DOWN into `./assistants` on the default edge, exactly as it always did |
 | `ack` | the record | a proposed change was accepted or rejected, with its reason code |
+| `entry_proposed` | the record | a new proposal of an entry, in the round it was made in, to wake the judge (since `affinity` 4.0.0); what waits is read with `open_proposals`. Raised only when the record's gate knob `proposals_out` is "1", so a member that set none carries nothing; it leaves only when the gate also stamps it for the rim (`entries_rim`, § *The record's lanes stay inside*) |
+| `entry_changed` | the record | an entry of a class that is not internal became or stopped being `valid`/`confirmed`: entity and class, never the value (since `affinity` 4.0.0). Raised only when the record's gate knob `changes_out` is "1", so a member that set none carries nothing; it leaves only when stamped for the rim, like `entry_proposed` |
+| `entries_result` | the record | the answer to `entries_query` or `open_proposals` (since `affinity` 4.0.0); it leaves only when stamped for the rim, like `entry_proposed` |
 | `reject` | the screen **or** the memory | a refusal. `hop.reject_reason` says which case. A refused RECALL is sorted like the answer to one since #533: the outside asker's leaves here, an assistant's goes back down as `in_bundle` |
 | `error` | the record, a **channel**, an **app** **or** an assistant | a failure that was not a refusal. Which cell inside produced it is not the caller's business; the member is a boundary, not a consumer. The channel source arrived with #454 — a connector's own failure used to leave through the generation that held it. The app source arrived with #459, for the same reason, and so did one more case that is not an app's at all: a screen `event` or `receipt` whose owner this level cannot place leaves here, carrying the lane it was on in `hop.kind`, rather than dead-lettering where nobody would look for it |
 | `write` | an assistant | a batched conversation write, on its way past this level. It is **also** fanned onto the memory's close pass and is not consumed by that fan-out |
@@ -1146,7 +1171,7 @@ The whole arrangement, as three mutations. The member first:
 
 ```json
 {"scope": "<org>/members", "diff": {
-  "add_nodes": [{"name": "alex", "template": "member@2.12.0"}]
+  "add_nodes": [{"name": "alex", "template": "member@3.0.0"}]
 }}
 ```
 
@@ -1155,7 +1180,7 @@ lanes (`../assistant/README.md` § *Instantiating* writes them out):
 
 ```json
 {"scope": "<member>", "diff": {
-  "add_nodes": [{"name": "assistants/scribe", "template": "assistant@4.1.3"}],
+  "add_nodes": [{"name": "assistants/scribe", "template": "assistant@4.1.4"}],
   "add_edges": [
     {"from": "./assistants", "to": "./assistants/scribe",
      "condition": "has(hop.route) && hop.route == 'in_turn' && has(context.assistant) && context.assistant == 'scribe'"},

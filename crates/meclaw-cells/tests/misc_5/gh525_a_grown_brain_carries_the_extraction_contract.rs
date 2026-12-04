@@ -625,6 +625,82 @@ fn the_shape_line_shows_the_form_each_section_actually_takes() {
     );
 }
 
+/// **The rendered memory rules name `subject` as required** (GH #1724).
+///
+/// `subject` is required by the schema, yet until #1724 neither the rules nor
+/// the example said what it is: the collector renders a string property out of
+/// its description, `subject` carried none, so every model was shown
+/// `"subject":""` as the form to copy. Measured: Haiku left the subject out of
+/// five facts in five, and `extract-glue` refused every one (`inline_invalid`).
+/// Asserted on the section as the collector composes it, the text a model reads.
+#[test]
+fn the_rendered_memory_rules_name_subject_as_required() {
+    let msg = menu_merge(&[("sidecar", "1")], a_tool(), memory_offers());
+    let written = msg["system"]["instructions"]["sidecar"]["text"]
+        .as_str()
+        .unwrap_or_default();
+    let (_, section) = written
+        .split_once("## memory (required)\n")
+        .unwrap_or_else(|| panic!("the memory heading: {written}"));
+    let section = section.split("\n\n## ").next().unwrap_or_default();
+    let rule = section
+        .lines()
+        .find(|l| l.starts_with("`subject`"))
+        .unwrap_or_else(|| panic!("no rule line explains `subject`: {section}"));
+    assert!(
+        rule.contains("never empty"),
+        "the rule says the subject is never left empty: {rule}"
+    );
+    let example: Value = section
+        .lines()
+        .rev()
+        .find_map(|l| meclaw_core::serde_json::from_str(l).ok())
+        .unwrap_or_else(|| panic!("the section ends without its example: {section}"));
+    let subject = example["memory"]["facts"][0]["subject"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the example fact carries no subject: {example}"));
+    assert!(
+        !subject.is_empty(),
+        "the example shows a subject a model can copy the form of, not an empty \
+         string: {example}"
+    );
+}
+
+/// GH #1724 (OR-W4-101), the second half. After the rule named `subject`, a
+/// measured model still wrote `"Person"` for the person it talks to, or left
+/// the subject out on exactly the turns about that person (their pills, their
+/// grandson). The rules now show that case by name -- a fact about your person
+/// carries the name the window gives them -- and say in one line that a role
+/// word is never a subject. Read off the section the collector composes.
+#[test]
+fn the_rendered_memory_rules_name_the_person_by_name_never_generically() {
+    let msg = menu_merge(&[("sidecar", "1")], a_tool(), memory_offers());
+    let written = msg["system"]["instructions"]["sidecar"]["text"]
+        .as_str()
+        .unwrap_or_default();
+    let (_, section) = written
+        .split_once("## memory (required)\n")
+        .unwrap_or_else(|| panic!("the memory heading: {written}"));
+    let section = section.split("\n\n## ").next().unwrap_or_default();
+    let (_, from_rule) = section
+        .split_once("`subject` IS")
+        .unwrap_or_else(|| panic!("no rule explains `subject`: {section}"));
+    let paragraph = from_rule.split("\n\n").next().unwrap_or_default();
+    assert!(
+        paragraph.contains("your person") && paragraph.contains("window"),
+        "the subject rule shows the fact about your person, named as the window \
+         names them: {paragraph}"
+    );
+    assert!(
+        paragraph.matches("has subject").count() >= 2,
+        "two worked examples, someone else and your person: {paragraph}"
+    );
+    assert!(
+        paragraph.contains("\"Person\"") && paragraph.contains("\"user\""),
+        "and one line says a role word is never a subject: {paragraph}"
+    );
+}
+
 /// Claim 3. The shipped default is silent, and the reason is the splitter.
 #[test]
 fn the_shipped_default_asks_for_nothing() {

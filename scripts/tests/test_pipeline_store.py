@@ -92,7 +92,7 @@ class SchemaTest(StoreCase):
         version = self.db.execute(
             "SELECT version FROM schema_version ORDER BY rowid DESC LIMIT 1").fetchone()[0]
         self.assertEqual(version, store.SCHEMA_VERSION)
-        self.assertEqual(store.SCHEMA_VERSION, "meclaw.pipeline.store/4")
+        self.assertEqual(store.SCHEMA_VERSION, "meclaw.pipeline.store/5")
         self.assertEqual(self.db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
 
     def test_open_twice_does_not_reapply_migrations(self):

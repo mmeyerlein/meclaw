@@ -1,4 +1,4 @@
-# `lead@3.0.0`
+# `lead@3.1.0`
 
 The switch of a composite that chooses between targets, as a hive of its own (GH #1474, R-58-9 Nr. 5). For each call of
 the curator beside it the lead names the way the call leaves on, its target, the target it falls back to, whether it
@@ -139,8 +139,10 @@ names a target and a gate over the enum values of the route stamp's choices, `{"
 turn is heard and the stamp meets EVERY key of the gate with a value the route model judged (`source` `model`, never
 its fallback), the verdict keeps `target` "" and names one side entry `{"when": "sections", "target": <target>}`. The
 values are the ones the route model judged; the lead reads no word of the turn. The curator sends that entry as the
-turn's silent call (its README, "The silent call of a heard turn"). Empty, `0`, null or a value without a target and a
-gate: off, as shipped (a malformed value is said on stderr).
+turn's silent call (its README, "The silent call of a heard turn"). `"when": "always"` (GH #1716) is the gate every
+heard turn meets, whatever its stamp: each heard turn gets exactly one silent call, in the order of the turns, and the
+voice, which has answered the turn already, waits on none. Empty, `0`, null or a value without a target and a gate (an
+empty `when` included): off, as shipped (a malformed value is said on stderr).
 
 **The target of an event round (`event_routes`, GH #1504).** An event round (a delegation) owns no stamp; before, it
 went by `*` of `path_routes` or inherited the stamp of its turn. With an entry in `event_routes` for the kind its
@@ -191,7 +193,7 @@ is a broken set. A kind without an entry goes as before.
 | `lead` | `side_when` | `must_call,external` | GH #1504: the conditions the lead orders a side call for, comma separated (or a JSON list), out of `must_call` and `external` (above, The side calls); an unlisted condition gets no `side` entry, the rest of the verdict stays. Null, empty or an empty list = both. A name that is neither condition makes the whole value the default, both, and is said on stderr: a typo in a set never changes the behaviour without a word |
 | `lead` | `live_turn` | `call` | GH #1504: `listen` = the turn of a running session is only heard (above): no target, `listen: true`, and the curator sends no call; `call` = the turn is called like every turn, as before. Null or empty = `call`; any other word is said on stderr and read as `call` |
 | `lead` | `event_routes` | "" | GH #1504: the target of an event round by the kind its question names (`event`, today `delegation`), `kind:target` pairs, comma separated (or a JSON object); a target, never an errand class (above). Empty = every event round goes by its stamp, as before |
-| `lead` | `listen_sections` | "" | GH #1538: the silent call of a heard turn (above), `{"target": ..., "when": {choice: [values]}}` as JSON text (type string); the gate is met when every key holds a value the route model judged. Empty, `0` or null = off |
+| `lead` | `listen_sections` | "" | GH #1538: the silent call of a heard turn (above), `{"target": ..., "when": {choice: [values]}}` as JSON text (type string); the gate is met when every key holds a value the route model judged; `"when": "always"` (GH #1716) is met by every heard turn. Empty, `0` or null = off |
 | `lead` | `max_concurrency` | 1 | GH #1447: the one slot of the lead, warm; its state lives in its own store `./state`, never in the child |
 
 Numeric knobs take numeric strings; `null` or empty means the default. talky sets the targets at its lead:

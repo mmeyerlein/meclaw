@@ -31,6 +31,14 @@ run of the same rev waits for the first (`--wait-admission`, else exit 3).
 The receipt `plans/<W>/receipts/candidate-<rev12>.json` carries rev, lanes,
 sha and seconds per lane, the retries, the verdict and the binary.
 
+Pool (d82 platte, #1683, OR-W3-107): with an armed pool (`token init
+--lanes`) a named lane outside it is skipped (a line `skip <lane>`), and the
+default lanes are the host file's `class=lane` lanes inside it. An EQUAL or
+REUSED candidate is pushed to every lane of the pool (unarmed: of the host
+file) that did not build it (`<lane> <sha256> pushed`); a push that fails is
+exit 5 with the verdict kept and `push_failed` {lane: why} (D82 close #1712). Its receipt adds those lanes to the ones an earlier EQUAL or REUSED
+receipt of the rev named (`lanes`; this run's pushes in `pushed`).
+
 The lane binary and the release asset are not the same bytes (the asset is
 built from the export tree): the candidate serves labs and batteries.
 
@@ -77,9 +85,17 @@ PRUNE_DAYS = 14
 SET_REPOS = ("projeks/soul2me", "projeks/orga-hive")
 
 
-def default_lanes(lanes_mod=lane_mod):
+def default_lanes(lanes_mod=lane_mod, path=None):
     """Every lane of the host file with `class=lane` (not the owner's machine)."""
-    return [ln.name for ln in lanes_mod.load_lanes() if ln.cls == "lane"]
+    return [ln.name for ln in lanes_mod.load_lanes(path) if ln.cls == "lane"]
+
+
+def _union(*groups):
+    """The names of all groups, each once, in the order they first come."""
+    seen = []
+    for group in groups:
+        seen += [x for x in group if x not in seen]
+    return seen
 
 
 def _sha256(path):
@@ -121,10 +137,14 @@ def _reference(shas, lanes):
 
 
 class _Run:
-    def __init__(self, rev, lanes, wave, receipts_dir, wait, env, cwd, out, lanes_mod, bin_dir):
+    def __init__(self, rev, lanes, wave, receipts_dir, wait, env, cwd, out, lanes_mod, bin_dir,
+                 pool=()):
         self.rev, self.r12, self.lanes, self.wave = rev, rev[:12], list(lanes), wave
         self.receipts_dir, self.wait, self.env, self.cwd = receipts_dir, wait, env, cwd
         self.out, self.lanes_mod, self.bin_dir = out, lanes_mod, bin_dir
+        # the lanes the candidate is placed on: the armed pool, else the host file's
+        self.pool = list(pool)
+        self.pushed = []
         self.wave_name = _wave_name(wave)
         self.n = {ln: i + 1 for i, ln in enumerate(self.lanes)}
         self.held = []
@@ -217,6 +237,11 @@ class _Run:
                            ended=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         os.makedirs(self.receipts_dir, exist_ok=True)
         path = os.path.join(self.receipts_dir, "candidate-%s.json" % self.r12)
+        if verdict in ("EQUAL", "REUSED"):
+            # the receipt adds the lanes the candidate now lies on to those an
+            # earlier run of this rev put it on, it never replaces them
+            self.record.update(lanes=_union(_placed_lanes(path), self.lanes, self.pushed),
+                               pushed=list(self.pushed))
         with open(path + ".part", "w", encoding="utf-8") as fh:
             json.dump(self.record, fh, indent=1, sort_keys=True)
             fh.write("\n")
@@ -224,9 +249,31 @@ class _Run:
         self.say("receipt %s" % path)
         return code
 
+    def place(self, dest, sha256, word, have=()):
+        """Push `dest` to every lane of `self.lanes` and the pool not in `have`
+        (those built it); {lane: why} of the pushes that failed. D82 close
+        (#1712, lease review B M5): a failed push keeps the proven verdict --
+        the caller ends EQUAL/REUSED with exit 5 and `push_failed`, so the
+        receipt's lanes stay and the next run only pushes."""
+        failed = {}
+        for ln in _union(self.lanes, self.pool):
+            if ln in have:
+                continue
+            try:
+                self.lanes_mod.push_candidate(self.lanes_mod.find_lane(ln), dest)
+            except lane_mod.LaneError as exc:
+                self.say("%s ABORTED -- %s" % (ln, exc))
+                failed[ln] = str(exc)
+                continue
+            if ln not in self.lanes:
+                self.pushed.append(ln)
+            self.say("%s %s %s" % (ln, sha256, word if ln in self.lanes else "pushed"))
+        return failed
+
     def reuse(self, old):
         """Lay the binary of candidate `old` (its origin dict, `path`) under
-        this rev's name here and on every named lane; no build, no lease."""
+        this rev's name here, on every named lane and every lane of the pool;
+        no build, no lease."""
         dest = os.path.join(self.bin_dir, "meclaw-%s" % self.r12)
         part = dest + ".part"
         shutil.copy2(old["path"], part)
@@ -241,16 +288,12 @@ class _Run:
             fh.write(json.dumps(origin, indent=1) + "\n")
         os.replace(dest + ".origin.json.part", dest + ".origin.json")
         self.record["leases"] = []
-        for ln in self.lanes:
-            try:
-                self.lanes_mod.push_candidate(self.lanes_mod.find_lane(ln), dest)
-            except lane_mod.LaneError as exc:
-                self.say("%s ABORTED -- %s" % (ln, exc))
-                return self.finish("aborted", EXIT_ABORTED, errors={ln: str(exc)},
-                                   reused_from=old["core_sha"])
-            self.say("%s %s reused" % (ln, old["sha256"]))
+        self.record["reused_from"] = old["core_sha"]
+        failed = self.place(dest, old["sha256"], "reused")
         self.say("REUSED from %s sha256 %s -> %s" % (old["core_sha"][:12], old["sha256"], _show(dest)))
-        return self.finish("REUSED", EXIT_EQUAL, reference=old["sha256"], binary=dest,
+        return self.finish("REUSED", EXIT_ABORTED if failed else EXIT_EQUAL,
+                           **({"push_failed": failed} if failed else {}),
+                           reference=old["sha256"], binary=dest,
                            reused_from=old["core_sha"], build_inputs=list(BUILD_INPUTS),
                            version=origin.get("version", ""))
 
@@ -331,8 +374,11 @@ class _Run:
                 os.unlink(os.path.join(stage, name))
             os.rmdir(stage)
         self.say("version %s" % version)
+        failed = self.place(dest, ref, "built", have=self.lanes)
         self.say("EQUAL %d/%d sha256 %s -> %s" % (len(self.lanes), len(self.lanes), ref, _show(dest)))
-        return self.finish("EQUAL", EXIT_EQUAL, reference=ref, binary=dest, version=version,
+        return self.finish("EQUAL", EXIT_ABORTED if failed else EXIT_EQUAL,
+                           **({"push_failed": failed} if failed else {}),
+                           reference=ref, binary=dest, version=version,
                            fetched_from=first)
 
 
@@ -343,6 +389,18 @@ def _origin(path):
     except (OSError, ValueError):
         return None
     return doc if isinstance(doc, dict) else None
+
+
+def _placed_lanes(path):
+    """The lanes an earlier EQUAL or REUSED receipt at `path` names; [] else."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(doc, dict) or doc.get("verdict") not in ("EQUAL", "REUSED"):
+        return []
+    return [x for x in doc.get("lanes") or [] if isinstance(x, str)]
 
 
 def reusable(repo, rev, bin_dir):
@@ -450,9 +508,19 @@ def run(rev, *, repo, lanes, wave, receipts_dir, wait=False, env=None, out=None,
     if res.returncode != 0 or not full:
         out.write("CANDIDATE %s ABORTED -- no such commit in %s\n" % (rev, repo))
         return 2
-    lanes = list(lanes) if lanes else default_lanes(lanes_mod)
+    hosts = default_lanes(lanes_mod, env.get("MECLAW_LANES_FILE"))
+    lanes = list(lanes) if lanes else hosts
     if not lanes or len(set(lanes)) != len(lanes):
         out.write("CANDIDATE %s ABORTED -- name the lanes once each (--lanes a,b,...)\n" % full[:12])
+        return 2
+    # OR-W3-107: an armed pool is the set of lanes the kit may book; a lane
+    # outside it is skipped, never planned (build03 ended a run in exit 3)
+    pool = schedule.pool_lanes(env)
+    for ln in [x for x in lanes if pool and x not in pool]:
+        out.write("CANDIDATE %s skip %s -- not in the lane pool (%s)\n" % (full[:12], ln, ",".join(pool)))
+    lanes = [x for x in lanes if not pool or x in pool]
+    if not lanes:
+        out.write("CANDIDATE %s ABORTED -- no named lane is in the lane pool\n" % full[:12])
         return 2
     for ln in lanes:
         try:
@@ -467,7 +535,8 @@ def run(rev, *, repo, lanes, wave, receipts_dir, wait=False, env=None, out=None,
         out.write("CANDIDATE %s queued -- another candidate run of this rev builds on this "
                   "machine (--wait-admission waits)\n" % full[:12])
         return EXIT_QUEUED
-    run_ = _Run(full, lanes, wave, receipts_dir, wait, env, repo, out, lanes_mod, bin_dir)
+    run_ = _Run(full, lanes, wave, receipts_dir, wait, env, repo, out, lanes_mod, bin_dir,
+                pool=pool or hosts)
     old = reusable(repo, full, bin_dir)
     if old:
         try:

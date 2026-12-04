@@ -6,7 +6,7 @@
         "add_nodes": [
           {
             "name": "os",
-            "template": "meclaw-os@2.5.3"
+            "template": "meclaw-os@2.6.0"
           }
         ],
         "add_edges": []
@@ -18,7 +18,7 @@
         "add_nodes": [
           {
             "name": "acme",
-            "template": "org@2.2.34"
+            "template": "org@2.3.0"
           }
         ],
         "add_edges": [
@@ -151,6 +151,21 @@
             "from": "./acme",
             "to": ".",
             "condition": "has(hop.route) && hop.route == 'conversations'"
+          },
+          {
+            "from": "./acme",
+            "to": ".",
+            "condition": "has(hop.route) && hop.route == 'entry_proposed'"
+          },
+          {
+            "from": "./acme",
+            "to": ".",
+            "condition": "has(hop.route) && hop.route == 'entry_changed'"
+          },
+          {
+            "from": "./acme",
+            "to": ".",
+            "condition": "has(hop.route) && hop.route == 'entries_result'"
           }
         ]
       }
@@ -161,7 +176,7 @@
         "add_nodes": [
           {
             "name": "alex",
-            "template": "member@2.12.0",
+            "template": "member@3.0.0",
             "override_params": {
               "access/vault": {
                 "key_source": "plainfile",
@@ -300,6 +315,21 @@
             "from": "./alex",
             "to": ".",
             "condition": "has(hop.route) && hop.route == 'conversations'"
+          },
+          {
+            "from": "./alex",
+            "to": ".",
+            "condition": "has(hop.route) && hop.route == 'entry_proposed'"
+          },
+          {
+            "from": "./alex",
+            "to": ".",
+            "condition": "has(hop.route) && hop.route == 'entry_changed'"
+          },
+          {
+            "from": "./alex",
+            "to": ".",
+            "condition": "has(hop.route) && hop.route == 'entries_result'"
           }
         ]
       }
@@ -315,7 +345,7 @@
         "add_nodes": [
           {
             "name": "assistants/scribe",
-            "template": "assistant@4.1.3",
+            "template": "assistant@4.1.4",
             "override_params": {
               "cogny/brain": {
                 "temperature": 0.2,
@@ -341,12 +371,6 @@
               "talky/quick_bridge": {
                 "credential_grant_id": "grant:openrouter@member-alex/talky-quick_bridge"
               },
-              "talky/screen_model": {
-                "credential_grant_id": "grant:openrouter@member-alex/talky-screen_model"
-              },
-              "talky/second_judge": {
-                "credential_grant_id": "grant:openrouter@member-alex/talky-second_judge"
-              },
               "talky-chat/brain": {
                 "api_key": "",
                 "credential_grant_id": "grant:openrouter@member-alex/talky-chat"
@@ -365,12 +389,6 @@
               },
               "talky-chat/quick_bridge": {
                 "credential_grant_id": "grant:openrouter@member-alex/talky-chat-quick_bridge"
-              },
-              "talky-chat/screen_model": {
-                "credential_grant_id": "grant:openrouter@member-alex/talky-chat-screen_model"
-              },
-              "talky-chat/second_judge": {
-                "credential_grant_id": "grant:openrouter@member-alex/talky-chat-second_judge"
               },
               "cogny/curator/summarizer": {
                 "credential_grant_id": "grant:openrouter@member-alex/cogny-curator-summarizer"
@@ -807,56 +825,6 @@
             }
           },
           {
-            "from": "./assistants/scribe/talky/screen_model",
-            "to": "./access",
-            "lane": "credential_request",
-            "condition": "has(hop.route) && hop.route == 'credential_request'",
-            "modifier": {
-              "set_hop": {
-                "route": "'in_invoke'"
-              },
-              "set_context": {
-                "requester": "'agent:scribe/talky-screen_model'"
-              }
-            }
-          },
-          {
-            "from": "./access",
-            "to": "./assistants/scribe/talky/screen_model",
-            "lane": "in_sealed",
-            "condition": "has(hop.route) && hop.route == 'ack' && has(hop.operation) && hop.operation == 'vault.deliver' && has(hop.grant_id) && hop.grant_id == 'grant:openrouter@member-alex/talky-screen_model'",
-            "modifier": {
-              "set_hop": {
-                "route": "'in_sealed'"
-              }
-            }
-          },
-          {
-            "from": "./assistants/scribe/talky/second_judge",
-            "to": "./access",
-            "lane": "credential_request",
-            "condition": "has(hop.route) && hop.route == 'credential_request'",
-            "modifier": {
-              "set_hop": {
-                "route": "'in_invoke'"
-              },
-              "set_context": {
-                "requester": "'agent:scribe/talky-second_judge'"
-              }
-            }
-          },
-          {
-            "from": "./access",
-            "to": "./assistants/scribe/talky/second_judge",
-            "lane": "in_sealed",
-            "condition": "has(hop.route) && hop.route == 'ack' && has(hop.operation) && hop.operation == 'vault.deliver' && has(hop.grant_id) && hop.grant_id == 'grant:openrouter@member-alex/talky-second_judge'",
-            "modifier": {
-              "set_hop": {
-                "route": "'in_sealed'"
-              }
-            }
-          },
-          {
             "from": "./assistants/scribe/talky-chat/brain",
             "to": "./access",
             "lane": "credential_request",
@@ -1000,56 +968,6 @@
             "to": "./assistants/scribe/talky-chat/quick_bridge",
             "lane": "in_sealed",
             "condition": "has(hop.route) && hop.route == 'ack' && has(hop.operation) && hop.operation == 'vault.deliver' && has(hop.grant_id) && hop.grant_id == 'grant:openrouter@member-alex/talky-chat-quick_bridge'",
-            "modifier": {
-              "set_hop": {
-                "route": "'in_sealed'"
-              }
-            }
-          },
-          {
-            "from": "./assistants/scribe/talky-chat/screen_model",
-            "to": "./access",
-            "lane": "credential_request",
-            "condition": "has(hop.route) && hop.route == 'credential_request'",
-            "modifier": {
-              "set_hop": {
-                "route": "'in_invoke'"
-              },
-              "set_context": {
-                "requester": "'agent:scribe/talky-chat-screen_model'"
-              }
-            }
-          },
-          {
-            "from": "./access",
-            "to": "./assistants/scribe/talky-chat/screen_model",
-            "lane": "in_sealed",
-            "condition": "has(hop.route) && hop.route == 'ack' && has(hop.operation) && hop.operation == 'vault.deliver' && has(hop.grant_id) && hop.grant_id == 'grant:openrouter@member-alex/talky-chat-screen_model'",
-            "modifier": {
-              "set_hop": {
-                "route": "'in_sealed'"
-              }
-            }
-          },
-          {
-            "from": "./assistants/scribe/talky-chat/second_judge",
-            "to": "./access",
-            "lane": "credential_request",
-            "condition": "has(hop.route) && hop.route == 'credential_request'",
-            "modifier": {
-              "set_hop": {
-                "route": "'in_invoke'"
-              },
-              "set_context": {
-                "requester": "'agent:scribe/talky-chat-second_judge'"
-              }
-            }
-          },
-          {
-            "from": "./access",
-            "to": "./assistants/scribe/talky-chat/second_judge",
-            "lane": "in_sealed",
-            "condition": "has(hop.route) && hop.route == 'ack' && has(hop.operation) && hop.operation == 'vault.deliver' && has(hop.grant_id) && hop.grant_id == 'grant:openrouter@member-alex/talky-chat-second_judge'",
             "modifier": {
               "set_hop": {
                 "route": "'in_sealed'"
@@ -1258,46 +1176,6 @@
                 }
               },
               {
-                "grant_id": "grant:openrouter@member-alex/talky-screen_model",
-                "requester": "agent:scribe/talky-screen_model",
-                "capability": "credential.read",
-                "subject": "member:alex",
-                "scope": {
-                  "actions": [
-                    "vault.deliver"
-                  ],
-                  "cred_class": "llm"
-                },
-                "cred_ref": "cred:openrouter",
-                "purpose": "authenticate scribe's talky/screen_model against the provider",
-                "issued_at": "2026-01-01T00:00:00.000000Z",
-                "expires_at": "2099-01-01T00:00:00.000000Z",
-                "rule_id": "alex-credential-read",
-                "constraints": {
-                  "rate_per_min": 60
-                }
-              },
-              {
-                "grant_id": "grant:openrouter@member-alex/talky-second_judge",
-                "requester": "agent:scribe/talky-second_judge",
-                "capability": "credential.read",
-                "subject": "member:alex",
-                "scope": {
-                  "actions": [
-                    "vault.deliver"
-                  ],
-                  "cred_class": "llm"
-                },
-                "cred_ref": "cred:openrouter",
-                "purpose": "authenticate scribe's talky/second_judge against the provider",
-                "issued_at": "2026-01-01T00:00:00.000000Z",
-                "expires_at": "2099-01-01T00:00:00.000000Z",
-                "rule_id": "alex-credential-read",
-                "constraints": {
-                  "rate_per_min": 60
-                }
-              },
-              {
                 "grant_id": "grant:openrouter@member-alex/talky-chat",
                 "requester": "agent:scribe/talky-chat",
                 "capability": "credential.read",
@@ -1410,46 +1288,6 @@
                 },
                 "cred_ref": "cred:openrouter",
                 "purpose": "authenticate scribe's talky-chat/quick_bridge against the provider",
-                "issued_at": "2026-01-01T00:00:00.000000Z",
-                "expires_at": "2099-01-01T00:00:00.000000Z",
-                "rule_id": "alex-credential-read",
-                "constraints": {
-                  "rate_per_min": 60
-                }
-              },
-              {
-                "grant_id": "grant:openrouter@member-alex/talky-chat-screen_model",
-                "requester": "agent:scribe/talky-chat-screen_model",
-                "capability": "credential.read",
-                "subject": "member:alex",
-                "scope": {
-                  "actions": [
-                    "vault.deliver"
-                  ],
-                  "cred_class": "llm"
-                },
-                "cred_ref": "cred:openrouter",
-                "purpose": "authenticate scribe's talky-chat/screen_model against the provider",
-                "issued_at": "2026-01-01T00:00:00.000000Z",
-                "expires_at": "2099-01-01T00:00:00.000000Z",
-                "rule_id": "alex-credential-read",
-                "constraints": {
-                  "rate_per_min": 60
-                }
-              },
-              {
-                "grant_id": "grant:openrouter@member-alex/talky-chat-second_judge",
-                "requester": "agent:scribe/talky-chat-second_judge",
-                "capability": "credential.read",
-                "subject": "member:alex",
-                "scope": {
-                  "actions": [
-                    "vault.deliver"
-                  ],
-                  "cred_class": "llm"
-                },
-                "cred_ref": "cred:openrouter",
-                "purpose": "authenticate scribe's talky-chat/second_judge against the provider",
                 "issued_at": "2026-01-01T00:00:00.000000Z",
                 "expires_at": "2099-01-01T00:00:00.000000Z",
                 "rule_id": "alex-credential-read",
@@ -1590,28 +1428,6 @@
                 }
               },
               {
-                "id": "ev-organism-0000000008",
-                "grant_id": "grant:openrouter@member-alex/talky-screen_model",
-                "event": "granted",
-                "at": "2026-01-01T00:00:00.000000Z",
-                "actor": "operator",
-                "reason_code": "",
-                "detail": {
-                  "why": "seeded with the level: credential_grant_id is immutable, so the grant has to exist before the cell that names it ever asks"
-                }
-              },
-              {
-                "id": "ev-organism-0000000009",
-                "grant_id": "grant:openrouter@member-alex/talky-second_judge",
-                "event": "granted",
-                "at": "2026-01-01T00:00:00.000000Z",
-                "actor": "operator",
-                "reason_code": "",
-                "detail": {
-                  "why": "seeded with the level: credential_grant_id is immutable, so the grant has to exist before the cell that names it ever asks"
-                }
-              },
-              {
                 "id": "ev-organism-0000000010",
                 "grant_id": "grant:openrouter@member-alex/talky-chat",
                 "event": "granted",
@@ -1669,28 +1485,6 @@
               {
                 "id": "ev-organism-0000000016",
                 "grant_id": "grant:openrouter@member-alex/talky-chat-quick_bridge",
-                "event": "granted",
-                "at": "2026-01-01T00:00:00.000000Z",
-                "actor": "operator",
-                "reason_code": "",
-                "detail": {
-                  "why": "seeded with the level: credential_grant_id is immutable, so the grant has to exist before the cell that names it ever asks"
-                }
-              },
-              {
-                "id": "ev-organism-0000000017",
-                "grant_id": "grant:openrouter@member-alex/talky-chat-screen_model",
-                "event": "granted",
-                "at": "2026-01-01T00:00:00.000000Z",
-                "actor": "operator",
-                "reason_code": "",
-                "detail": {
-                  "why": "seeded with the level: credential_grant_id is immutable, so the grant has to exist before the cell that names it ever asks"
-                }
-              },
-              {
-                "id": "ev-organism-0000000018",
-                "grant_id": "grant:openrouter@member-alex/talky-chat-second_judge",
                 "event": "granted",
                 "at": "2026-01-01T00:00:00.000000Z",
                 "actor": "operator",

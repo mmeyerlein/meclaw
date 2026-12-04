@@ -169,8 +169,8 @@ fn gh1562_a_stamp_after_the_fire_acts_on_nothing() {
         out.iter().all(|m| m["header"]["route"] != "recall"),
         "no recall for a turn that left: {out:?}"
     );
-    // A route-hold notice after the fire (a sharpening that began late) holds
-    // nothing either.
+    // A hold row after the fire (the route hold of GH #1506, gone with GH #1718)
+    // assembles nothing either.
     let hold = row("route-hold", json!({"until_ms": i64::MAX / 2}), 0, 0);
     let out = assemble(
         &knob(),

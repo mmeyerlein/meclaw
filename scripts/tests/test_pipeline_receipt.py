@@ -175,6 +175,28 @@ class ReceiptCase(unittest.TestCase):
         running = receipt.project(stream()[:8])
         self.assertEqual((running["verdict"], running["finished"]), ("RUNNING", None))
 
+    def test_the_schema_names_the_keys_d82_added(self):
+        """D82 close (#1712, review lease Teil B M8): `width` stood in the schema,
+        the station's `reuse` (satkit) and the head's `own_target_evicted`
+        (platte) did not."""
+        schema = json.loads((REPO / "scripts/pipeline/receipt-v2.schema.json").read_text())
+        stations = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                if "load_flake" in (node.get("properties") or {}):
+                    stations.append(node["properties"])
+                for v in node.values():
+                    walk(v)
+            elif isinstance(node, list):
+                for v in node:
+                    walk(v)
+        walk(schema["properties"])              # the head has its own `load_flake`
+        self.assertEqual(2, len(stations))      # `stations` and `rounds[].stations`
+        for props in stations:
+            self.assertEqual("object", props.get("reuse", {}).get("type"), props.keys())
+        self.assertEqual("object", schema["properties"].get("own_target_evicted", {}).get("type"))
+
     def test_graph_build_secs_travels_from_the_plan_into_the_receipt(self):
         """3a (#1199, re-check v2-kit c23 M-2): the seconds of the graph the
         narrowing built stand in `pass_planned`, in the receipt projected from

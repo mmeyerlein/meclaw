@@ -34,6 +34,7 @@ MODULES = (
     "register",  # register plan --repo <satellite> (W10)
     "turnaround",  # release count --receipt (RT2, GH #1385)
     "candidate",  # candidate <rev> --wave --receipts (GH #1389)
+    "selftest_shard",  # selftest durations (d82 selftest #1689)
 )
 
 

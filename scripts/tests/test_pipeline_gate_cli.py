@@ -188,6 +188,11 @@ class GateCase(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # D82 close (#1712, lease Nachzug M4): GR-i for the release admission's
+        # disk probe too -- no answer (no verdict), never this host's df
+        from pipeline import schedule as _schedule
+        self.addCleanup(setattr, _schedule, "_disk_probe", _schedule._disk_probe)
+        _schedule._disk_probe = lambda ln: None
         # The queue merge (`merge.run_gate`) runs this very suite inside its
         # gate with MECLAW_GATE_STRAND_RUN/_WAVE/_NARROW/_CACHE_FROM and
         # MECLAW_ALLOW_BUMP set: none of them may reach a case that does not
@@ -196,7 +201,7 @@ class GateCase(unittest.TestCase):
         for var in ("MECLAW_GATE_ARCHIVE", "XDG_STATE_HOME", "GH277_WRITE_GOLDEN", "MECLAW_HYGIENE",
                     "MECLAW_GH935_BLESS", "MECLAW_D38_C0_BLESS", "CARGO_TARGET_DIR", "MECLAW_GATE_MODE",
                     "MECLAW_GATE_STRAND_RUN", "MECLAW_GATE_WAVE", "MECLAW_GATE_NARROW",
-                    "MECLAW_GATE_CACHE_FROM", "MECLAW_ALLOW_BUMP"):
+                    "MECLAW_GATE_CACHE_FROM", "MECLAW_ALLOW_BUMP", "MECLAW_GATE_TRAIN"):
             os.environ.pop(var, None)
         self.repo = self.make_repo(tmp / "repo")
         cwd = os.getcwd()
@@ -264,6 +269,23 @@ class GateCase(unittest.TestCase):
         rc = gate.run_gate(list(argv), out, err)
         return rc, out.getvalue(), err.getvalue()
 
+    def lane_guard_without_disk(self):
+        """GR-i on a lane (d82 lease #1680, the flake on build01): `gate._run_lane`
+        hands `lane.guard` the admission's need (reserve 60 + expected G), and the
+        lane hygiene behind it measures this host's disk -- below the need it evicts
+        (`hygiene.guest_prune`: other strands' `wt/` trees). A case that does not
+        judge the disk itself opts in: its guard asks for nothing free, like the
+        zeroed executor budget. Cases that pin the guard's need patch `lane.guard`
+        themselves and see the gate's own words."""
+        real_guard = lane.guard
+
+        def guard(ln, name, *a, **kw):
+            return real_guard(ln, name, *a, **dict(kw, expected_g=0, cold_g=None))
+
+        patcher = mock.patch.object(gate.lane, "guard", side_effect=guard)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def journaled(self):
         """The receipt of the pass the core journaled (`pass_planned`) -- from the store alone."""
         db = store.open()
@@ -294,6 +316,15 @@ class TestGateLocal(GateCase):
         self.assertEqual((float(FLOOR_ABOVE_ANY_DISK_G),) * 2,
                          (budget["need_free_g"], budget["free_min_g"]))
         self.assertGreater(FLOOR_ABOVE_ANY_DISK_G, total / 2 ** 30)
+
+    def test_no_gatecase_probes_this_hosts_disk_for_a_release(self):
+        # D82 close (#1712, lease Nachzug M4): the release admission's disk probe
+        # (`schedule._lane_free_g`) has its own hook; GR-i holds for it too
+        from pipeline import schedule
+        with mock.patch.object(schedule.subprocess, "run",
+                               side_effect=AssertionError("probed a disk")):
+            self.assertIsNone(schedule._lane_free_g(types.SimpleNamespace(
+                name="local", root=str(self.lane_root), ssh="local", transport="local")))
 
     def test_python_only_plan_runs_locally_without_lease(self):
         self.python_plan()
@@ -410,6 +441,18 @@ class TestGateLocal(GateCase):
         self.assertEqual(self.verdicts(out), {"claims": "CACHED", "tree-rules": "CACHED"})
         self.assertRegex(out, r"(?m)^GATE-PLAN strand \S+ stations=2 cached=2 ")
 
+    def test_full_by_hand_takes_nothing_from_the_cache(self):
+        # d82 vollauf (#1688): `strand.sh gate --full` is the hand way of the night's
+        # full pass -- like it, it takes no station from the cache
+        self.python_plan()
+        self.seed_metadata()
+        rc, out, err = self.gate("strand", "--no-pre", "--reason", "test")
+        self.assertEqual(rc, 0, out + err)
+        rc, out, err = self.gate("strand", "--no-pre", "--reason", "test", "--full")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.verdicts(out), {"claims": "GREEN", "tree-rules": "GREEN"})
+        self.assertRegex(out, r"(?m)^GATE-PLAN strand \S+ stations=2 cached=0 ")
+
     def test_after_red_only_red_runs_again(self):
         # w1 fruehrot fix 1: a strand pass stops at its first red station; the
         # green neighbour here must end GREEN to be CACHED next time, so the red
@@ -463,6 +506,21 @@ class TestGateLocal(GateCase):
         self.assertTrue(kw.get("narrow"))
         self.assertEqual("merge", kw.get("stage"))
         self.assertEqual("tr-000000000001", kw.get("strand_run"))
+
+    def test_a_train_gate_narrows_like_a_strand_gate(self):
+        # D82 zug (#1684): a merge train plans from master over the union of
+        # its members with the selection a strand gate gets -- narrowed, no
+        # merge stage, no strand run (MECLAW_GATE_TRAIN from `merge.run_gate`).
+        self.python_plan()
+        with mock.patch.dict(os.environ, {"MECLAW_GATE_MODE": "merge", "MECLAW_GATE_TRAIN": "1",
+                                          "MECLAW_GATE_STRAND_RUN": ""}):
+            rc, out, err = self.gate("strand", "--plan-only")
+        self.assertEqual(rc, 0, out + err)
+        kw = gate.plan.build_plan.call_args.kwargs
+        self.assertTrue(kw.get("narrow"))
+        self.assertNotIn("stage", kw)
+        self.assertNotIn("strand_run", kw)
+        self.assertNotIn("scope=floor", out)
 
     def test_the_integration_gate_names_its_wave(self):
         # welle-tb S1 part C (KR-TB-1): the wave start comes from MECLAW_GATE_WAVE.
@@ -616,6 +674,26 @@ class TestGateLocal(GateCase):
         with mock.patch.dict(os.environ, {"MECLAW_GATE_CACHE_FROM": ""}):
             line = gate._plan_line(doc, known, keys, False, "local", None)
         self.assertNotIn("offer=", line)
+
+    def test_the_plan_line_shows_cached_seconds(self):
+        """d82 huelle (GH #1685): the plan line names the parts the cache
+        answers and their test seconds (`cache.plan_hits`) right after
+        `crit=`, and `_record` hands the seconds of a GREEN part to the cache
+        (a station without seconds hands none)."""
+        doc = {"mode": "strand", "rev": "a" * 40,
+               "stations": [{"name": "tests", "parts": ["a", "b"]}]}
+        keys = {("tests", "a"): {}, ("tests", "b"): {}}
+        known = [{"station": "tests", "part": "a", "secs": 41.6}]
+        line = gate._plan_line(doc, known, keys, False, "local", None)
+        self.assertRegex(line, r" crit=\d+s parts=1/2 cached_s=42( |$)")
+        evs = [{"event": "test_result",
+                "data": {"station": "tests", "part": "a", "verdict": "GREEN", "secs": 41.6}},
+               {"event": "station_ended", "data": {"station": "claims", "verdict": "GREEN"}}]
+        with mock.patch.object(gate, "_cache_doubt", return_value=None), \
+                mock.patch.object(gate.cache, "record") as rec:
+            gate._record(None, "run-000000000001", "local", {("tests", "a"): {}}, {}, {}, evs)
+        results = rec.call_args.args[4]
+        self.assertEqual([(r["part"], r.get("secs")) for r in results], [("a", 41.6), ("", None)])
 
     def test_plan_line_names_the_archived_plan(self):
         self.python_plan()
@@ -1059,6 +1137,8 @@ class TestGateLane(GateCase):
         patcher = mock.patch.object(gate.lane, "exec_stream", side_effect=exec_stream)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # ... and its guard neither (d82 lease #1680, the flake on build01).
+        self.lane_guard_without_disk()
 
     def test_two_repositories_with_one_worktree_name_get_two_lane_trees(self):
         """GH #1199 (OR-TM-14): the lane tree was `wt/<worktree basename>` without the
@@ -1080,6 +1160,24 @@ class TestGateLane(GateCase):
                 trees[repo_id] = name
         self.assertEqual({"orga": "orga@repo", "coding": "coding@repo", "meclaw": "repo"}, trees)
         for name in trees.values():
+            self.assertTrue((self.lane_root / "wt" / name / "README.md").is_file(), name)
+
+    def test_the_lane_guard_here_judges_no_disk(self):
+        """d82 lease (#1680), flake of the gate on build01 (export-tree-kit): the guard
+        of a cargo-free pass asked the admission's need (reserve 60 + workspace 20 G)
+        of this host's disk. Below it the lane hygiene evicted the guests' trees
+        (`hygiene.guest_prune`, d82 platte) -- the first repository's `wt/orga@repo`
+        went while `coding` ran, so the case judged the host's disk (GR-i). Under a
+        need above any disk both trees stay: the fixture's guard asks for nothing free."""
+        self.python_plan()
+        budget = dict(gate.schedule.DEFAULT_BUDGET, reserve_g=FLOOR_ABOVE_ANY_DISK_G)
+        with mock.patch.object(gate.schedule, "DEFAULT_BUDGET", budget):
+            for repo_id in ("orga", "coding"):
+                self.plan_extra = {"repo": repo_id}
+                rc, out, err = self.gate("strand", "--no-pre", "--reason", "test", "--host", "lane-l",
+                                         "--cache", "off")
+                self.assertEqual(rc, 0, out + err)
+        for name in ("orga@repo", "coding@repo"):
             self.assertTrue((self.lane_root / "wt" / name / "README.md").is_file(), name)
 
     def test_plan_only_measures_in_the_repositorys_own_lane_tree(self):
@@ -1261,7 +1359,10 @@ class TestGateLane(GateCase):
         d, jobs, err = self._class_pass("build02  builder@lane-l.invalid  class=lane")
         self.assertEqual("lane", d.get("+runner_class"))
         self.assertEqual("12", jobs)
-        self.assertEqual(gate.cpus.threads(), d["capacity"]["cpu"])
+        # d82 buchung (#1682): the dispatch holds the pass's booking, at most the lane
+        booked = gate.schedule._booking(d["stations"], {"cpu": gate.cpus.threads()})["cpu"]
+        self.assertEqual(booked, d["capacity"]["cpu"])
+        self.assertLessEqual(d["capacity"]["cpu"], gate.cpus.threads())
         self.assertNotIn("Egon cap", err)
 
     def test_the_lane_pass_prints_the_full_rev_too(self):
@@ -1370,11 +1471,218 @@ class TestGateLane(GateCase):
         self.assertIn("push stopped by the test", err)
         self.assertEqual(["lane-l"], pushed)
 
+    def test_the_gate_hands_its_mode_to_the_pin_derivation(self):
+        # OR-W4-90 (#1721): the release stage refuses a shipped set with a
+        # core candidate in `set_pins`; the mode reaches it from the pass.
+        seen = []
+
+        def transport(repo, satellite, **kw):
+            seen.append(kw.get("mode"))
+            raise gate.satellites.RegisterError("transport stopped by the test")
+
+        rev = self.rev()
+        doc = {"mode": "strand", "rev": rev, "base": rev, "repo": "sat",
+               "classes": [], "crates": [], "stations": [station("shellcheck")],
+               "plan_reason": {"shellcheck": ["test"]},
+               "critical_path_s": 1.0, "critical_path": ["shellcheck"]}
+        patches = [mock.patch.object(gate.satellites, "is_satellite", return_value=True),
+                   mock.patch.object(gate, "_satellite_plan",
+                                     side_effect=lambda *a, **kw: copy.deepcopy(doc)),
+                   mock.patch.object(gate, "_satellite_transport", side_effect=transport),
+                   mock.patch.object(gate, "_lane_env", return_value={}),  # no register here
+                   mock.patch.object(gate.lane, "push",
+                                     side_effect=AssertionError("pushed before the pins"))]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        rc, out, err = self.gate("strand", "--no-pre", "--reason", "test", "--host", "lane-l")
+        self.assertEqual(2, rc, out + err)
+        self.assertIn("transport stopped by the test", err)
+        self.assertEqual(["strand"], seen)
+
     def test_a_satellite_pass_with_the_lane_flag_is_refused(self):
         rc, out, err, pushed = self._satellite_on_a_lane("--lane", "--base", self.rev())
         self.assertEqual(2, rc, out + err)
         self.assertIn("a satellite pass never runs on this machine (--lane)", err)
         self.assertEqual([], pushed)
+
+    def test_the_gate_hands_admitted_slots_to_the_lane_plan(self):
+        # d82 slots (#1681, OR-W3-49): a plan that names its lab-slot need
+        # (`lab_slot_need`) is admitted with the slots the start took from the
+        # free pool (`Admission.lab_slots`); the lane plan is built from those,
+        # never from the planning-time pool again (two runs would share ports).
+        rev = self.rev()
+        doc = {"mode": "strand", "rev": rev, "base": rev, "repo": "sat",
+               "classes": [], "crates": [], "stations": [station("shellcheck")],
+               "plan_reason": {"shellcheck": ["test"]},
+               "critical_path_s": 1.0, "critical_path": ["shellcheck"],
+               "lab_slots": ["0", "1", "2", "3"], "lab_slot_need": 2}
+        asked = []
+
+        def build_plan(repo, mode, base, **kw):
+            asked.append(kw.get("slots"))
+            if len(asked) > 1:  # the lane plan: enough seen
+                raise gate.satellites.RegisterError("lane plan stopped by the test")
+            return copy.deepcopy(doc)
+
+        def push(ln, repo, name, cargo, **kw):
+            return {"kit": str(self.repo), "tree": str(self.lane_root / "wt" / name)}
+
+        patches = [mock.patch.object(gate.satellites, "is_satellite", return_value=True),
+                   mock.patch.object(gate.satellites, "build_plan", side_effect=build_plan),
+                   mock.patch.object(gate, "_satellite_transport",
+                                     return_value={"kit": str(self.repo)}),
+                   mock.patch.object(gate, "_lane_env", return_value={}),  # no register here
+                   mock.patch.object(gate.lane, "push", side_effect=push)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        rc, out, err = self.gate("strand", "--no-pre", "--reason", "test", "--host", "lane-l")
+        self.assertEqual(2, rc, out + err)
+        self.assertIn("lane plan stopped by the test", err)
+        self.assertEqual([None, ["0", "1"]], asked)
+
+    def test_the_gate_hands_the_target_lanes_colonies_to_the_satellite_plan(self):
+        # #1711 (d82 dichte): the planning plan sized its density for this machine
+        # (8 cores) and the admission refused build01 (colony 6): "needs colony 8 > 6".
+        # The gate hands the colonies of the lane it targets (--host, else the held
+        # lane) as the admission counts them; no target lane: none, today's plan.
+        self.lanes_file.write_text("lane-l  builder@lane-l.invalid  threads=12  cores=6  class=lane\n")
+        asked = []
+
+        def build_plan(repo, mode, base, **kw):
+            asked.append(kw.get("lane_colony"))
+            raise gate.satellites.RegisterError("plan stopped by the test")
+
+        patches = [mock.patch.object(gate.satellites, "is_satellite", return_value=True),
+                   mock.patch.object(gate.satellites, "build_plan", side_effect=build_plan)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        rc, out, err = self.gate("strand", "--no-pre", "--reason", "test", "--host", "lane-l")
+        self.assertEqual(2, rc, out + err)
+        self.assertIn("plan stopped by the test", err)
+        rc, out, err = self.gate("strand", "--no-pre", "--reason", "test")
+        self.assertEqual(2, rc, out + err)
+        self.assertEqual([6, None], asked)
+
+    def test_the_held_lane_names_the_colonies_without_host(self):
+        # D82 close (#1712, dichte review): without --host the target is the
+        # lane the holder holds -- the branch the pin above never took.
+        self.lanes_file.write_text("lane-l  builder@lane-l.invalid  threads=12  cores=6  class=lane\n")
+        o = types.SimpleNamespace(host=None, strand="S", wave=None, holder=None)
+        with mock.patch.object(gate, "_held_lane", return_value="lane-l"):
+            self.assertEqual(6, gate._target_colonies(o, str(self.repo)))
+        with mock.patch.object(gate, "_held_lane", return_value=""):
+            self.assertIsNone(gate._target_colonies(o, str(self.repo)))
+
+    def test_the_lane_plan_counts_the_colonies_as_the_admission_does(self):
+        # D82 close (#1712, dichte review gate.py:1983): the planning plan capped
+        # at the admission's colonies (`admission_capacity`: at most the slots
+        # the executor hands out), the lane plan at the lane's raw REST -- one
+        # lane, two readings. Both read the admission's now.
+        self.lanes_file.write_text("lane-l  builder@lane-l.invalid  threads=24  cores=12  class=lane\n")
+        rev = self.rev()
+        doc = {"mode": "strand", "rev": rev, "base": rev, "repo": "sat",
+               "classes": [], "crates": [], "stations": [station("shellcheck")],
+               "plan_reason": {"shellcheck": ["test"]},
+               "critical_path_s": 1.0, "critical_path": ["shellcheck"]}
+        asked = []
+
+        def build_plan(repo, mode, base, **kw):
+            asked.append(kw.get("lane_colony"))
+            if len(asked) > 1:  # the lane plan: enough seen
+                raise gate.satellites.RegisterError("lane plan stopped by the test")
+            return copy.deepcopy(doc)
+
+        def push(ln, repo, name, cargo, **kw):
+            return {"kit": str(self.repo), "tree": str(self.lane_root / "wt" / name)}
+
+        patches = [mock.patch.object(gate.satellites, "is_satellite", return_value=True),
+                   mock.patch.object(gate.satellites, "build_plan", side_effect=build_plan),
+                   mock.patch.object(gate, "_satellite_transport",
+                                     return_value={"kit": str(self.repo)}),
+                   mock.patch.object(gate, "_lane_env", return_value={}),  # no register here
+                   mock.patch.object(gate.lane, "push", side_effect=push)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        rc, out, err = self.gate("strand", "--no-pre", "--reason", "test", "--host", "lane-l")
+        self.assertEqual(2, rc, out + err)
+        self.assertIn("lane plan stopped by the test", err)
+        counted = schedule.admission_capacity({"colony": 12})["colony"]
+        self.assertLess(counted, 12)        # the slots cap the lane's twelve
+        self.assertEqual([counted] * 2, asked)
+
+    def test_the_lane_plan_is_sized_for_the_booking_not_the_lane_rest(self):
+        # d82 fix A I4: the booking came from the planning plan (sized for this
+        # machine), the lane plan was rebuilt for the lane's REST -- a cores row
+        # wanted 12 threads on a 24-thread lane where 4 were booked, and the
+        # executor starts a station over its cap once nothing runs: started > booked.
+        self.lanes_file.write_text("lane-l  builder@lane-l.invalid  threads=24  cores=12  class=lane\n")
+        rev = self.rev()
+        row = dict(station("cores"), parallel={"workers": 4})
+        row["needs"]["cpu"] = 4
+        doc = {"mode": "strand", "rev": rev, "base": rev, "repo": "sat",
+               "classes": [], "crates": [], "stations": [row],
+               "plan_reason": {"cores": ["test"]},
+               "critical_path_s": 1.0, "critical_path": ["cores"]}
+        asked, resolved, booked = [], [], []
+
+        def build_plan(repo, mode, base, **kw):
+            asked.append(kw.get("lane_cpu"))
+            out = copy.deepcopy(doc)
+            if len(asked) > 1:  # the lane plan: a cores row as the register sizes it
+                out["stations"] = [gate.satellites._cores_row(row, kw["lane_cpu"],
+                                                              kw.get("lane_cores"), {})]
+            return out
+
+        def push(ln, repo, name, cargo, **kw):
+            return {"kit": str(self.repo), "tree": str(self.lane_root / "wt" / name)}
+
+        real_resolve, real_dispatch = gate.plan.resolve_needs, schedule._dispatch
+
+        def resolve(sat, *a, **kw):
+            resolved.append(real_resolve(sat, *a, **kw))
+            if len(resolved) > 1:  # the lane plan's: enough seen
+                raise gate.satellites.RegisterError("lane plan stopped by the test")
+            return resolved[-1]
+
+        def dispatch(*a, **kw):
+            adm = real_dispatch(*a, **kw)
+            booked.append(adm.dispatch["capacity"]["cpu"])
+            return adm
+
+        patches = [mock.patch.object(gate.satellites, "is_satellite", return_value=True),
+                   mock.patch.object(gate.satellites, "build_plan", side_effect=build_plan),
+                   mock.patch.object(gate, "_satellite_transport",
+                                     return_value={"kit": str(self.repo)}),
+                   mock.patch.object(gate, "_lane_env", return_value={}),  # no register here
+                   mock.patch.object(gate.lane, "push", side_effect=push),
+                   mock.patch.object(gate.plan, "resolve_needs", side_effect=resolve),
+                   mock.patch.object(schedule, "_dispatch", side_effect=dispatch)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        rc, out, err = self.gate("strand", "--no-pre", "--reason", "test", "--host", "lane-l")
+        self.assertEqual(2, rc, out + err)
+        self.assertIn("lane plan stopped by the test", err)
+        self.assertEqual([4], booked)
+        widths = [s["needs"]["cpu"] for s in resolved[-1]["stations"]]
+        self.assertTrue(all(w <= booked[0] for w in widths),
+                        "lane plan %s wider than booked %d" % (widths, booked[0]))
+
+    def test_any_lane_is_no_argument_any_more(self):
+        # d82 vorrang (#1681): no pass waits for a lane it does not name, so the
+        # switch that let integration/release take a narrower lane is gone --
+        # an unknown argument, and the admission takes no `any_lane`.
+        import inspect
+        rc, out, err = self.gate("integration", "--any-lane")
+        self.assertEqual(2, rc, out + err)
+        self.assertIn("unknown argument: --any-lane", err)
+        self.assertNotIn("--any-lane", gate.USAGE)
+        self.assertNotIn("any_lane", inspect.signature(schedule.admit).parameters)
+        self.assertNotIn("any_lane", inspect.signature(schedule._admit).parameters)
 
     def test_a_local_pass_dispatches_its_colonies_resolved_from_one_source(self):
         # Re-check tb-s3 h1 m-2 + M-1: `_run_local` resolves COLONY_REST from
@@ -1419,7 +1727,8 @@ class TestGateLane(GateCase):
         rc, out, err = self.gate("strand", "--no-pre", "--reason", "test", "--host", "lane-l")
         self.assertEqual(rc, 0, out + err)
         d = gate.lane.exec_stream.call_args.args[1]
-        self.assertEqual(6, d["capacity"]["colony"])
+        # d82 buchung (#1682): the dispatch holds the booking (3), not the lane's 6
+        self.assertEqual(3, d["capacity"]["colony"])
         self.assertEqual(3, {s["name"]: s for s in d["stations"]}["lab-rest"]["needs"]["colony"])
 
     def test_the_flake_issue_duty_runs_after_the_lane_hold_is_free(self):
@@ -1842,6 +2151,151 @@ class TestGateLane(GateCase):
                 live, holders = self._leases()
                 self.assertEqual(1, len(live), "the run stays open while its executor lives")
                 self.assertEqual(1, len(holders), "the lease stays while the executor lives")
+
+    def test_a_signal_after_the_start_stops_the_runs_scope_and_frees_the_lease(self):
+        # #1710: a soul2me gate (a satellite) got SIGTERM while its executor ran on
+        # build02; the driver ended, `pipe-<run>.scope` lived on and the lease
+        # stood `stopped/lost` until its deadline. The executor's own abort did
+        # not reach it (here: exit 2), and nothing stopped the scope. The way out
+        # stops the run's scope over the lane transport and probes after that:
+        # the scope is gone, the run closes ABORTED, the lease is free.
+        self._armed_kern()
+        (self.bin / "is-active").write_text("active\n")
+
+        class _Out:
+            def __iter__(self):
+                os.kill(os.getpid(), signal.SIGTERM)    # the handler raises at the next bytecode
+                return iter(())
+
+            def close(self):
+                pass
+
+        fake = types.SimpleNamespace(stdout=_Out(), wait=lambda: 0, scoped=True)
+        errbuf = io.StringIO()
+        with mock.patch.object(gate.lane, "exec_stream", return_value=fake), \
+                mock.patch.object(gate.lane, "abort", return_value=2) as abort, \
+                mock.patch.object(gate.schedule, "close", wraps=schedule.close) as close:
+            with self.assertRaisesRegex(SystemExit, r"^%d$" % (128 + signal.SIGTERM)):
+                gate.run_gate(["strand", "--no-pre", "--reason", "test", "--host", "lane-l"],
+                              io.StringIO(), errbuf)
+        self.assertEqual(1, abort.call_count, "the executor is asked first")
+        calls = (self.bin / "systemctl.calls").read_text().splitlines()
+        stops = [c for c in calls if re.fullmatch(r"--user stop pipe-run-[0-9a-f]+\.scope", c)]
+        self.assertEqual(1, len(stops), calls)
+        probes = [i for i, c in enumerate(calls) if c.startswith("--user is-active ")]
+        self.assertTrue(probes and probes[0] > calls.index(stops[0]),
+                        "the lane is probed after the stop: %s" % calls)
+        live, holders = self._leases()
+        self._assert_freed(close, live, holders)
+        self.assertIn("shows the run gone", errbuf.getvalue())
+
+    def test_the_way_out_of_a_satellite_aborts_with_the_kits_starter(self):
+        # #1710: a satellite's lane tree has no scripts/pipeline.py -- its executor
+        # was started by the kit's (`exec_stream(pipeline=...)`), and the abort on
+        # the way out named `<tree>/scripts/pipeline.py`: it never reached the run.
+        adm = types.SimpleNamespace(run="run-0123456789ab", lane="lane-l")
+        ln = lane.find_lane("lane-l")
+        proc = types.SimpleNamespace(scoped=True)
+        kit = "/srv/kit/scripts/pipeline.py"
+        with mock.patch.object(gate.lane, "abort", return_value=0) as abort, \
+                mock.patch.object(gate.lane, "stop_unit", return_value=0), \
+                mock.patch.object(gate.schedule, "run_gone", return_value=("inactive", "")):
+            gate._close_on_the_way_out(ln, adm, {"tree": "wt/soul2me@x", "ws": "/srv/ws/x"},
+                                       [proc], lambda *_a, **_k: True, io.StringIO(),
+                                       pipeline=kit)
+        self.assertEqual(kit, abort.call_args.kwargs.get("pipeline"), abort.call_args)
+
+    def test_the_aborter_of_a_satellite_names_the_kits_starter(self):
+        # #1710 review m1: the deadline, Ctrl-C and output-stall abort of a
+        # satellite's run goes through the kit's starter as well.
+        ln = lane.find_lane("lane-l")
+        kit = "/srv/kit/scripts/pipeline.py"
+        with mock.patch.object(gate.lane, "abort", return_value=0) as abort:
+            gate._aborter(ln, "wt/sat@x", "run-0123456789ab", "/srv/ws/x", io.StringIO(),
+                          pipeline=kit)("deadline")
+        self.assertEqual(kit, abort.call_args.kwargs.get("pipeline"), abort.call_args)
+
+    def test_the_way_out_says_nothing_of_a_scope_already_gone(self):
+        # #1710 review m3: the executor's abort was faster -- systemd no longer
+        # knows the scope (`stop` exit 5): no error line, the probe frees the lease.
+        # Review m2: abort and stop run under the way out's own bounds (rule 12 A).
+        (self.bin / "is-active").write_text("inactive\n")
+        adm = types.SimpleNamespace(run="run-0123456789ab", lane="lane-l")
+        ln = lane.find_lane("lane-l")
+        errbuf, closed = io.StringIO(), []
+        with mock.patch.object(gate.lane, "abort", return_value=0) as abort, \
+                mock.patch.object(gate.lane, "stop_unit", wraps=lane.stop_unit) as stop, \
+                mock.patch.object(gate.lane, "ws_procs", return_value=[]):
+            gate._close_on_the_way_out(ln, adm, {"tree": "wt/x", "ws": "/srv/ws/x"},
+                                       [types.SimpleNamespace(scoped=True)],
+                                       lambda *a, **k: closed.append(k) or True, errbuf)
+        self.assertIn("--user stop pipe-run-0123456789ab.scope",
+                      (self.bin / "systemctl.calls").read_text())
+        self.assertNotIn("stop of", errbuf.getvalue())
+        self.assertIn("shows the run gone", errbuf.getvalue())
+        self.assertEqual([{}], closed, "closed once, not lost")
+        self.assertEqual(gate.WAY_OUT_ABORT_S, abort.call_args.kwargs.get("timeout"))
+        self.assertEqual(gate.WAY_OUT_STOP_S, stop.call_args.kwargs.get("timeout"))
+
+    def test_a_signal_in_a_satellites_pass_stops_its_scope_through_the_kit(self):
+        # #1710 review m4, the reported case end to end: a satellite's lane tree has
+        # no scripts/pipeline.py, its executor runs the kit's. SIGTERM after the
+        # start: the abort runs the kit's starter, the scope is stopped, the run
+        # closes ABORTED and the lease is free.
+        self.python_plan()
+        db = store.open()
+        self.assertEqual(0, schedule.lease_init(db, lanes="lane-l",
+                                                lanes_file=str(self.lanes_file)).code)
+        db.close()
+        rev = self.rev()
+        doc = {"mode": "strand", "rev": rev, "base": rev, "repo": "sat",
+               "classes": [], "crates": [], "stations": [station("claims")],
+               "plan_reason": {"claims": ["test"]},
+               "critical_path_s": 1.0, "critical_path": ["claims"]}
+        tree = self.lane_root / "wt" / ("sat@" + self.repo.name)
+        kit = self.lane_root / "kit"
+        (kit / "scripts").mkdir(parents=True)
+        said = self.tmp / "kit-starter.args"
+        (kit / "scripts" / "pipeline.py").write_text(
+            "import sys\nopen(%r, 'w').write(' '.join(sys.argv[1:]))\n" % str(said))
+        (self.bin / "is-active").write_text("active\n")
+
+        def push(ln, repo, name, cargo, **kw):
+            tree.mkdir(parents=True, exist_ok=True)
+            return {"tree": str(tree), "target": None, "kit": str(kit)}
+
+        class _Out:
+            def __iter__(self):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return iter(())
+
+            def close(self):
+                pass
+
+        fake = types.SimpleNamespace(stdout=_Out(), wait=lambda: 0, scoped=True)
+        errbuf = io.StringIO()
+        with mock.patch.object(gate.satellites, "is_satellite", return_value=True), \
+                mock.patch.object(gate, "_satellite_plan", side_effect=lambda *a, **kw: copy.deepcopy(doc)), \
+                mock.patch.object(gate, "_satellite_lane_plan",
+                                  side_effect=lambda *a, **kw: copy.deepcopy(doc)), \
+                mock.patch.object(gate, "_satellite_transport", return_value={"kit": str(self.repo)}), \
+                mock.patch.object(gate, "_lane_env", return_value={}), \
+                mock.patch.object(gate.lane, "push", side_effect=push), \
+                mock.patch.object(gate.lane, "exec_stream", return_value=fake) as spawn, \
+                mock.patch.object(gate.schedule, "close", wraps=schedule.close) as close:
+            with self.assertRaisesRegex(SystemExit, r"^%d$" % (128 + signal.SIGTERM)):
+                gate.run_gate(["strand", "--no-pre", "--reason", "test", "--host", "lane-l"],
+                              io.StringIO(), errbuf)
+        self.assertFalse((tree / "scripts" / "pipeline.py").exists())
+        starter = str(kit / "scripts" / "pipeline.py")
+        self.assertEqual(starter, spawn.call_args.kwargs.get("pipeline"))
+        self.assertRegex(said.read_text(), r"^exec --abort run-[0-9a-f]+ --ws \S+$",
+                         "the abort ran the kit's starter")
+        calls = (self.bin / "systemctl.calls").read_text()
+        self.assertRegex(calls, r"--user stop pipe-run-[0-9a-f]+\.scope")
+        live, holders = self._leases()
+        self._assert_freed(close, live, holders)
+        self.assertIn("shows the run gone", errbuf.getvalue())
 
     def test_a_sighup_unwinds_the_pass_like_sigterm(self):
         # Re-check v2-r3-lease m2: SIGHUP (a closed terminal or tmux pane) is trapped too.
@@ -2311,6 +2765,24 @@ class TestGateLane(GateCase):
                                          "lane-l", "--wait-admission")
             self.assertEqual(rc, 3, out + err)
             self.assertIs(want, wait.call_args.kwargs.get("merge"), wait.call_args)
+
+    def test_a_merge_gate_without_wait_queues_instead_of_exit_3(self):
+        # d82 lease (#1680, K decision): a merge gate without --wait-admission ran
+        # `admit(queue=False)` and ended Queued with exit 3 -- the merge ABORTED
+        # although its place of the merge class stood. It waits like
+        # --wait-admission (`admit_waiting`, in the merge class, at its tree).
+        self.kern_plan()
+        final = schedule.Queued("lane-l is off", final=True)
+        with mock.patch.dict(os.environ, {"MECLAW_GATE_MODE": "merge"}), \
+                mock.patch.object(gate.schedule, "admit",
+                                  return_value=schedule.Queued("lane-l is held")) as once, \
+                mock.patch.object(gate.schedule, "admit_waiting", return_value=final) as wait:
+            rc, out, err = self.gate("strand", "--no-pre", "--reason", "test", "--host", "lane-l")
+        self.assertEqual(rc, 3, out + err)
+        self.assertFalse(once.called, "a merge gate asked once and gave up: %s" % (once.call_args,))
+        self.assertTrue(wait.called, "a merge gate without --wait never waited")
+        self.assertIs(True, wait.call_args.kwargs.get("merge"), wait.call_args)
+        self.assertEqual(os.path.abspath(str(self.repo)), wait.call_args.kwargs.get("wait_tree"))
 
     def test_a_gate_hands_its_tree_for_the_release_class_with_and_without_waiting(self):
         # Re-check Kette Minor 2: the release class needs the caller's tree (its
@@ -2973,6 +3445,7 @@ class TestFruehrotLane(GateCase):
         patcher = mock.patch.object(gate.lane, "exec_stream", side_effect=exec_stream)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.lane_guard_without_disk()
 
     def test_the_first_red_station_ends_the_run_and_frees_the_lane(self):
         fifo = self.tmp / "go"
@@ -3059,6 +3532,7 @@ class TestStationEnvironmentRemote(StationEnvCase):
         patcher = mock.patch.object(gate.lane, "exec_stream", side_effect=exec_stream)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.lane_guard_without_disk()
 
     def test_a_host_lane_looks_up_without_the_gates_build_environment(self):
         """On a host the executor runs under `env -i` of REMOTE_BASE: the gate's

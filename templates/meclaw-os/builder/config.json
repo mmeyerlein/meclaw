@@ -1,7 +1,7 @@
 {
   "cell": {
     "type": "ref",
-    "template": "builder@1.35.3"
+    "template": "builder@2.0.0"
   },
   "override_params": {
     "recipes": {

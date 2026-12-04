@@ -23,7 +23,7 @@ import threading
 import time
 import unittest
 from unittest import mock
-from scripts.tests import fake_ssh, kit_time, kit_tree, store_isolation
+from scripts.tests import fake_ssh, kit_time, kit_tree, private_tree, store_isolation
 
 SCRIPTS = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
@@ -512,13 +512,14 @@ class LaneHalf(Fixture):
                      self.root)
         feat = ["--features", "meclaw-colony/test-hooks"]
         self.assertEqual(
-            [["cargo", "check", "--tests", "-p", "meclaw-colony"] + feat,
+            [["cargo", "clippy", "-p", "meclaw-colony", "--all-targets"] + feat
+             + ["--", "-D", "warnings"],
              ["cargo", "nextest", "run", "--no-fail-fast", "--no-tests=warn", "-p",
               "meclaw-colony", "--test", "t9"] + feat],
             pre.lane_commands(p, self.root))
         # meclaw-demo knows no meclaw-colony: cargo would refuse the flag
         p = pre.plan(["crates/meclaw-demo/src/lib.rs"], self.root)
-        self.assertEqual([["cargo", "check", "--tests", "-p", "meclaw-demo"]],
+        self.assertEqual([LINT_DEMO],
                          pre.lane_commands(p, self.root))
 
     def test_pre_selects_lane_half_only_for_rust_diff(self):
@@ -526,8 +527,7 @@ class LaneHalf(Fixture):
         p = pre.plan(["crates/meclaw-demo/src/lib.rs"], self.root)
         self.assertTrue(p["lane_half"])
         self.assertEqual(["meclaw-demo"], p["crates"])
-        self.assertEqual([["cargo", "check", "--tests", "-p", "meclaw-demo"]],
-                         pre.lane_commands(p))
+        self.assertEqual([LINT_DEMO], pre.lane_commands(p))
         # a Rust diff without a lane: the half is skipped with a NOTE, the stamp says so
         write(self.root, "crates/meclaw-demo/src/lib.rs", "pub fn b() {}\n")
         doc, lines = self.run_pre()
@@ -743,7 +743,8 @@ class LaneHalf(Fixture):
     def test_pre_test_binaries_run_with_no_tests_warn(self):
         p = {"lane_half": True, "crates": ["meclaw-demo"],
              "test_targets": [("meclaw-demo", "gh1_case")]}
-        run = pre.lane_commands(p)[1]
+        # a plan without the gate's lint (no "lint" key): the run is the last step
+        run = pre.lane_commands(p)[-1]
         self.assertEqual(["cargo", "nextest", "run", "--no-fail-fast", "--no-tests=warn",
                           "-p", "meclaw-demo", "--test", "gh1_case"], run)
 
@@ -752,39 +753,40 @@ class LaneHalf(Fixture):
         `no tests matched` (exit 6). The gate station runs it with
         `--run-ignored all` -- pre notes it and stays green."""
         def runner(argv):
-            if argv[1] == "check":
+            if argv[1] == "clippy":
                 return 0, "ok"
             return 6, "test-tier: RED -- no tests matched: binary_id(=meclaw-demo::gh2_browser)\n"
-        res = pre.lane_half([["cargo", "check", "--tests", "-p", "meclaw-demo"],
+        res = pre.lane_half([LINT_DEMO,
                              ["cargo", "nextest", "run", "--no-fail-fast", "--no-tests=warn",
                               "-p", "meclaw-demo", "--test", "gh2_browser"]], runner)
         self.assertEqual(["GREEN", "NOTE"], [r.verdict for r in res])
         self.assertIn("zero tests ran", res[1].text)
 
-    def test_an_egon_lane_refusing_check_is_a_note(self):
-        # W4 re-check: a class egon lane runs 'test' only; its check refusal
+    def test_an_egon_lane_refusing_clippy_is_a_note(self):
+        # W4 re-check: a class egon lane runs 'test' only; its lint refusal
         # (exit 2) is no verdict about the tree -- NOTE, never RED.
         def runner(argv):
-            return 2, ("lane_sync: a class egon lane runs 'test' only -- no check there "
+            return 2, ("lane_sync: a class egon lane runs 'test' only -- no clippy there "
                        "(MECLAW_LANE_EGON_GATE_OK=<reason> overrides)\n")
-        res = pre.lane_half([["cargo", "check", "--tests"],
+        res = pre.lane_half([LINT_DEMO,
                              ["cargo", "nextest", "run", "-p", "c", "--test", "t"]], runner)
         self.assertEqual(["NOTE"], [r.verdict for r in res])
         self.assertIn("class egon", res[0].text)
 
-    def test_only_the_egon_refusal_line_turns_check_rc_2_into_a_note(self):
+    def test_only_the_egon_refusal_line_turns_clippy_rc_2_into_a_note(self):
         # Review Zb M1: rc 2 alone (floor refusal, host gone) stays RED; the
         # refusal text counts only as lane_sync's own line, not quoted inside.
         for text in ("lane_sync: free 40G under the floor 60G\n",
                      "ssh: host did not answer\n",
                      "note: a class egon lane runs 'test' only -- quoted\n"):
             with self.subTest(text=text):
-                res = pre.lane_half([["cargo", "check", "--tests"]], lambda argv: (2, text))
+                res = pre.lane_half([LINT_DEMO], lambda argv: (2, text))
                 self.assertEqual(["RED"], [r.verdict for r in res])
 
-    def test_check_reserves_less_than_a_cold_target(self):
-        # W4 delta: the check inherited MECLAW_LANE_EXPECTED_G=35 (a cold
-        # target); a cargo check writes rmeta only and reserves less.
+    def test_clippy_reserves_less_than_a_cold_target(self):
+        # W4 delta: the lane step inherited MECLAW_LANE_EXPECTED_G=35 (a cold
+        # target); the lint builds in the lane's clippy target and reserves what
+        # the gate books for it (d82 platte: the verb check is gone).
         seen = {}
 
         class Hold:
@@ -801,16 +803,18 @@ class LaneHalf(Fixture):
 
         with mock.patch.dict(os.environ, {"MECLAW_LANE_EXPECTED_G": "35"}):
             run = pre.ssh_runner("lx", "s1", str(self.root), exec_=exec_, popen=Hold)
-            rc, _ = run(["cargo", "check", "--tests"])
+            rc, _ = run(LINT_DEMO)
             run.release()
         self.assertEqual(0, rc)
-        self.assertEqual(str(pre.CHECK_EXPECTED_G), seen["check"]["MECLAW_LANE_EXPECTED_G"])
-        self.assertLess(pre.CHECK_EXPECTED_G, 35)
+        from pipeline import schedule
+        self.assertEqual(str(schedule.AUX_EXPECTED_G), seen["clippy"]["MECLAW_LANE_EXPECTED_G"])
+        self.assertLess(schedule.AUX_EXPECTED_G, 35)
+        self.assertFalse(hasattr(pre, "CHECK_EXPECTED_G"), "the check's reservation is gone")
 
     def test_pre_keeps_a_failing_test_red(self):
         def runner(argv):
-            return (0, "ok") if argv[1] == "check" else (100, "error: test failed\n")
-        res = pre.lane_half([["cargo", "check", "--tests"],
+            return (0, "ok") if argv[1] == "clippy" else (100, "error: test failed\n")
+        res = pre.lane_half([LINT_DEMO,
                              ["cargo", "nextest", "run", "-p", "c", "--test", "t"]], runner)
         self.assertEqual(["GREEN", "RED"], [r.verdict for r in res])
 
@@ -822,7 +826,7 @@ class LaneHalf(Fixture):
             seen.append(argv)
             return 0, "ok"
         doc, lines = self.run_pre(runner=fake_cargo)
-        self.assertEqual([["cargo", "check", "--tests", "-p", "meclaw-demo"],
+        self.assertEqual([LINT_DEMO,
                           ["cargo", "nextest", "run", "--no-fail-fast", "--no-tests=warn",
                            "-p", "meclaw-demo", "--test", "gh1_case"]], seen)
         self.assertTrue(all("-E" not in argv for argv in seen))
@@ -836,18 +840,72 @@ class LaneHalf(Fixture):
 
         def fake_cargo(argv):
             cargo.append(argv[1])
-            if argv[1] == "check":
+            if argv[1] == "clippy":
                 return 101, ("error: expected expression, found `;`\n"
                              " --> crates/meclaw-demo/tests/gh1_case.rs:2:22\n")
             return 0, ""
         doc, lines = self.run_pre(runner=fake_cargo)
         self.assertEqual("RED", doc["verdict"])
-        self.assertEqual(["check"], cargo, "the lane half ran on after the red check")
-        red = [l for l in lines if l.startswith("PRE cargo-check")]
+        self.assertEqual(["clippy"], cargo, "the lane half ran on after the red lint")
+        red = [l for l in lines if l.startswith("PRE clippy ")]
         self.assertEqual(1, len(red))
         self.assertIn("crates/meclaw-demo/tests/gh1_case.rs:2:22 error: expected expression", red[0])
         # the check failed: no test binary was built after it
         self.assertFalse([l for l in lines if l.startswith("PRE test-binaries")])
+
+    def test_pre_reds_a_lint_the_gate_would_red(self):
+        """Retro Q1 (d82 prebreit): clippy was red in 7 of 24 core runs after
+        43-342 s on the lane while pre's `cargo check` was green -- a lint is
+        no compile error. The red trace is rang's run 20261127T004156Z
+        (clippy.log): pre runs the gate station's clippy argv, from the gate's
+        own plan, first on the lane, and its first error is pre's red line."""
+        import gate_plan
+        paths = ["crates/meclaw-demo/tests/gh1_case.rs"]
+        write(self.root, paths[0], "#[test]\nfn t() { let _ = (3 + 3) / 4; }\n")
+        gate = [s for s in gate_plan.plan(paths, "strand", self.root) if s.name == "clippy"]
+        self.assertEqual(1, len(gate))
+        p = pre.plan(paths, self.root)
+        self.assertEqual(gate[0].cmds[0], pre.lane_commands(p, self.root)[0])
+        verbs = []
+
+        def fake_cargo(argv):
+            verbs.append(argv[1])
+            return (101, RANG_CLIPPY) if argv[1] == "clippy" else (0, "")
+        doc, lines = self.run_pre(runner=fake_cargo)
+        self.assertEqual("RED", doc["verdict"])
+        self.assertEqual(["clippy"], verbs, "the lane half ran on after the red lint")
+        red = [l for l in lines if l.startswith("PRE clippy ")]
+        self.assertEqual(1, len(red), lines)
+        self.assertIn("RED crates/meclaw-cells/tests/misc_1/curator_history.rs:2248:29 "
+                      "error: manually reimplementing `div_ceil`", red[0])
+        self.assertFalse([l for l in lines if l.startswith("PRE cargo-check")])
+
+    def test_the_lint_reaches_the_lanes_clippy_verb(self):
+        # the lint runs in the lane's clippy target (`aux/clippy`, GH #1419):
+        # lane_sync's verb `clippy`, reserving what the gate books for it
+        from pipeline import schedule
+        seen = {}
+
+        class Hold:
+            def __init__(self, *a, **kw):
+                self.stdout = io.StringIO("held tok\n")
+                self.stdin, self.stderr = io.StringIO(), io.StringIO()
+
+            def wait(self, timeout=None):
+                return 0
+
+        def exec_(argv, env=None, **kw):
+            seen.setdefault(argv[1], (argv, env))
+            return subprocess.CompletedProcess(argv, 0, "ok", "")
+
+        lint = ["cargo", "clippy", "-p", "meclaw-demo", "--all-targets", "--", "-D", "warnings"]
+        run = pre.ssh_runner("lx", "s1", str(self.root), exec_=exec_, popen=Hold)
+        rc, _ = run(lint)
+        run.release()
+        self.assertEqual(0, rc)
+        argv, env = seen["clippy"]
+        self.assertEqual(["clippy", "lx", "s1"] + lint[2:], argv[1:])
+        self.assertEqual(str(schedule.AUX_EXPECTED_G), env["MECLAW_LANE_EXPECTED_G"])
 
     def test_fast_never_runs_the_lane_half(self):
         # Review M2: `--fast` is the local half only, also with a lane target.
@@ -874,6 +932,22 @@ class LaneHalf(Fixture):
         self.assertEqual([], made)
         self.assertEqual([], seen)
 
+# The gate station clippy's argv for the fixture crate (`gate_plan.plan`, strand).
+LINT_DEMO = ["cargo", "clippy", "-p", "meclaw-demo", "--all-targets", "--", "-D", "warnings"]
+
+# rang's red clippy run (W3, 20261127T004156Z, logs/clippy.log:4-13)
+RANG_CLIPPY = (
+    "error: manually reimplementing `div_ceil`\n"
+    "    --> crates/meclaw-cells/tests/misc_1/curator_history.rs:2248:29\n"
+    "     |\n"
+    "2248 |             &format!(\"s{}\", (i + 3) / 4),\n"
+    "     |                             ^^^^^^^^^^^ help: consider using `.div_ceil()`: `i.div_ceil(4)`\n"
+    "     |\n"
+    "     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.98.0/index.html#manual_div_ceil\n"
+    "     = note: `-D clippy::manual-div-ceil` implied by `-D warnings`\n"
+    "     = help: to override `-D warnings` add `#[allow(clippy::manual_div_ceil)]`\n"
+)
+
 # A real ssh carries none of the caller's environment (GH #1209): the names of
 # the one rule (fake_ssh.py) reach the host only as words of the command line.
 FAKE_SSH_TEMPLATE = """#!/usr/bin/env bash
@@ -893,7 +967,7 @@ FAKE_SSH = fake_ssh.script(FAKE_SSH_TEMPLATE)
 
 
 class LaneVerb(Fixture):
-    """The cargo check of `pre` through `lane_sync.sh check`, after the REAL push.
+    """The lint of `pre` through `lane_sync.sh clippy`, after the REAL push.
 
     Review I2 (re-check 191deecd8): pre composed its own lane paths
     (`wt/<strand>`, `target/`) while `lane_sync.sh push` checks a cargo run's
@@ -972,7 +1046,7 @@ class LaneVerb(Fixture):
         # pre takes the same lock (no token skip bypasses it) -- busy is exit 5.
         self.hold_tree()
         write(self.root, "crates/meclaw-demo/src/lib.rs", "pub fn changed() {}\n")
-        rc, text = self.runner()(["cargo", "check", "--tests", "-p", "meclaw-demo"])
+        rc, text = self.runner()(LINT_DEMO)
         self.assertEqual(5, rc, text)
         self.assertIn("in use", text)
         self.assertEqual([], self.seen, "nothing travels under a held build path")
@@ -1130,7 +1204,7 @@ class LaneVerb(Fixture):
               '#!/bin/sh\nflock -n %s true && echo free >>%s || echo held >>%s\n'
               % (lock, self.cargo_log, self.cargo_log), 0o755)
         run = self.runner()
-        rc, text = run(["cargo", "check", "--tests", "-p", "meclaw-demo"])
+        rc, text = run(LINT_DEMO)
         self.assertEqual(0, rc, text)
         with open(self.cargo_log, encoding="utf-8") as fh:
             self.assertEqual(["held"], fh.read().split())
@@ -1151,35 +1225,82 @@ class LaneVerb(Fixture):
                                  capture_output=True, text=True)
             self.assertEqual(5, res.returncode, (claim, res.stderr))
 
-    def test_check_runs_in_the_lane_build_path_after_the_real_push(self):
+    def test_clippy_runs_in_the_lane_build_path_after_the_real_push(self):
         write(self.root, "crates/meclaw-demo/src/lib.rs", "pub fn a() {}\npub fn b() {}\n")
         run = self.runner()
-        rc, text = run(["cargo", "check", "--tests", "-p", "meclaw-demo"])
+        rc, text = run(LINT_DEMO)
         self.assertEqual(0, rc, text)
         sync = os.path.join(self.root, "scripts", "lane_sync.sh")
         self.assertEqual([sync, "push", "u@lane", "w-s1"], self.seen[0])
-        self.assertEqual([sync, "check", "u@lane", "w-s1", "--tests", "-p", "meclaw-demo"],
-                         self.seen[1])
+        self.assertEqual([sync, "clippy", "u@lane", "w-s1"] + LINT_DEMO[2:], self.seen[1])
         tree = os.path.join(self.lane_root, "tree")
         target = os.path.join(self.lane_root, "target")
-        # the overlay reached the build path the check ran in
+        aux = os.path.join(self.lane_root, "aux", "clippy")
+        # the overlay reached the build path the lint ran in
         with open(os.path.join(tree, "crates/meclaw-demo/src/lib.rs"), encoding="utf-8") as fh:
             self.assertIn("pub fn b()", fh.read())
         self.assertFalse(os.path.exists(os.path.join(self.lane_root, "wt", "w-s1")))
-        with open(os.path.join(target, ".gate-tree"), encoding="utf-8") as fh:
-            self.assertEqual(tree, fh.readline().strip())
+        # the lint builds in the lane's clippy target, never in the shared one
+        self.assertFalse(os.path.exists(os.path.join(target, ".gate-tree")))
         with open(self.cargo_log, encoding="utf-8") as fh:
             lines = fh.read().splitlines()
         self.assertEqual(1, len(lines), lines)
         self.assertTrue(lines[0].startswith(
-            "cargo check --tests -p meclaw-demo pwd=%s target=%s jobs=8 incr=1 " % (tree, target)),
+            "cargo %s pwd=%s target=%s jobs=8 incr=1 " % (" ".join(LINT_DEMO[1:]), tree, aux)),
             lines[0])
         # the lane's environment (lane_env), not a copy of its width: the linker travels
         self.assertIn("-fuse-ld=mold", lines[0])
 
-    def test_check_refuses_below_the_floor(self):
+    def _lane_sync(self, *argv, **env):
+        sync = os.path.join(self.root, "scripts", "lane_sync.sh")
+        return subprocess.run([sync] + list(argv), cwd=self.root, env=dict(self.env, **env),
+                              capture_output=True, text=True, timeout=kit_time.HANG)
+
+    def test_lane_sync_clippy_runs_the_gate_station_flags_in_aux(self):
+        """d82 platte (Auftrag 4'): `lane_sync.sh clippy <ssh-target> <strand>
+        <argv[2:] of the gate station clippy>` runs cargo clippy with exactly the
+        switches of the gate station -- asked from the gate's own plan, never a
+        copy -- in the build path the push checked out, with cargo writing into
+        the lane's clippy target `aux/clippy` (`meclaw_aux_target_dir`, GH
+        #1419): the target the gate station fills, never the shared one."""
+        import gate_plan
+        from pipeline import schedule
+        paths = ["crates/meclaw-demo/src/lib.rs"]
+        write(self.root, paths[0], "pub fn lint() {}\n")
+        gate = [s for s in gate_plan.plan(paths, "strand", self.root) if s.name == "clippy"]
+        self.assertEqual(1, len(gate))
+        argv = list(gate[0].cmds[0])
+        self.assertEqual(["cargo", "clippy"], argv[:2])
+        res = self._lane_sync("push", "u@lane", "w-s1")
+        self.assertEqual(0, res.returncode, res.stderr)
+        res = self._lane_sync("clippy", "u@lane", "w-s1", *argv[2:],
+                              MECLAW_LANE_EXPECTED_G=str(schedule.AUX_EXPECTED_G))
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        tree = os.path.join(self.lane_root, "tree")
+        with open(os.path.join(tree, paths[0]), encoding="utf-8") as fh:
+            self.assertIn("pub fn lint()", fh.read())
+        with open(self.cargo_log, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        self.assertEqual(1, len(lines), lines)
+        self.assertTrue(lines[0].startswith("%s pwd=%s target=%s jobs=8 incr=1 " % (
+            " ".join(argv), tree, os.path.join(self.lane_root, "aux", "clippy"))), lines[0])
+        # the lane's environment (lane_env), as for every gate step
+        self.assertIn("-fuse-ld=mold", lines[0])
+        # the shared target and its stamp stay untouched by the lint
+        self.assertFalse(os.path.exists(os.path.join(self.lane_root, "target", ".gate-tree")))
+
+    def test_lane_sync_clippy_refuses_below_the_floor(self):
+        res = self._lane_sync("push", "u@lane", "w-s1")
+        self.assertEqual(0, res.returncode, res.stderr)
         self.env["MECLAW_LANE_FLOOR_G"] = "999999999"
-        rc, text = self.runner()(["cargo", "check", "--tests", "-p", "meclaw-demo"])
+        res = self._lane_sync("clippy", "u@lane", "w-s1", "-p", "meclaw-demo")
+        self.assertEqual(2, res.returncode, res.stdout + res.stderr)
+        self.assertIn("floor", res.stderr)
+        self.assertFalse(os.path.exists(self.cargo_log))
+
+    def test_clippy_refuses_below_the_floor(self):
+        self.env["MECLAW_LANE_FLOOR_G"] = "999999999"
+        rc, text = self.runner()(LINT_DEMO)
         self.assertEqual(2, rc, text)
         self.assertIn("floor", text)
         self.assertFalse(os.path.exists(self.cargo_log))
@@ -1193,11 +1314,11 @@ class LaneVerb(Fixture):
               "sys.exit(%d)\n" % (log, rc))
         return log
 
-    def test_check_runs_the_lane_hygiene_before_the_floor(self):
+    def test_clippy_runs_the_lane_hygiene_before_the_floor(self):
         # W2: hygiene first (collect/evict, the run's own target protected),
         # then the floor judges what is left -- the same order as `run`
         log = self._fake_hygiene(0)
-        rc, text = self.runner()(["cargo", "check", "--tests", "-p", "meclaw-demo"])
+        rc, text = self.runner()(LINT_DEMO)
         self.assertEqual(0, rc, text)
         with open(log, encoding="utf-8") as fh:
             calls = fh.read().splitlines()
@@ -1210,9 +1331,9 @@ class LaneVerb(Fixture):
         self.assertEqual("0", argv[argv.index("--abort-below-g") + 1])
         self.assertTrue(os.path.exists(self.cargo_log))
 
-    def test_check_stops_when_the_hygiene_finds_no_room(self):
+    def test_clippy_stops_when_the_hygiene_finds_no_room(self):
         self._fake_hygiene(2)
-        rc, text = self.runner()(["cargo", "check", "--tests", "-p", "meclaw-demo"])
+        rc, text = self.runner()(LINT_DEMO)
         self.assertEqual(6, rc, text)
         self.assertIn("ABORTED", text)
         self.assertFalse(os.path.exists(self.cargo_log))
@@ -1244,8 +1365,9 @@ class Stamp(Fixture):
         with open(os.path.join(self.root, ".git", pre.STAMP), encoding="utf-8") as fh:
             stamp = json.load(fh)
         # GH #1167: HEAD and the overlay digests travel for the code-tree check
+        # d82 prebreit: and every check's seconds
         self.assertEqual({"tree_hash", "at", "verdict", "lane_half", "reasons", "head",
-                          "overlay"}, set(stamp))
+                          "overlay", "secs"}, set(stamp))
         self.assertEqual(pre.tree_hash(self.root), stamp["tree_hash"])
         self.assertEqual("GREEN", stamp["verdict"])
         self.assertTrue(stamp["at"].endswith("Z"))
@@ -1693,6 +1815,14 @@ class Gate(unittest.TestCase):
                               + list(args), cwd=cwd or self.wt, env=self.env,
                               capture_output=True, text=True)
 
+    def test_strand_pre_why_says_what_runs_and_stamps_nothing(self):
+        # d82 prebreit Auftrag 3: `strand.sh pre --why` reaches pre's --why
+        write(self.wt, "docs/a.md", "# a\n\nchanged\n")
+        res = self.strand("pre", "--why")
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertIn("WHY lane SKIP no Rust in the diff", res.stdout)
+        self.assertIsNone(pre.read_stamp(self.wt))
+
     def test_pre_hands_the_lane_settings_to_the_transport(self):
         # Review I2: pre's lane half calls `lane_sync.sh` itself, so the lane's
         # settings from the host file (class, slots, width, linker ...) and the
@@ -1850,6 +1980,398 @@ class TreeCheck(Fixture):
         write(wt, "plans/w/berichte/s1.md", "# s1\n")
         write(wt, "plans/w/receipts/s1/x/receipt.json", "{}\n")
         self.assertEqual([], pre.tree_deviation(wt))
+
+
+class GraphPrebuilt(Fixture):
+    """d82 vorlauf (#1689): `pre` builds the graph of the rev it stamps where
+    the gate looks for it; the gate of that rev finds it and builds nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.gdir = os.path.join(self._tmp.name, "graph")
+        self._graph_env = mock.patch.dict(os.environ, {"MECLAW_PIPELINE_GRAPH_DIR": self.gdir,
+                                                       "MECLAW_PIPELINE_GRAPH_AUTO": "1"})
+        self._graph_env.start()
+
+    def tearDown(self):
+        self._graph_env.stop()
+        super().tearDown()
+
+    def test_a_gate_finds_the_graph_pre_built(self):
+        from pipeline import graph as graph_mod
+        rev = git(self.root, "rev-parse", "HEAD")
+        doc, lines = self.run_pre(fast=True)
+        self.assertEqual(rev, doc["graph"]["rev"], lines)
+        self.assertEqual("built", doc["graph"]["state"], lines)
+        self.assertTrue(os.path.exists(os.path.join(self.gdir, "%s.json" % rev)), lines)
+        self.assertTrue(any(line.startswith("PRE graph ") for line in lines), lines)
+        # the gate of this rev (`narrow.apply` -> `graph.fresh`) builds nothing
+        got, built = graph_mod.fresh(self.root)
+        self.assertEqual(rev, got["rev"])
+        self.assertIsNone(built, "the gate rebuilt the graph pre had built")
+        # the candidate of a train: a second pre-build of the same rev is a find
+        again = graph_mod.prebuild(self.root)
+        self.assertEqual(("found", rev), (again["state"], again["rev"]))
+
+    def test_a_held_graph_lock_does_not_hold_pre(self):
+        # D82 close (#1712, vorlauf Teil 1 Minor 1): the graph pre-build waited
+        # on its rev's lock without a deadline and was no arm of the budget
+        from pipeline import graph as graph_mod
+        held = threading.Event()
+        self.addCleanup(held.set)
+        with mock.patch.object(graph_mod, "prebuild", side_effect=lambda repo: held.wait()), \
+                mock.patch.object(pre, "GRAPH_PREBUILD_DEADLINE_S", 0):
+            doc, lines = self.run_pre(fast=True)
+        self.assertEqual("skipped", doc["graph"]["state"], lines)
+        self.assertTrue(any(line.startswith("PRE graph ") and "the gate builds it" in line
+                            for line in lines), lines)
+
+    def test_the_graph_and_the_gate_checks_are_arms_of_the_budget(self):
+        sel = [{"check": "claims", "run": True}]
+        self.assertGreaterEqual(pre.budget_s(sel), pre.GRAPH_PREBUILD_DEADLINE_S)
+        self.assertLessEqual(pre.budget_s(sel), pre.PRE_BUDGET_S)
+        self.assertLessEqual(pre.GATE_CHECK_TIMEOUT_S, pre.PRE_BUDGET_S)
+
+    def test_a_dirty_tree_gets_no_stored_graph(self):
+        write(self.root, "crates/meclaw-demo/src/lib.rs", "pub fn b() {}\n")
+        doc, lines = self.run_pre(fast=True)
+        self.assertEqual("skipped", doc["graph"]["state"], lines)
+        self.assertFalse(os.path.isdir(self.gdir) and any(
+            n.endswith(".json") and n != "latest.json" for n in os.listdir(self.gdir)), lines)
+
+
+class GateChecks(unittest.TestCase):
+    """d82 prebreit (Retro Q1): the gate's cheap stations in pre, each pinned
+    with the red trace of its real run (leser-gatezeit section 2), over a
+    shared clone of this tree -- the rules are the tree's own, never a copy."""
+
+    @classmethod
+    def setUpClass(cls):
+        private_tree.require("plans/export-fixtures/make_export.py",
+                             "plans/export-fixtures/test_drift_gate.py",
+                             "plans/spec-claims/claims.tsv")
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.root = os.path.join(cls._tmp.name, "repo")
+        git(cls._tmp.name, "clone", "-q", "--shared", str(SCRIPTS.parent), cls.root)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def tearDown(self):
+        git(self.root, "reset", "-q", "--hard")
+        git(self.root, "clean", "-qfd")
+
+    def read(self, rel):
+        with open(os.path.join(self.root, rel), encoding="utf-8") as fh:
+            return fh.read()
+
+    def checks(self, paths, name):
+        return [r for r in pre.gate_checks(paths, self.root) if r.check == name]
+
+    def test_pre_reds_a_moved_claim(self):
+        # halbduplex (W3): a claims.tsv anchor rewritten in its document, the
+        # station claims red after 5 s on the lane; pre runs the gate's argv.
+        rows = [l.split("\t") for l in self.read("plans/spec-claims/claims.tsv").splitlines()
+                if l and not l.startswith("#") and not l.startswith("id\t")]
+        header = [l for l in self.read("plans/spec-claims/claims.tsv").splitlines()
+                  if l.startswith("id\t")][0].split("\t")
+        row = dict(zip(header, rows[0]))
+        doc = self.read(row["doc"])
+        self.assertIn(row["anchor"], doc)
+        write(self.root, row["doc"], doc.replace(row["anchor"], "an anchor somebody rewrote"))
+        got = self.checks([row["doc"]], "claims")
+        self.assertEqual(["RED"], [r.verdict for r in got], [r.line() for r in got])
+        self.assertIn(row["id"], got[0].text)
+
+    def test_pre_reds_a_file_the_export_does_not_know(self):
+        # slotclaim (W3): a new scripts/ module a kit file imports, not in
+        # ROOT_FILES -- export-selftest red after 33 s on the lane.
+        write(self.root, "scripts/pipeline/probe_part.py", "VALUE = 1\n")
+        pre_py = self.read("scripts/pipeline/pre.py").replace(
+            "import precheck  # noqa: E402\n",
+            "import precheck  # noqa: E402\nfrom pipeline import probe_part  # noqa: E402,F401\n", 1)
+        write(self.root, "scripts/pipeline/pre.py", pre_py)
+        got = self.checks(["scripts/pipeline/pre.py", "scripts/pipeline/probe_part.py"],
+                          "export-selftest")
+        self.assertEqual(["RED"], [r.verdict for r in got], [r.line() for r in got])
+        self.assertIn("scripts/pipeline/probe_part.py", got[0].text)
+        self.assertIn("ROOT_FILES", got[0].text)
+
+    def test_pre_reds_a_new_script_missing_in_root_files(self):
+        # mess (d82, OR-D82-152): scripts/retro/d82.py and longfirst.py, new in
+        # an exported package, named by a lazy import in an exported kit module
+        # and by an exported test, not in ROOT_FILES -- export-selftest red
+        # after 29 s on the lane. pre reds it from the diff, both importer forms.
+        # The trace starts from ROOT_FILES and the ci plan's files, so a lazy
+        # import inside a function counts like a top-level one.
+        new = "scripts/retro/zz_probe.py"
+        importers = {
+            "lazy import in a kit module": (
+                "scripts/pipeline/retro.py",
+                lambda t: t + "\n\ndef _zz_probe():\n"
+                              "    from scripts.retro import zz_probe  # noqa: PLC0415\n"
+                              "    return zz_probe\n"),
+            "top-level import in an exported test": (
+                "scripts/tests/test_pipeline_ir_path.py",
+                lambda t: "from scripts.retro import zz_probe  # noqa: E402,F401\n" + t),
+        }
+        for case, (rel, change) in importers.items():
+            with self.subTest(case):
+                git(self.root, "reset", "-q", "--hard")
+                git(self.root, "clean", "-qfd")
+                write(self.root, new, "VALUE = 1\n")
+                write(self.root, rel, change(self.read(rel)))
+                # the check gate_checks runs (its wiring: the pin above), alone
+                got = pre.export_roots_check([rel, new], self.root)
+                self.assertEqual(["RED"], [r.verdict for r in got], [r.line() for r in got])
+                self.assertIn(new, got[0].text)
+                self.assertIn("ROOT_FILES", got[0].text)
+
+    def test_pre_reds_german_in_a_public_path(self):
+        # gehoert/tuerweg/namen (W2/W3): German prose in an exported path, R8
+        # of export-audit red after 497-1 103 s.
+        rel = "crates/meclaw-core/src/lib.rs"
+        write(self.root, rel, self.read(rel) + "\n// Diese Zeile ist absichtlich deutsch und "
+              "wird nicht übersetzt, weil sie den Scan prüfen soll.\n")
+        got = self.checks([rel], "export-scans")
+        self.assertEqual(["RED"], [r.verdict for r in got], [r.line() for r in got])
+        self.assertIn("R8", got[0].text)
+        self.assertIn(rel + ":", got[0].text)
+
+    def test_pre_reds_a_template_path_in_a_test(self):
+        # anstoss/namen (W3): R2b, a test reading a template the export does not carry.
+        rel = "crates/meclaw-core/tests/zz_probe_template.rs"
+        write(self.root, rel, "#[test]\nfn probe() {\n    let _ = std::fs::read_to_string("
+              "\"../../templates/zz-never-public/config.json\");\n}\n")
+        got = self.checks([rel], "export-scans")
+        self.assertEqual(["RED"], [r.verdict for r in got], [r.line() for r in got])
+        self.assertIn("R2b", got[0].text)
+
+    def test_pre_reds_a_test_module_the_table_misses(self):
+        # pydeps/montyprobe (W3): a new kit test module, the meta tests of
+        # gate-selftest red after 1 340-1 609 s; pre ran only the module itself.
+        # d82 selftest (#1689): the duration table no longer reds it (a middle
+        # weight and a note), but no station of its own diff runs it -- the
+        # gate's meta test does red, so pre (the gate's own SELFTEST_META) does.
+        write(self.root, "scripts/tests/test_zz_probe.py",
+              "import unittest\n\n\nclass T(unittest.TestCase):\n"
+              "    def test_one(self):\n        self.assertTrue(True)\n")
+        got = self.checks(["scripts/tests/test_zz_probe.py"], "selftest-meta")
+        self.assertEqual(["RED"], [r.verdict for r in got], [r.line() for r in got])
+        self.assertIn("test_every_script_test_module_is_run_by_a_station_of_its_own_diff",
+                      got[0].text)
+
+    def test_the_meta_tests_pre_runs_are_the_gates(self):
+        # d82 vorlauf (#1689): pre kept a copy of two meta tests while the gate
+        # ran seven -- one source now: pre runs gate_plan.SELFTEST_META, all of it.
+        import gate_plan
+        ran = []
+
+        def fake_run(repo, ids):
+            ran.extend(ids)
+            return 0, "Ran %d tests in 0.1s\n\nOK\n" % len(ids)
+        with mock.patch.object(pre, "_meta_run", fake_run):
+            got = pre.selftest_meta_check(["scripts/pipeline/pre.py"], self.root)
+        self.assertEqual(["GREEN"], [r.verdict for r in got])
+        meta = list(gate_plan.SELFTEST_META)
+
+        def under(unit, t):
+            return unit == t or unit.startswith(t + ".")
+        # every meta test runs, nothing else does (a module-wide one as its classes)
+        self.assertEqual([], [t for t in meta if not any(under(u, t) for u in ran)])
+        self.assertEqual([], [u for u in ran if not any(under(u, t) for t in meta)])
+        self.assertEqual(len(ran), len(set(ran)))
+        self.assertFalse(hasattr(pre, "SELFTEST_META"))
+
+    def test_a_meta_run_past_the_budget_is_a_note_not_a_red_meta_test(self):
+        # d82 closefix (#1712): at load 33-43 the meta tests ran past pre's
+        # GATE_CHECK_TIMEOUT_S and pre called it "a meta test of gate-selftest is
+        # red"; a timeout judges no test -- a NOTE, the gate's gate-selftest runs them
+        def fake_run(repo, ids):
+            return pre.META_TIMED_OUT, "timed out after %d s" % pre.GATE_CHECK_TIMEOUT_S
+        with mock.patch.object(pre, "_meta_run", fake_run):
+            got = pre.selftest_meta_check(["scripts/pipeline/pre.py"], self.root)
+        self.assertEqual(["NOTE"], [r.verdict for r in got], [r.line() for r in got])
+        self.assertIn("past pre's budget", got[0].text)
+        self.assertIn("gate-selftest", got[0].text)
+        self.assertNotIn("is red", got[0].text)
+
+    def test_a_runner_exit_124_is_judged_not_taken_for_the_timeout(self):
+        # d82 closefix review Minor 1: exit 124 of the runner itself is a verdict
+        # of its tests, only pre's own deadline is the NOTE
+        def fake_run(repo, ids):
+            return 124, "FAIL: test_x (m.T.test_x)\nRan 1 test in 0.1s\n\nFAILED (failures=1)\n"
+        with mock.patch.object(pre, "_meta_run", fake_run):
+            got = pre.selftest_meta_check(["scripts/pipeline/pre.py"], self.root)
+        self.assertEqual(["RED"], [r.verdict for r in got], [r.line() for r in got])
+        self.assertIn("is red", got[0].text)
+
+    def test_the_clean_clone_is_green(self):
+        # the other side of every pin: the same checks over an untouched path
+        got = pre.gate_checks(["scripts/pipeline/pre.py", "crates/meclaw-core/src/lib.rs"],
+                              self.root)
+        self.assertEqual({"claims", "export-selftest", "export-scans", "selftest-meta"},
+                         {r.check for r in got})
+        self.assertEqual([], [r.line() for r in got if r.verdict != "GREEN"])
+
+
+GUARD_OK = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+# soul2me's red guard class (leser-gatezeit section 2: NoPrivatePathsInFixtures x3,
+# red after 547-2 100 s at the end of station unit): a tree scanner over the
+# fixtures; it imports a helper of the repo (the repo first on PYTHONPATH).
+GUARD_PRIVATE = ("import os, unittest\nfrom helpers import scan\n\n\n"
+                 "class NoPrivatePathsInFixtures(unittest.TestCase):\n"
+                 "    def test_none(self):\n        self.assertEqual([], scan.private('tests/fixtures'))\n\n\n"
+                 "if __name__ == '__main__':\n    unittest.main()\n")
+SCAN = ("import os\n\n\ndef private(root):\n    out = []\n"
+        "    for d, _, files in os.walk(root):\n        for f in files:\n"
+        "            p = os.path.join(d, f)\n"
+        "            if '/home/' in open(p, encoding='utf-8').read():\n                out.append(p)\n"
+        "    return out\n")
+
+
+class Guards(Fixture):
+    """d82 prebreit Auftrag 3: a satellite's guards (`pre_guards` of its
+    `pipeline/stations.json`) run in pre, `python3 <file>` from the repo root."""
+
+    def stations(self, guards):
+        doc = {"schema": "meclaw.pipeline.stations/1", "repo": "example", "stations": []}
+        if guards is not None:
+            doc["pre_guards"] = guards
+        write(self.root, "pipeline/stations.json", json.dumps(doc))
+
+    def test_pre_runs_the_guards_a_repo_names(self):
+        write(self.root, "helpers/__init__.py", "")
+        write(self.root, "helpers/scan.py", SCAN)
+        write(self.root, "tests/kit/test_ok.py", GUARD_OK)
+        write(self.root, "tests/kit/test_private.py", GUARD_PRIVATE)
+        write(self.root, "tests/fixtures/call.json", '{"home": "/home/someone/x"}\n')
+        # red too, but not named: pre runs only the repo's list
+        write(self.root, "tests/kit/test_unnamed.py", GUARD_PRIVATE)
+        self.stations(["tests/kit/test_ok.py", "tests/kit/test_private.py"])
+        got = pre.guards_check(self.root)
+        self.assertEqual([("guards", "GREEN"), ("guards", "RED")],
+                         [(r.check, r.verdict) for r in got], [r.line() for r in got])
+        self.assertTrue(got[0].text.startswith("tests/kit/test_ok.py"), got[0].text)
+        self.assertIn("tests/kit/test_private.py", got[1].text)
+        self.assertIn("python3 tests/kit/test_private.py", got[1].text)
+        self.assertNotIn("test_unnamed", " ".join(r.text for r in got))
+        doc, lines = self.run_pre()
+        self.assertEqual("RED", doc["verdict"])
+        self.assertTrue(any(l.startswith("PRE guards ") and "RED" in l for l in lines), lines)
+
+    def test_pre_runs_no_guard_without_the_list(self):
+        write(self.root, "tests/kit/test_private.py", GUARD_PRIVATE)
+        self.stations(None)
+        self.assertEqual([], pre.guards_check(self.root))
+        os.remove(os.path.join(self.root, "pipeline", "stations.json"))
+        self.assertEqual([], pre.guards_check(self.root))
+
+    def test_pre_a_guard_past_the_deadline_is_a_note(self):
+        # the budget ends the guard, the gate's guards station still runs it
+        write(self.root, "tests/kit/test_hang.py", "import time\ntime.sleep(600)\n")
+        self.stations(["tests/kit/test_hang.py"])
+        with mock.patch.object(pre, "PRE_GUARDS_DEADLINE_S", 0.5):
+            got = pre.guards_check(self.root)
+        self.assertEqual(["NOTE"], [r.verdict for r in got], [r.line() for r in got])
+        self.assertIn("gate", got[0].text)
+
+    def test_pre_stays_under_its_budget(self):
+        # a count, never a clock: the widest diff (scripts/, Rust, a satellite
+        # with more guards than pre takes) plans at most the declared checks,
+        # and their declared bounds sum below two minutes.
+        names = ["tests/kit/test_g%02d.py" % i for i in range(pre.PRE_GUARDS_MAX + 3)]
+        for n in names:
+            write(self.root, n, GUARD_OK)
+        self.stations(names)
+        write(self.root, "scripts/tests/test_x.py", GUARD_OK)
+        paths = ["scripts/tests/test_x.py", "crates/meclaw-demo/src/lib.rs", "docs/a.md"] + names
+        sel = pre.selection(paths, self.root, pre.plan(paths, self.root), {}, lane=True)
+        guards = [s for s in sel if s["check"] == "guards"]
+        self.assertEqual(pre.PRE_GUARDS_MAX, sum(1 for s in guards if s["run"]))
+        self.assertEqual(names[pre.PRE_GUARDS_MAX:], [s["what"] for s in guards if not s["run"]])
+        self.assertTrue(all("budget" in s["why"] for s in guards if not s["run"]))
+        self.assertLessEqual(pre.budget_s(sel), pre.PRE_BUDGET_S)
+        got = pre.guards_check(self.root)
+        self.assertEqual(pre.PRE_GUARDS_MAX, sum(1 for r in got if r.verdict == "GREEN"))
+        self.assertEqual(1, sum(1 for r in got if r.verdict == "NOTE"), [r.line() for r in got])
+
+
+class Why(Fixture):
+    """d82 prebreit Auftrag 3: `pre --why` says what the diff runs and what not
+    (and why); the stamp names every check's seconds."""
+
+    def test_pre_why_names_what_runs_and_what_not(self):
+        write(self.root, "docs/a.md", "# a\n\nchanged\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = pre.main(["--repo", self.root, "--why"])
+        self.assertEqual(0, rc)
+        lines = buf.getvalue().splitlines()
+        self.assertTrue(lines and all(re.match(r"^WHY [a-z0-9-]+ (RUN|SKIP) \S", l) for l in lines),
+                        lines)
+        by = {l.split()[1]: l for l in lines}
+        self.assertIn("SKIP", by["lane"])
+        self.assertIn("no Rust", by["lane"])
+        self.assertIn("SKIP", by["guards"])
+        self.assertIn("RUN", by["local"])
+        # --why runs nothing and stamps nothing
+        self.assertIsNone(pre.read_stamp(self.root))
+        doc, _ = self.run_pre()
+        ran = {r["check"] for r in doc["checks"] if r["verdict"] != "NOTE"}
+        planned = {s["check"] for s in doc["why"] if s["run"]}
+        self.assertEqual(set(), {c for c in ("lane", "unittests", "guards", "claims",
+                                             "export-selftest", "export-scans",
+                                             "selftest-meta") if c in ran} - planned)
+        stamp = pre.read_stamp(self.root)
+        self.assertEqual({r["check"] for r in doc["checks"]}, set(stamp["secs"]))
+        self.assertTrue(all(isinstance(v, (int, float)) for v in stamp["secs"].values()))
+
+    def test_the_stamp_keeps_the_selection_when_no_lane_is_held(self):
+        # d82 vorlauf (#1689): a Rust diff without a lane wrote the skip reason
+        # over the selection -- pre.json's `why` was a string, not the list.
+        write(self.root, "crates/meclaw-demo/src/lib.rs", "pub fn a() {}\npub fn b() {}\n")
+        doc, _ = self.run_pre()
+        self.assertIsInstance(doc["why"], list)
+        self.assertTrue(all(isinstance(s, dict) and "check" in s for s in doc["why"]), doc["why"])
+        self.assertIn("lane", {s["check"] for s in doc["why"]})
+
+    def test_pre_why_runs_the_lane_half_for_rust(self):
+        write(self.root, "crates/meclaw-demo/src/lib.rs", "pub fn a() {}\npub fn b() {}\n")
+        paths = ["crates/meclaw-demo/src/lib.rs"]
+        sel = pre.selection(paths, self.root, pre.plan(paths, self.root), {}, lane=False)
+        lane_ = [s for s in sel if s["check"] == "lane"][0]
+        self.assertFalse(lane_["run"])
+        self.assertIn("no lane held", lane_["why"])
+        sel = pre.selection(paths, self.root, pre.plan(paths, self.root), {}, lane=True)
+        self.assertTrue([s for s in sel if s["check"] == "lane"][0]["run"])
+
+
+LONGFIRST = """import sys
+if sys.argv[1:] != ["tests", "longfirst", "--check"]:
+    sys.exit(9)
+%s
+"""
+
+
+class LongFirst(Fixture):
+    """d82 prebreit Auftrag 3: the hint of `pipeline.py tests longfirst --check`
+    (d82 mess) passes through as a NOTE; without the verb pre says nothing."""
+
+    def test_pre_passes_the_longfirst_line_through(self):
+        write(self.root, "scripts/pipeline.py",
+              LONGFIRST % 'print("LONGFIRST 2 long tests outside the list: gh974_x, curator_5")')
+        got = pre.longfirst_check(self.root)
+        self.assertEqual([("longfirst", "NOTE")], [(r.check, r.verdict) for r in got])
+        self.assertIn("2 long tests outside the list", got[0].text)
+
+    def test_pre_says_nothing_without_the_verb(self):
+        write(self.root, "scripts/pipeline.py",
+              LONGFIRST % 'sys.stderr.write("invalid choice: longfirst\\n"); sys.exit(2)')
+        self.assertEqual([], pre.longfirst_check(self.root))
+        os.remove(os.path.join(self.root, "scripts", "pipeline.py"))
+        self.assertEqual([], pre.longfirst_check(self.root))
 
 
 if __name__ == "__main__":

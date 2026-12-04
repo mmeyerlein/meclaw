@@ -114,7 +114,11 @@
         "item": "text",
         "receipt": "text",
         "not_session": "text",
-        "not_live": "text"
+        "not_live": "text",
+        "note_class": {
+          "type": "text",
+          "default": ""
+        }
       },
       "snapshots": {
         "seq": "int",

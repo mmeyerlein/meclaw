@@ -2,12 +2,13 @@
 //! ask.
 //!
 //! WHY this file exists: shipped, the question stays out (`judge_context`
-//! "0", `context_turns` 0, `screen_judge.enabled` "0"): the turn goes to
+//! "0", `context_turns` 0): the turn goes to
 //! `./decide` at once, and the standard way does not grow by the six messages
 //! of a view. Switched on, each judge orders ONE view for its target -- the
 //! name the param `view_target` carries, which talky sets to `decide` for
-//! the route and the screen judge alike (one family for the judgement of the
-//! composite, OR-d58-2.judge.13) -- and nothing on the old lane `turns_ask`. The on half is what makes the off half mean something:
+//! the route (one family for the judgement of the composite,
+//! OR-d58-2.judge.13; the screen judge left with w4 #1719) -- and nothing on the old lane
+//! `turns_ask`. The on half is what makes the off half mean something:
 //! an ask that is never sent at all would pass the off half too.
 
 // harness_fold: #[path = "support/assemble_cell.rs"]
@@ -18,7 +19,6 @@ use assemble_cell::{lane, run_cell};
 use serde_json::{Value, json};
 
 const ROUTE: &str = "templates/talky/route/config.json";
-const JUDGE: &str = "templates/talky/screen_judge/config.json";
 
 fn turn() -> Value {
     lane(
@@ -43,23 +43,15 @@ fn asks(out: &[Value]) -> Vec<&Value> {
 
 #[test]
 fn gh_d58_judge_off_sends_no_ask() {
-    // Shipped: no ask, the decide call at once; the screen judge silent.
+    // Shipped: no ask, the decide call at once.
     let off = run_cell(ROUTE, &[], turn()).0;
     assert!(asks(&off).is_empty(), "{:?}", routes(&off));
     assert_eq!(routes(&off), vec!["decide".to_string()]);
-    assert!(run_cell(JUDGE, &[], turn()).0.is_empty());
 
     // On: one view for the judge's own target, never the old lane.
     let on = run_cell(ROUTE, &[("judge_context", json!("1"))], turn()).0;
     assert_eq!(routes(&on), vec!["view_ask".to_string()], "{on:?}");
     assert_eq!(on[0]["view_ask"]["target"], json!("decide"), "{on:?}");
-    let screen = run_cell(JUDGE, &[("enabled", json!("1"))], turn()).0;
-    assert_eq!(routes(&screen), vec!["view_ask".to_string()], "{screen:?}");
-    assert_eq!(
-        screen[0]["view_ask"]["target"],
-        json!("decide"),
-        "{screen:?}"
-    );
 
     // The person's words alone (`context_turns` above 0, the judge off): a
     // view WITHOUT a target -- the plain read of before.

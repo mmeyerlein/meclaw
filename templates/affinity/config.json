@@ -20,7 +20,7 @@
             "actor",
             "subscriber"
           ],
-          "because": "write: one proposed change to the domain. The propose edge promotes the WRITER to `context.actor` -- the audit row is only worth writing if its actor came from an edge rather than from body text -- and, for a `subscribe`, the cell that shall receive the pushes to `context.subscriber` (GH #288). Both are identity, and identity is the one thing a body may not state about itself: the subscription row IS the routing decision `./push` reads every tick, so a body that names its own `cell_path` or `audience` is refused with `identity_from_body` rather than narrowed. An edge that promotes neither still reaches the gate on the BOOT path; it is refused there (`subscriber_not_on_edge`, `actor_not_on_edge`), which is the fail-closed half. On the RUNTIME path the gate never sees it: an `add_edges` mutation that promotes neither is refused by validation stage 6 (contract locality) and the edge is never laid, so the two refusals are the same rule read at two different moments, not a second chance."
+          "because": "write: one proposed change to the domain. The propose edge promotes the WRITER to `context.actor` -- the audit row is only worth writing if its actor came from an edge rather than from body text -- and, for a `subscribe`, the cell that shall receive the pushes to `context.subscriber` (GH #288). Both are identity, and identity is the one thing a body may not state about itself: the subscription row IS the routing decision `./push` reads every tick, so a body that names its own `cell_path` or `audience` is refused with `identity_from_body` rather than narrowed. An edge that promotes neither still reaches the gate on the BOOT path; it is refused there (`subscriber_not_on_edge`, `actor_not_on_edge`), which is the fail-closed half. On the RUNTIME path the gate never sees it: an `add_edges` mutation that promotes neither is refused by validation stage 6 (contract locality) and the edge is never laid, so the two refusals are the same rule read at two different moments, not a second chance. Since 4.0.0 the same lane carries the entry ops (GH #1552): `propose` of a class, the judge's `decide_entry`, `assert_entry`, `set_entry`, `replace_entries`, `supersede_entry`, `revoke_entry`, `forget_entry`, `open_proposals`, and `entries_query`; the actor on the edge is what makes a caller the judge, never the body. The door resets `aff_phase` and `aff_carry`: these ops read before they write, and a fresh request must not inherit a phase from whatever the caller did before."
         },
         {
           "route": "in_pack_ack",
@@ -53,6 +53,18 @@
         {
           "route": "ack",
           "because": "the write was accepted"
+        },
+        {
+          "route": "entry_proposed",
+          "because": "one new proposal of an entry, for the judge (GH #1552): the text is JSON `{proposal: {id, source_ref, entity_ref, class, value, origin, quote_ref, quote, told_by, purpose, origin_round, recorded_at}}` and `hop.audience_set` is the round the proposal was made in. It only wakes the judge -- what waits is read with `open_proposals` -- and it is the one place the words a person said leave the hive, before the verdict; after it they are gone. Sent only while `./gate`'s knob `proposals_out` is \"1\"; off (the shipped \"0\") nothing leaves, so a colony that wires no judge gets no dead letter. Whoever draws the edge to the judge sets the knob. Since GH #1723 `./gate` stamps it `hop.entries_rim` \"1\" while its knob `entries_rim` is on, the mark the level holding this record carries it past its own rim by; off (shipped) it stays with a reader inside that level"
+        },
+        {
+          "route": "entry_changed",
+          "because": "an entry of a class that is not internal became `valid` or `confirmed` or left that state (GH #1552): the text is JSON `{entity_ref, class}` and never the value, `hop.audience_set` is the round of the entry; whoever holds a view reads again with `entries_query`. Sent only while `./gate`'s knob `changes_out` is \"1\"; off (the shipped \"0\") nothing leaves, so a colony that wires no reader gets no dead letter. Whoever draws the edge to a reader sets the knob. Since GH #1723 `./gate` stamps it `hop.entries_rim` \"1\" while its knob `entries_rim` is on, the mark the level holding this record carries it past its own rim by; off (shipped) it stays with a reader inside that level"
+        },
+        {
+          "route": "entries_result",
+          "because": "the answer to `open_proposals` (`{proposals: [...]}`, oldest first, with the quote) or `entries_query` (`{entries: [...]}`, the rows the round of the call may see), a tool_result with `outcome`, `reason_code` and `call_id`; a refusal answers on `ack`. Since GH #1723 `./gate` stamps it `hop.entries_rim` \"1\" while its knob `entries_rim` is on, the mark the level holding this record carries it past its own rim by; off (shipped) it stays with a reader inside that level"
         },
         {
           "route": "error",
@@ -124,7 +136,9 @@
           "condition": "has(hop.route) && hop.route == 'in_propose'",
           "modifier": {
             "set_context": {
-              "audience_set": "has(context.audience_set) && context.audience_set != '' ? context.audience_set : (has(hop.audience_set) ? hop.audience_set : '')"
+              "audience_set": "has(context.audience_set) && context.audience_set != '' ? context.audience_set : (has(hop.audience_set) ? hop.audience_set : '')",
+              "aff_phase": "''",
+              "aff_carry": "''"
             }
           }
         },
@@ -168,7 +182,9 @@
           "condition": "has(hop.route) && hop.route == 'astore'",
           "modifier": {
             "set_context": {
-              "affinity_origin": "'gate'"
+              "affinity_origin": "'gate'",
+              "aff_phase": "has(hop.phase) ? hop.phase : ''",
+              "aff_carry": "has(hop.carry) ? hop.carry : ''"
             }
           }
         },
@@ -244,7 +260,13 @@
         {
           "from": "./gate",
           "to": "./clock",
-          "condition": "has(hop.route) && hop.route == 'clock'"
+          "condition": "has(hop.route) && hop.route == 'clock'",
+          "modifier": {
+            "delete_context": [
+              "aff_carry",
+              "aff_phase"
+            ]
+          }
         },
         {
           "from": "./brief",
@@ -275,7 +297,7 @@
         {
           "from": "./gate",
           "to": ".",
-          "condition": "has(hop.route) && (hop.route == 'ack' || hop.route == 'error')",
+          "condition": "has(hop.route) && (hop.route == 'ack' || hop.route == 'error' || hop.route == 'entry_proposed' || hop.route == 'entry_changed' || hop.route == 'entries_result')",
           "modifier": {
             "delete_context": [
               "aff_audience",

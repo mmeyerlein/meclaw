@@ -13,8 +13,8 @@ the cure and that it stays fail-closed:
   station that would judge over it, and the pass is RED as before;
 - export-audit waits for the four stations whose receipt verdicts it reads,
   not for every station; the pass still sums every verdict;
-- integration and release wait for the widest lane (M0 minima are 24-thread
-  values) unless `--any-lane` or `--host`;
+- integration and release take the widest free lane (M0 minima are 24-thread
+  values); none waits for a busy one unless `--host` names it (d82 vorrang);
 - `--cache off` looks nothing up, records as always, says so in GATE-PLAN,
   GATE-LANE and the receipt, and a CACHED station in such a pass is a defect;
 - the long tests of the suite start first (nextest `priority`);
@@ -38,6 +38,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 import harness_fold  # noqa: E402
 import slow_tests  # noqa: E402
 from scripts.pipeline import events, flakes, gate, plan as pl, schedule, store  # noqa: E402
+from scripts.pipeline import longfirst  # noqa: E402
 from scripts.tests import kit_time, store_isolation  # noqa: E402
 from scripts.tests.test_pipeline_cache import fixture_metadata, fixture_tree  # noqa: E402
 from scripts.tests.test_pipeline_executor import ExecutorCase  # noqa: E402
@@ -96,8 +97,11 @@ class ClippyBesideTests(IRExecutorCase):
         clippy_cpu = pl.resolve_cpu(pl.NEEDS["clippy"]["cpu"], WIDE)
         sts = [ex_station("build", "sleep 0.3", needs={"cpu": WIDE, "cargo": 1}),
                ex_station("tests", "sleep 2", after=["build"], needs={"cpu": WIDE}),
-               ex_station("browser:display", "sleep 2", after=["build"], needs={"cpu": 4}),
-               ex_station("clippy", "sleep 0.3", needs={"cpu": clippy_cpu, "cargo": 1})]
+               dict(ex_station("browser:display", "sleep 2", after=["build"], needs={"cpu": 4}),
+                    light=True),
+               dict(ex_station("clippy", "sleep 0.3", needs={"cpu": clippy_cpu, "cargo": 1}),
+                    light=True)]
+        # d82 buchung (#1682): only stations declared light overbook the booking
         rc, evs = self.run_within(self.lane_dispatch(sts))
         self.assertEqual(0, rc, self.err_text)
         pos = positions(evs)
@@ -117,6 +121,8 @@ class ClippyBesideTests(IRExecutorCase):
         after = {"tests": ["build"], "browser:display": ["build"]}
         sts = [ex_station(n, "sleep %s" % ("1.5" if n in ("tests", "browser:display") else "0.2"),
                           after=after.get(n, ()), needs=nd) for n, nd in needs.items()]
+        # d82 buchung (#1682): only stations declared light overbook the booking
+        sts = [dict(s, light=True) if s["name"] in ("browser:display", "clippy") else s for s in sts]
         rc, evs = self.run_within(self.lane_dispatch(sts))
         self.assertEqual(0, rc, self.err_text)
         used, peak, running = 0, 0, set()
@@ -236,19 +242,16 @@ class WidestLane(ScheduleCase):
             self.assertIsInstance(adm, schedule.Admission, mode)
             self.assertEqual("build04", adm.lane, mode)
             self.finish(adm, {"build": "GREEN", "tests": "GREEN"})
-        self.assertEqual("build01", self.admit(self.cargo_plan("strand")).lane,
-                         "strand keeps warm-first")
+        # d82 vorrang (#1681): warmth before narrowness -- build04's build path last
+        # built this base, build01 only holds some warm target
+        self.assertEqual("build04", self.admit(self.cargo_plan("strand")).lane,
+                         "a strand returns to the lane that last built its base")
         self.assertEqual(WIDE, schedule.lane_vcpu(self.db, "build04"))
         self.assertEqual(0, schedule.lane_vcpu(self.db, "nowhere"))
 
     def test_an_unreachable_lane_is_not_the_widest(self):
         # GH #1162 hA-m-5: `_admit` and `_warm_first` skip an unreachable lane like a
-        # drained one; `widest` counted it, so I/R waited for a lane it cannot take.
-        rows = [{"name": "w", "state": "unreachable", "class": "build",
-                 "capacity": '{"cpu": %d}' % WIDE},
-                {"name": "n", "state": "idle", "class": "build",
-                 "capacity": '{"cpu": %d}' % NARROW}]
-        self.assertEqual((NARROW, ["n"]), schedule.widest(rows))
+        # drained one (D82 close #1712: `widest` is gone, its assertion with it).
         schedule.sync_runners(self.db, [FakeLane("build01", threads=NARROW),
                                         FakeLane("build04", threads=WIDE)],
                               states={"build01": "idle", "build04": "unreachable"})
@@ -274,20 +277,17 @@ class WidestLane(ScheduleCase):
         self.assertNotIn("not build04", waits.reason)
         self.assertNotIn("--any-lane", waits.reason)
 
-    def test_release_waits_for_widest_lane_unless_switch(self):
+    def test_release_takes_the_next_free_lane_when_the_widest_is_busy(self):
+        # d82 vorrang (#1681): no pass waits for a lane it does not name; the
+        # widest free lane is first, a busy widest one is no cause to wait.
         self.wide_and_narrow()
         busy = self.admit(self.cargo_plan("release"), mode="release", strand="welle-x/a")
         self.assertEqual("build04", busy.lane)
-        waits = self.admit(self.cargo_plan("release"), mode="release", strand="welle-x/b")
-        self.assertIsInstance(waits, schedule.Queued)
-        self.assertFalse(waits.final, "a busy widest lane is an open cause: --wait-admission waits")
-        self.assertIn("waits for the widest lane", waits.reason)
-        self.assertIn("--any-lane", waits.reason)
-        switch = self.admit(self.cargo_plan("release"), mode="release", strand="welle-x/b",
-                            any_lane=True)
-        self.assertIsInstance(switch, schedule.Admission)
-        self.assertEqual("build01", switch.lane)
-        self.finish(switch, {"build": "GREEN", "tests": "GREEN"})
+        next_free = self.admit(self.cargo_plan("release"), mode="release", strand="welle-x/b")
+        self.assertIsInstance(next_free, schedule.Admission, getattr(next_free, "reason", next_free))
+        self.assertEqual("build01", next_free.lane)
+        self.assertEqual([], next_free.notes, "a busy lane is no fallback: no NOTE")
+        self.finish(next_free, {"build": "GREEN", "tests": "GREEN"})
         host = self.admit(self.cargo_plan("integration"), mode="integration",
                           strand="welle-x/c", lane_pref="build01")
         self.assertEqual("build01", host.lane, "--host names the lane")
@@ -354,6 +354,7 @@ class CacheOffLane(GateCase):
         patcher = mock.patch.object(gate.lane, "exec_stream", side_effect=exec_stream)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.lane_guard_without_disk()
         # the lane's register as `lanes fingerprint` writes it: every key tool with a
         # version (re-check tv-bn M7r A-M1: an empty register keys nothing)
         keyed = gate.keyed_fingerprint
@@ -453,6 +454,7 @@ class FlakeIssuesReachTheDispatch(GateCase):
         self.lanes_file.write_text("lane-l  builder@lane-l.invalid  threads=4\n")
         os.environ["MECLAW_LANE_ROOT"] = str(self.lane_root)
         self.kern_plan()
+        self.lane_guard_without_disk()
         seen = self.capture(lane_budget=True)
         rc, out, err = self.gate("strand", "--no-pre", "--reason", "test", "--host", "lane-l")
         self.assertEqual(rc, 0, out + err)
@@ -461,65 +463,18 @@ class FlakeIssuesReachTheDispatch(GateCase):
 
 # --- long tests first (nextest `priority`) -------------------------------------------------
 
-# M0 A4 j24 on build04 (lanes/dt-m0/res-build04/logs/A4junit-j24-1.junit.xml):
-# 11094 tests, these 47 above 30 s, 2009.2 s together. Names as nextest ran them
-# then, before the harness fold (`<crate>::<stem>`, `<test>`), with seconds.
-LONG_TESTS = [
-    ("meclaw-cells::gh906_a_repo_round_trips_through_the_hive", "a_repo_round_trips_through_the_hive", 69.7),
-    ("meclaw-cells::gh974_a_person_round_leaves_no_dead_letter", "a_person_round_leaves_only_declared_dead_letters", 62.1),
-    ("meclaw-cells::gh975_a_projection_job_fits_the_colony_ttl", "a_projection_job_of_six_files_fits_ttl_64", 56.5),
-    ("meclaw-cells::gh974_a_person_round_leaves_no_dead_letter", "the_ways_own_messages_never_dead_letter", 54.9),
-    ("meclaw-cells::gh954_two_first_turns_open_one_generation", "two_first_turns_open_one_generation_runs_9_to_11", 53.8),
-    ("meclaw-cells::gh954_two_first_turns_open_one_generation", "two_first_turns_open_one_generation_runs_3_to_5", 53.4),
-    ("meclaw-cells::gh954_two_first_turns_open_one_generation", "two_first_turns_open_one_generation_runs_15_to_17", 53.2),
-    ("meclaw-cells::gh954_two_first_turns_open_one_generation", "two_first_turns_open_one_generation_runs_0_to_2", 53.2),
-    ("meclaw-cells::gh954_two_first_turns_open_one_generation", "two_first_turns_open_one_generation_runs_6_to_8", 52.8),
-    ("meclaw-cells::gh954_two_first_turns_open_one_generation", "two_first_turns_open_one_generation_runs_18_to_20", 52.3),
-    ("meclaw-cells::gh954_two_first_turns_open_one_generation", "two_first_turns_open_one_generation_runs_12_to_14", 51.9),
-    ("meclaw-cells::gh953_a_round_change_closes_after_the_last_answer", "a_round_change_waits_for_a_late_last_answer_runs_5_to_9", 50.3),
-    ("meclaw-cells::gh953_a_round_change_closes_after_the_last_answer", "a_round_change_waits_for_a_late_last_answer_runs_15_to_19", 50.2),
-    ("meclaw-cells::gh953_a_round_change_closes_after_the_last_answer", "a_round_change_waits_for_a_late_last_answer_runs_0_to_4", 50.0),
-    ("meclaw-cells::gh953_a_round_change_closes_after_the_last_answer", "a_round_change_waits_for_a_late_last_answer_runs_10_to_14", 49.5),
-    ("meclaw-cells::gh953_a_round_change_closes_after_the_last_answer", "a_round_change_closes_after_the_last_answer_runs_15_to_19", 48.8),
-    ("meclaw-cells::gh953_a_round_change_closes_after_the_last_answer", "a_round_change_closes_after_the_last_answer_runs_5_to_9", 48.7),
-    ("meclaw-cells::gh953_a_round_change_closes_after_the_last_answer", "a_round_change_closes_after_the_last_answer_runs_0_to_4", 48.7),
-    ("meclaw-cells::gh953_a_round_change_closes_after_the_last_answer", "a_round_change_closes_after_the_last_answer_runs_10_to_14", 48.3),
-    ("meclaw-cells::gh905_a_workspace_is_materialized_and_adopted", "a_workspace_is_materialized_and_adopted", 45.6),
-    ("meclaw-cells::gh951_an_alias_pushes_the_brief", "an_alias_pushes_the_brief", 44.9),
-    ("meclaw-cells::gh980_the_writer_drives_its_projection", "export_after_pull_commits_nothing", 39.2),
-    ("meclaw-cells::gh953_a_round_change_closes_after_the_last_answer", "a_double_message_without_ids_closes_after_the_answer_to_the_last_turn_runs_0_to_2", 39.2),
-    ("meclaw-cells::gh953_a_round_change_closes_after_the_last_answer", "a_double_message_without_ids_closes_after_the_answer_to_the_last_turn_runs_3_to_5", 39.2),
-    ("meclaw-cells::gh945_the_graph_answers_without_waking_the_files", "the_graph_answers_across_files_and_wakes_none", 39.0),
-    ("meclaw::gh1061_the_organism_example_starts_and_its_member_gets_the_key", "gh1061_the_organism_example_starts_and_its_member_gets_the_key", 38.1),
-    ("meclaw-cells::gh995_every_run_tool_result_names_its_tool", "gh995_an_observer_hears_every_holder_by_name", 37.5),
-    ("meclaw-cells::gh980_the_writer_drives_its_projection", "six_file_export_fits_ttl_64", 37.3),
-    ("meclaw-cells::gh945_a_rename_breaks_and_reports_the_edge", "a_renamed_function_breaks_its_callers_and_a_removed_file_its_links", 37.3),
-    ("meclaw-cells::gh995_every_run_tool_result_names_its_tool", "gh995_every_run_tool_result_names_its_tool", 37.2),
-    ("meclaw-cells::gh995_every_run_tool_result_names_its_tool", "gh995_the_body_text_is_the_result", 37.0),
-    ("meclaw-cells::gh995_every_run_tool_result_names_its_tool", "gh995_a_derive_job_behind_a_run_keeps_its_budget", 36.8),
-    ("meclaw-cells::710_the_sheet_holds_in_both_engines_browser", "the_sheet_holds_in_webkit_hold", 35.7),
-    ("meclaw-cells::gh929_every_budget_segment_fits_its_reserve", "s5_without_its_restoring_edges_a_file_turn_does_not_fit", 35.5),
-    ("meclaw-cells::gh302_the_stack_grows_from_templates", "d_a_second_channel_is_one_instantiation_in_the_member", 35.1),
-    ("meclaw-cells::gh855_a_grown_assistant_is_a_subscriber", "a_generation_and_a_member_grown_in_the_shell_become_subscribers", 34.4),
-    ("meclaw-cells::gh980_the_writer_drives_its_projection", "exec_cannot_steer_the_view", 34.4),
-    ("meclaw-cells::gh933_the_close_pass_never_crosses_a_round", "round_eb_files_at_the_source_orders_0_to_2", 32.4),
-    ("meclaw-cells::gh933_the_close_pass_never_crosses_a_round", "round_eb_files_at_the_source_orders_3_to_5", 32.4),
-    ("meclaw-cells::710_the_sheet_holds_in_both_engines_browser", "the_sheet_holds_in_chromium_hold", 32.2),
-    ("meclaw-cells::gh422_the_manifest_grows_the_same_stack", "a_manifest_grows_the_same_stack_as_the_five_declarations", 32.2),
-    ("meclaw-cells::curator_cells", "a_failed_summary_keeps_the_old_window", 32.2),
-    ("meclaw-cells::gh974_a_person_round_leaves_no_dead_letter", "growing_a_level_leaves_only_declared_dead_letters", 31.9),
-    ("meclaw-cells::gh933_the_close_pass_never_crosses_a_round", "round_ea_files_at_the_source_orders_3_to_5", 31.3),
-    ("meclaw-cells::gh422_the_manifest_grows_the_same_stack", "the_manifest_is_resumable_from_where_it_stopped", 31.3),
-    ("meclaw-cells::gh933_the_close_pass_never_crosses_a_round", "round_ea_files_at_the_source_orders_0_to_2", 31.1),
-    ("meclaw-cells::gh466_a_recipe_grown_level_boots", "the_rendered_levels_grow_the_tree_the_declarations_grow", 30.6),
-]
+# The list is no longer the M0 junit of 08.10. (47 tests, 2009.2 s, pinned here by
+# name until d82): `scripts/pipeline.py tests longfirst` writes it from the
+# receipts of the last green runs between two markers of .config/nextest.toml
+# (GH #1692; the generator's own pins: test_pipeline_longfirst.py). These tests
+# hold the written block to its rules and to the tree.
 PRIORITY_TERM = re.compile(r"^binary_id\(=([^)]+)\) & \(?(test\(=[^)]+\)(?: \+ test\(=[^)]+\))*)\)?$")
 
 
 class Placement:
     """Where the harness table puts a test (`harness_fold.Crate.plan`, GH #1119):
     a kept stem stays `<crate>::<stem>` with its name, a folded one runs in
-    `<crate>::<harness>` as `<stem>::<test>`."""
+    `<crate>::<harness>` as `<stem>::<test>`; `source` reads it back."""
 
     def __init__(self):
         self.crates = {}
@@ -535,13 +490,6 @@ class Placement:
             c = harness_fold.Crate(str(REPO), self.crates[name])
             self._plans[name] = (c.plan(), c.files)
         return self._plans[name]
-
-    def folded(self, old_binary, test):
-        crate, stem = old_binary.split("::", 1)
-        where = self.crate(crate)[0][stem][0]
-        if where == "keep":
-            return old_binary, test
-        return "%s::%s" % (crate, where), "%s::%s" % (stem, test)
 
     def source(self, binary, test):
         """The source text a test of `binary` named `test` comes from, or None."""
@@ -584,86 +532,140 @@ def group_in(config, profile, binary, test):
     return None
 
 
-# Z-INT-W § 2 (GH #1164): `priority` alone let all 47 start together at the
-# head of the station; on build01/12 the twelve slots held twelve of them, and
-# each ran 1.5-2.3x slower (gh974 62 s -> 135 s, 12 over the 80 s mark of
-# slow-tests). Before S4 the 47 were spread over the run: 2009 s of them in a
-# 470 s station on build04 is 4.3 at a time on average, and 0 went over the
-# mark in every full run of the wave. The group keeps them first but never
-# more than that many at once.
-LONG_FIRST_WIDTH = 4
+
+# Z-INT-W § 2 (GH #1164): `priority` alone let all 47 of M0 start together at
+# the head of the station; on build01/12 the twelve slots held twelve of them,
+# and each ran 1.5-2.3x slower (gh974 62 s -> 135 s). The group keeps them
+# first but never more than four at once. nextest counts `threads-required`
+# against the group's `max-threads`, so four tests of two slots need eight
+# (d82 projection from the SLOW lines of the W3 runs: at two at a time the W3
+# list would make a chain of 1094-1158 s beside a station wall of 836-1032 s on
+# the 24-vCPU lane).
+LONG_FIRST_AT_ONCE = 4
 # Each long test takes two slots (GH #1164: gh906 over the mark at the station head).
 LONG_FIRST_THREADS = 2
-# The two WebKit/Chromium sheet tests stay in the group an earlier override
-# gives them (first match wins, `scripts/tests/test_nextest_groups.py`).
-LONG_ELSEWHERE = {"710_the_sheet_holds_in_both_engines_browser"}
+LONG_FILE = re.compile(r"^# (\S+): (\d+), longest ([0-9.]+) s$")
+
+
+def long_block():
+    """`[(longest secs, override)]` of the priority overrides between the markers,
+    and the group override, read from the raw text (the comments carry the seconds)."""
+    text = (REPO / ".config" / "nextest.toml").read_text()
+    block = text[text.index(longfirst.BEGIN):text.index(longfirst.END)]
+    longest = [float(m.group(3)) for m in map(LONG_FILE.match, block.splitlines()) if m]
+    config = tomllib.loads(text)
+    named = priority_overrides(config)
+    # Every priority override is the block's, each under its seconds line.
+    assert len(longest) == len(named), (len(longest), len(named))
+    return list(zip(longest, named)), config
+
+
+def tests_of(term_filter):
+    """`[(binary, test)]` a filter of the form `binary_id(=B) & (test(=a) + ...)`
+    (or several such terms joined by `+` on their own lines) names."""
+    out = []
+    for line in term_filter.strip().splitlines():
+        line = line.strip()
+        if line.startswith("+ "):
+            line = line[2:]
+        if line.startswith("(binary_id") and line.endswith(")"):
+            line = line[1:-1]
+        m = PRIORITY_TERM.match(line)
+        assert m, "form `binary_id(=B) & (test(=N) + ...)`: " + line
+        out += [(m.group(1), t) for t in re.findall(r"test\(=([^)]+)\)", m.group(2))]
+    return out
+
+
+def bank_walls():
+    """The walls of the curator bank (`bank_walls!` in the test support)."""
+    text = (REPO / "crates" / "meclaw-cells" / "tests" / "support" / "curator_bank.rs").read_text()
+    m = re.search(r"macro_rules! bank_walls \{.*?\$\(\$pre\)\*;\s*\n\s*([a-z_][a-z_ ]*)\n", text,
+                  re.DOTALL)
+    return set(m.group(1).split()) if m else set()
+
+
+def per_wall_names(text):
+    """The test names the `per_wall!` calls of a source make: the walls named
+    after `;`, or every wall of the bank for `per_wall!(judge)`."""
+    names = set()
+    for m in re.finditer(r"per_wall!\(\s*\w+\s*;([^)]*)\)", text):
+        names |= set(m.group(1).split())
+    if re.search(r"per_wall!\(\s*\w+\s*\)", text):
+        names |= bank_walls()
+    return names
 
 
 class LongTestsFirst(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.config = tomllib.loads((REPO / ".config" / "nextest.toml").read_text())
+        cls.files, cls.config = long_block()
         cls.place = Placement()
 
     def test_long_tests_get_priority_override(self):
-        self.assertEqual(47, len(LONG_TESTS))
-        self.assertAlmostEqual(2009.2, sum(s for _, _, s in LONG_TESTS), delta=0.2)  # junit rounding
+        self.assertTrue(self.files, "the block names no long test")
         for profile in ("default", "ci"):
-            for old, name, _ in LONG_TESTS:
-                binary, test = self.place.folded(old, name)
-                # The rule: the measured seconds of the slowest of its source file.
-                want = min(100, round(max(s for o, _, s in LONG_TESTS if o == old)))
-                with self.subTest(profile=profile, test="%s %s" % (binary, test)):
-                    self.assertEqual(want, priority_of(self.config, profile, binary, test))
-        # The same seconds, the same order: the longest goes first.
-        by_prio = sorted(LONG_TESTS, key=lambda r: -priority_of(
-            self.config, "default", *self.place.folded(r[0], r[1])))
-        self.assertEqual("gh906_a_repo_round_trips_through_the_hive",
-                         by_prio[0][0].split("::", 1)[1])
-        # A short test of the same binary keeps the default.
-        self.assertEqual(0, priority_of(self.config, "default", "meclaw-cells::round_2",
-                                        "gh906_a_repo_round_trips_through_the_hive::nothing_else"))
+            for longest, ov in self.files:
+                # The rule: the median seconds of the slowest test of its file, at most 100.
+                want = min(100, round(longest))
+                self.assertEqual(want, ov["priority"], ov["filter"])
+                for binary, test in tests_of(ov["filter"]):
+                    with self.subTest(profile=profile, test="%s %s" % (binary, test)):
+                        self.assertEqual(want, priority_of(self.config, profile, binary, test))
+        # The longest goes first.
+        prios = [ov["priority"] for _, ov in self.files]
+        self.assertEqual(sorted(prios, reverse=True), prios)
+        # A short test of the same binary and file keeps the default.
+        binary, test = tests_of(self.files[0][1]["filter"])[0]
+        stem = test.split("::", 1)[0] if "::" in test else None
+        short = "%s::nothing_else" % stem if stem else "nothing_else"
+        self.assertEqual(0, priority_of(self.config, "default", binary, short))
         # Priority and nothing else: groups and leashes stay where they are.
         for ov in priority_overrides(self.config):
             self.assertEqual({"filter", "priority"}, set(ov), ov["filter"])
 
     def test_long_tests_share_one_narrow_group(self):
-        self.assertEqual(LONG_FIRST_WIDTH, self.config["test-groups"]["long-first"]["max-threads"])
+        self.assertEqual(LONG_FIRST_AT_ONCE * LONG_FIRST_THREADS,
+                         self.config["test-groups"]["long-first"]["max-threads"])
         for profile in ("default", "ci"):
-            for old, name, _ in LONG_TESTS:
-                binary, test = self.place.folded(old, name)
-                stem = old.split("::", 1)[1]
-                with self.subTest(profile=profile, test="%s %s" % (binary, test)):
-                    group = group_in(self.config, profile, binary, test)
-                    if stem in LONG_ELSEWHERE:
-                        self.assertIn(group, ("colony-boot", "webkit"))
-                    else:
-                        self.assertEqual("long-first", group)
-        # Only the measured 47: a short test of the same binary and stem runs free.
+            for _, ov in self.files:
+                for binary, test in tests_of(ov["filter"]):
+                    with self.subTest(profile=profile, test="%s %s" % (binary, test)):
+                        # long-first, unless a boot cap before it holds the test
+                        # (first match wins, scripts/tests/test_nextest_groups.py).
+                        self.assertIn(group_in(self.config, profile, binary, test),
+                                      ("long-first", "colony-boot", "webkit"))
+        # Only the long ones: a short test of the same binary and file runs free.
         self.assertIsNone(group_in(self.config, "default", "meclaw-cells::member_road",
                                    "gh974_a_person_round_leaves_no_dead_letter::nothing_else"))
         # The group sets two slots and nothing else: no leash, no retry, no priority of its own.
-        for ov in self.config["profile"]["default"]["overrides"]:
-            if ov.get("test-group") == "long-first":
-                self.assertEqual({"filter", "test-group", "threads-required"}, set(ov), ov["filter"])
-                self.assertEqual(LONG_FIRST_THREADS, ov["threads-required"])
+        groups = [ov for ov in self.config["profile"]["default"]["overrides"]
+                  if ov.get("test-group") == "long-first"]
+        self.assertEqual(1, len(groups))
+        self.assertEqual({"filter", "test-group", "threads-required"}, set(groups[0]))
+        self.assertEqual(LONG_FIRST_THREADS, groups[0]["threads-required"])
+        # The group holds exactly the long tests no boot cap holds.
+        prio_named = {t for _, ov in self.files for t in tests_of(ov["filter"])}
+        grouped = set(tests_of(groups[0]["filter"]))
+        self.assertTrue(grouped <= prio_named, grouped - prio_named)
+        for binary, test in prio_named - grouped:
+            self.assertIn(group_in(self.config, "default", binary, test), ("colony-boot", "webkit"))
 
     def test_priority_overrides_name_existing_tests(self):
         overrides = priority_overrides(self.config)
         self.assertTrue(overrides)
-        named = set()
         for ov in overrides:
-            m = PRIORITY_TERM.match(ov["filter"])
-            self.assertIsNotNone(m, "form `binary_id(=B) & (test(=N) + ...)`: " + ov["filter"])
-            binary = m.group(1)
-            for test in re.findall(r"test\(=([^)]+)\)", m.group(2)):
+            for binary, test in tests_of(ov["filter"]):
                 with self.subTest(binary=binary, test=test):
                     text = self.place.source(binary, test)
                     self.assertIsNotNone(text, "no source places %s in %s" % (test, binary))
-                    self.assertRegex(text, r"\b%s\b" % re.escape(test.rsplit("::", 1)[-1]))
-                    named.add((binary, test))
-        want = {self.place.folded(old, name) for old, name, _ in LONG_TESTS}
-        self.assertEqual(want, named, "the priority overrides name exactly the measured 47")
+                    name = test.rsplit("::", 1)[-1]
+                    if re.search(r"\b%s\b" % re.escape(name), text):
+                        continue
+                    # A name a macro of the file makes (`per_wall!(...)` of the curator
+                    # bank: one test per wall, named after the wall) stands in no line;
+                    # it must be a wall that a `per_wall!` of this file makes.
+                    self.assertIn(name, per_wall_names(text),
+                                  "%s is neither in %s nor a wall of its per_wall!" % (name, binary))
         # The reader bites: the name before the fold is no name.
         self.assertIsNone(self.place.source("meclaw-cells::gh906_a_repo_round_trips_through_the_hive",
                                             "a_repo_round_trips_through_the_hive"))

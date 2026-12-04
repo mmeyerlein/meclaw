@@ -1,7 +1,7 @@
 # simple-agent-colony
 
 A colony of four: the colony's `access`, `affinity` and `llm-registry`, and one
-`simple-agent@2` grown beside them by one builder block. The agent keeps no key and no record
+`simple-agent@3` grown beside them by one builder block. The agent keeps no key and no record
 of people; every lane to the three neighbours, its grants and its params come from the block.
 
 | file | what it is |
@@ -22,7 +22,8 @@ meclaw --root <colony> --templates templates --apply examples/simple-agent-colon
 ```
 
 A fourth test runs exactly this command on a colony grown from `seed/main`, and the door commits
-the block (`the_example_readme_apply_commits_the_block`). Every bare `${NAME}` of the templates
+the block (`the_example_readme_apply_commits_the_block`); on the new major the enrolment it lays down
+carries the wish's entries and no document (`the_example_colony_applies_on_the_new_major`). Every bare `${NAME}` of the templates
 the agent reaches needs a value in the colony's `.env` at that moment.
 
 The key lives in the colony's vault (`cred:openrouter`, see [`vault-pilot`](../vault-pilot/)),
@@ -31,7 +32,9 @@ serves, or let the llm-registry push one.
 
 What the block draws:
 
-- the node `./agent` from `simple-agent@2.4.9`, `ctx.model` its brain's start value;
+- the node `./agent` from `simple-agent@3.0.0`, `ctx.model` its brain's start value, its enrolment
+  with the wish's `identity_entries` (two name parts and one core sentence) and their release
+  `entry:name`, `entry:core` to the agent itself;
 - per consumer cell the ask to `./access` and the sealed answer back by its grant, the grants
   and their birth events in `./access/store`;
 - the brief, proposal and identity-pack roads to `./affinity`, the subscriber of the

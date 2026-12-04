@@ -14,8 +14,9 @@
 //!    carry it;
 //! 2. a `rejected` verdict, an accepted verdict without an audience and a `propose`
 //!    accepted as it arrives write none;
-//! 3. an unknown `mode` and a `field_path` that is not rooted at `aieos.`/`mx.` are
-//!    refused by name, and nothing at all is written;
+//! 3. an unknown `mode` and an empty `mx.` root are refused by name, a `field_path`
+//!    outside `mx.` is sent to `decide_entry` (`use_decide_entry`, GH #1552), and
+//!    nothing at all is written;
 //! 4. the proposed `value` is never applied, and the README says who writes it (the
 //!    drift lock, `docs/development-rules.md` § 2d).
 //!
@@ -27,15 +28,16 @@
 #[allow(unused_imports)]
 use crate::assemble_cell; // harness_fold: mod assemble_cell;
 
-use assemble_cell::{repo, run_cell};
+use assemble_cell::{landed, repo, run_cell};
 use serde_json::{Value, json};
 
 const GATE: &str = "templates/affinity/gate/config.json";
 const README: &str = "templates/affinity/README.md";
 
-/// One tool call arriving at the gate, the writer named by the edge.
+/// One tool call arriving at the gate, the writer named by the edge, and the
+/// store's answer to its writes (GH #1728).
 fn gate(args: Value) -> Vec<Value> {
-    run_cell(
+    let out = run_cell(
         GATE,
         &[],
         json!({
@@ -44,7 +46,8 @@ fn gate(args: Value) -> Vec<Value> {
             "header": {"hop": {}, "context": {"actor": "member:alex"}}
         }),
     )
-    .0
+    .0;
+    landed(GATE, &[], out)
 }
 
 /// Every store op the gate emitted, in emission order.
@@ -84,7 +87,7 @@ fn verdict(status: &str) -> Value {
         "status": status,
         "source_ref": "mem:ep-1",
         "entity_ref": "entity:alex",
-        "field_path": "aieos.interests.favorites.music_genre",
+        "field_path": "mx.favorites.music_genre",
         "value": "jazz",
         "audience": "directory:example"
     })
@@ -119,10 +122,7 @@ fn an_accepted_verdict_with_an_audience_writes_the_disclosure_row() {
     assert_eq!(rows.len(), 1, "exactly one release: {out:?}");
     let row = &rows[0]["row"];
     assert_eq!(row["entity_id"], "entity:alex", "{row}");
-    assert_eq!(
-        row["field_path"], "aieos.interests.favorites.music_genre",
-        "{row}"
-    );
+    assert_eq!(row["field_path"], "mx.favorites.music_genre", "{row}");
     assert_eq!(row["audience"], "directory:example", "{row}");
     assert_eq!(
         row["audience_set"],
@@ -159,8 +159,9 @@ fn an_accepted_verdict_with_an_audience_writes_the_disclosure_row() {
         "the audit row names the release it wrote: {log}"
     );
 
-    // The single pass keeps its order: the judged row is marked, the verdict
-    // lands, and the release it makes comes after it.
+    // The order of the writes: the verdict lands, the release it makes comes
+    // after it, and only then is the judged row marked -- a refused verdict
+    // leaves the proposal as it was (GH #1728, new rows before the retirement).
     let order: Vec<String> = store_ops(&out)
         .iter()
         .map(|a| {
@@ -174,9 +175,9 @@ fn an_accepted_verdict_with_an_audience_writes_the_disclosure_row() {
     assert_eq!(
         order,
         vec![
-            "update:proposals",
             "insert:proposals",
             "insert:disclosure",
+            "update:proposals",
             "insert:audit"
         ],
         "{out:?}"
@@ -232,7 +233,7 @@ fn an_auto_accepted_proposal_writes_no_row() {
             "op": "propose",
             "source_ref": "mem:ep-2",
             "entity_ref": "entity:alex",
-            "field_path": "aieos.interests.favorites.food",
+            "field_path": "mx.favorites.food",
             "value": "ramen",
             "audience": "agent:aiden"
         });
@@ -269,6 +270,10 @@ fn an_unknown_mode_is_refused_by_name_and_writes_nothing() {
     assert_eq!(audit(&out)["reason_code"], "disclosure_mode_unknown");
 }
 
+/// GH #1552: re-pinned. Until 4.0.0 a path outside `aieos.`/`mx.` was the
+/// unrooted case; since the document root is gone the old verdict judges `mx.*`
+/// alone, so a path outside it is sent to `decide_entry` and the unrooted case
+/// is the bare root `mx.`, which names no field.
 #[test]
 fn an_unrooted_field_path_is_refused_by_name() {
     let out = gate(with(
@@ -276,6 +281,11 @@ fn an_unrooted_field_path_is_refused_by_name() {
         "field_path",
         json!("interests.music"),
     ));
+    let a = ack(&out);
+    assert_eq!(a["outcome"], "rejected", "{a}");
+    assert_eq!(a["reason_code"], "use_decide_entry", "{a}");
+
+    let out = gate(with(verdict("accepted"), "field_path", json!("mx.")));
     let a = ack(&out);
     assert_eq!(a["outcome"], "rejected", "{a}");
     assert_eq!(a["reason_code"], "disclosure_field_unrooted", "{a}");
@@ -286,11 +296,7 @@ fn an_unrooted_field_path_is_refused_by_name() {
     assert!(writes.is_empty(), "nothing is written: {writes:?}");
 
     // A rejection judges no release, so its field path is none of this rule's business.
-    let out = gate(with(
-        verdict("rejected"),
-        "field_path",
-        json!("interests.music"),
-    ));
+    let out = gate(with(verdict("rejected"), "field_path", json!("mx.")));
     assert_eq!(ack(&out)["outcome"], "accepted", "{out:?}");
 }
 
@@ -308,7 +314,7 @@ fn the_readme_states_who_applies_a_verdict() {
         .unwrap()
         .to_string();
     let root_code =
-        ack(&gate(with(verdict("accepted"), "field_path", json!("x.y"))))["reason_code"]
+        ack(&gate(with(verdict("accepted"), "field_path", json!("mx."))))["reason_code"]
             .as_str()
             .unwrap()
             .to_string();

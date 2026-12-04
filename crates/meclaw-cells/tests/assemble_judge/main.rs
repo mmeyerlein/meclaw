@@ -15,6 +15,8 @@ pub mod gh1564_the_wake_ends_the_wait_for_the_stamp;
 pub mod gh1585_the_second_judge_in_three_points;
 pub mod gh1596_a_recall_that_never_comes_ends_its_wait;
 pub mod gh1657_the_route_folds_every_leaf_of_its_section;
+pub mod gh1718_the_collector_keeps_no_route_hold;
+pub mod gh1718_the_route_asks_no_second_judge;
 pub mod gh_d54g_listennote_seam_carries_the_choices;
 pub mod gh_d54g_stamp_route;
 pub mod gh_d54g_stamp_route_an_owed_family_stands_on_the_stamp;
@@ -33,3 +35,5 @@ pub mod history_view;
 pub mod mock_openai;
 #[path = "../support/organism_assistant.rs"]
 pub mod organism_assistant;
+pub mod w4_schirmrichter_an_unsure_stamp_keeps_its_needs_on_a_knob;
+pub mod w4_schirmrichter_the_screen_form_rides_on_the_deciders_stamp;

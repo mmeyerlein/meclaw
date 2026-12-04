@@ -23,14 +23,14 @@
       "hop": {"duration_ms": 0, "operation": "select", "rows_affected": 1},
       "context": {
         "aff_phase": "entities",
-        "aff_carry": "{\"subs\": [{\"id\": \"sub-1\", \"cell_path\": \"/os/agents/agent-1/brief-in\", \"subject\": \"entity-1\", \"audience\": \"member-1\", \"channel\": \"chat\", \"slots\": \"[\\\"name\\\"]\", \"pack_hash\": \"\", \"retry\": \"{\\\"hash\\\": \\\"d27bcfdaceb62a116d4c556fa42b90a3a180d01b5d7dd049c8b58cbecff7602a\\\", \\\"tries\\\": 1, \\\"at\\\": 4000000000, \\\"gap\\\": 300}\"}], \"fp\": {\"trust\": {\"entity-1|member-1\": \"2026-01-01T00:00:00Z\"}, \"disclosure\": {}}}"
+        "aff_carry": "{\"subs\": [{\"id\": \"sub-1\", \"cell_path\": \"/os/agents/agent-1/brief-in\", \"subject\": \"entity-1\", \"audience\": \"member-1\", \"channel\": \"chat\", \"slots\": \"[\\\"name\\\"]\", \"pack_hash\": \"\", \"retry\": \"{\\\"hash\\\": \\\"943636deea263303172a7404b9925c6fd22ce8f490ee083338f6279694fbd68e\\\", \\\"tries\\\": 1, \\\"at\\\": 4000000000, \\\"gap\\\": 300}\"}], \"fp\": {\"trust\": {\"entity-1|member-1\": \"2026-01-01T00:00:00Z\"}, \"disclosure\": {}}}"
       },
       "body": {"messages": [{"id": "m-4", "origin": "tool", "type": "tool_result",
-        "text": "[{\"entity_id\":\"entity-1\",\"aieos\":\"{\\\"name\\\": \\\"user-1\\\"}\",\"mx\":\"{}\",\"recorded_at\":\"2026-01-01T00:00:00Z\"}]"}]}
+        "text": "[{\"entity_id\":\"entity-1\",\"mx\":\"{}\",\"recorded_at\":\"2026-01-01T00:00:00Z\"}]"}]}
     },
     {
       "hop": {"route": "in_pack_ack"},
-      "context": {"pack_sub": "sub-1", "pack_hash": "d27bcfdaceb62a116d4c556fa42b90a3a180d01b5d7dd049c8b58cbecff7602a"},
+      "context": {"pack_sub": "sub-1", "pack_hash": "943636deea263303172a7404b9925c6fd22ce8f490ee083338f6279694fbd68e"},
       "body": {"messages": [{"origin": "tool", "type": "tool_result", "text": "ok"}]}
     }
   ]

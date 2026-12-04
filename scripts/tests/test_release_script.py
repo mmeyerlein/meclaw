@@ -59,7 +59,9 @@ if name == "strand.sh":
     base = os.path.join(root, "plans", os.environ["RELEASE_STUB_WDIR"], "receipts", strand)
     os.makedirs(os.path.join(base, "run1"), exist_ok=True)
     with open(os.path.join(base, "run1", "receipt.json"), "w") as f:
-        json.dump({"mode": "release", "rev": rev, "verdict": "GREEN"}, f)
+        # a case adds the run and its stations (D82 #1686: cached parts)
+        extra = json.loads(os.environ.get("RELEASE_STUB_RECEIPT") or "{}")
+        json.dump(dict({"mode": "release", "rev": rev, "verdict": "GREEN"}, **extra), f)
     if not os.path.lexists(os.path.join(base, "latest")):
         os.symlink("run1", os.path.join(base, "latest"))
     print("GATE-SUMMARY release %s 3/3 9s GREEN" % rev[:7])
@@ -412,6 +414,164 @@ class ReleaseScript(unittest.TestCase):
         self.assertEqual(data["lane"], "build01")
         self.assertIn("lane=build01", out[out.index("RELEASE-REQUEST"):])
 
+    def last_train(self, w, lane="build02"):
+        """A private store under the world: the last train's merge gate on a commit
+        master carries ran on `lane`; newer passes that are no train beside it --
+        a strand gate on a branch commit (build05) and a release gate (build09)."""
+        from pipeline import store
+        db_path = self.tmp / "store" / "pipeline.db"
+        db_path.parent.mkdir(exist_ok=True)
+        w.env["MECLAW_PIPELINE_DB"] = str(db_path)
+        db = store.open(db_path)
+        self.addCleanup(store.close, db)
+        on_master = git(w.root, "rev-parse", "master~1")
+        side = git(w.root, "commit-tree", "-p", on_master, "-m", "side",
+                   git(w.root, "rev-parse", "master~1^{tree}"))
+        cut = git(w.root, "rev-parse", "master")
+        for n, (mode, rev, runner) in enumerate((("strand", on_master, lane),
+                                                  ("strand", side, "build05"),
+                                                  ("release", cut, "build09"))):
+            run = "run-%d" % n
+            at = "2026-11-27T0%d:00:00Z" % n
+            store.journal_add(db, at, None, run, "status", "pass_planned", None,
+                              {"run": run, "mode": mode, "repo": "meclaw", "rev": rev,
+                               "base": on_master, "stations": [], "reason": "t",
+                               "cache_known": 0, "dirty": False})
+            store.journal_add(db, at, None, run, "note", "run_dispatched", None,
+                              {"run": run, "runner": runner, "tree": "tree", "attempt": 1,
+                               "round": 1, "deadline_at": None, "ws": None})
+
+    def prepare_with_lanes(self, w, busy=()):
+        from pipeline import lane as lane_mod
+        lanes = [lane_mod.Lane(name=n, ssh="u@%s.invalid" % n, cls=c) for n, c in
+                 (("build02", "lane"), ("build01", "lane"), ("build05", "lane"),
+                  ("build09", "lane"), ("mm-os01", "egon"))]
+        fake = mock.Mock()
+        fake.load_lanes.return_value = lanes
+        fake.status.side_effect = lambda ln: (
+            "reachable  fs ext4 free 200G state %s" % ("busy" if ln.name in busy else "idle"))
+        width = {"build02": 12, "build01": 24, "build05": 16, "build09": 8, "mm-os01": 64}
+        fake.fingerprint.side_effect = lambda ln: {"vcpu": width[ln.name]}
+        args = ["prepare", VERSION, "--wave", WAVE, "--repo", str(w.root), "--config",
+                str(w.config), "--strand", STRAND]
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, w.env, clear=True), \
+                mock.patch.object(release, "lane_module", return_value=fake), \
+                contextlib.redirect_stdout(out):
+            rc = release.main(args)
+        return rc, out.getvalue()
+
+    def test_the_release_gate_prefers_the_lane_of_the_last_train(self):
+        # D82 release (#1686): the release gate goes where the last train gated
+        # (its cache hits lie there) while that lane is free; a strand gate on
+        # a branch commit and an older release gate are no train
+        w = World(self.tmp)
+        self.last_train(w)
+        rc, out = self.prepare_with_lanes(w)
+        self.assertEqual(rc, 0, out)
+        argv = self.gate_argv(w)
+        self.assertEqual(argv[argv.index("--host") + 1], "build02", argv)
+        self.assertIn("the lane of the last train", out)
+        data = release.State(w.root / "plans" / WDIR / f"release-{VERSION}.state").data()
+        self.assertEqual(data["lane"], "build02")
+
+    def test_a_busy_lane_of_the_last_train_gives_way_to_the_widest(self):
+        w = World(self.tmp)
+        self.last_train(w)
+        rc, out = self.prepare_with_lanes(w, busy=("build02",))
+        self.assertEqual(rc, 0, out)
+        argv = self.gate_argv(w)
+        self.assertEqual(argv[argv.index("--host") + 1], "build01", argv)
+        self.assertIn("build02", out)
+        self.assertIn("busy", out)
+
+    def test_the_lock_of_master_is_named_with_begin_and_end(self):
+        # D82 release (#1686): prepare and publish name the lock of master --
+        # the same state the train waits on (master's version has its released
+        # section, no tag yet): begin at the cut, end at publish's tag
+        w = World(self.tmp)
+        cut = git(w.root, "rev-parse", "master")
+        begin = git(w.root, "show", "-s", "--format=%cI", cut)
+        lock = release.master_lock(w.root)
+        self.assertEqual((lock["version"], lock["cut"], lock["begin"], lock["end"]),
+                         (VERSION, cut, begin, None))
+        rc, out = w.run("prepare")
+        self.assertEqual(rc, 0, out)
+        lines = [line for line in out.splitlines() if line.startswith("MASTER-LOCK ")]
+        self.assertEqual(lines, [f"MASTER-LOCK {VERSION} begin {begin} cut={cut[:12]} "
+                                 f"end open until publish tags v{VERSION}"], out)
+        self.assertLess(out.index("MASTER-LOCK "), out.index("RELEASE-REQUEST"))
+        rc, out = w.run("publish")
+        self.assertEqual(rc, 0, out)
+        lock = release.master_lock(w.root)
+        end = git(w.root, "for-each-ref", "--format=%(creatordate:iso-strict)",
+                  f"refs/tags/v{VERSION}")
+        self.assertEqual((lock["cut"], lock["begin"], lock["end"], lock["tag"]),
+                         (cut, begin, end, f"v{VERSION}"))
+        lines = [line for line in out.splitlines() if line.startswith("MASTER-LOCK ")]
+        self.assertEqual(lines, [f"MASTER-LOCK {VERSION} begin {begin} cut={cut[:12]} "
+                                 f"end {end} tag=v{VERSION}"], out)
+        self.assertTrue(out.strip().splitlines()[-1].startswith("RELEASE "), out)
+
+    def test_the_release_state_counts_cached_seconds(self):
+        # D82 release (#1686): the state is the stop watch -- every step's end
+        # line carries its seconds, and the gate's also its parts: those it ran
+        # and those the cache served, with the test seconds the cache saved
+        # (the source run's own test results, a cached source followed)
+        from pipeline import store
+        w = World(self.tmp)
+        db_path = self.tmp / "store" / "pipeline.db"
+        db_path.parent.mkdir()
+        w.env["MECLAW_PIPELINE_DB"] = str(db_path)
+        db = store.open(db_path)
+        self.addCleanup(store.close, db)
+        rows = [("run-old", "station_started", {"station": "tests"}),
+                ("run-old", "test_result", {"station": "tests", "part": "c::a", "verdict": "GREEN",
+                                            "secs": 20.0, "tests": {"total": 5}}),
+                ("run-src", "station_started", {"station": "tests"}),
+                ("run-src", "cache_hit", {"station": "tests", "part": "c::a", "key": "k0",
+                                          "from_run": "run-old"}),
+                ("run-src", "test_result", {"station": "tests", "part": "c::b", "verdict": "GREEN",
+                                            "secs": 12.5, "tests": {"total": 3}}),
+                ("run-src", "station_started", {"station": "doctests"}),
+                ("run-src", "test_result", {"station": "doctests", "part": "d1", "verdict": "GREEN",
+                                            "secs": 3.0, "tests": {"total": 1}}),
+                ("run-src", "test_result", {"station": "doctests", "part": "d2", "verdict": "GREEN",
+                                            "secs": 2.0, "tests": {"total": 1}}),
+                ("run-rel", "station_started", {"station": "tests"}),
+                ("run-rel", "cache_hit", {"station": "tests", "part": "c::a", "key": "k1",
+                                          "from_run": "run-src"}),
+                ("run-rel", "cache_hit", {"station": "tests", "part": "c::b", "key": "k2",
+                                          "from_run": "run-src"}),
+                ("run-rel", "test_result", {"station": "tests", "part": "c::c", "verdict": "GREEN",
+                                            "secs": 4.0, "tests": {"total": 2}}),
+                ("run-rel", "cache_hit", {"station": "doctests", "part": "", "key": "k3",
+                                          "from_run": "run-src"})]
+        for i, (run, event, data) in enumerate(rows):
+            store.journal_add(db, "2026-11-27T00:00:%02dZ" % i, None, run, "note", event, None,
+                              dict(data, run=run))
+        w.env["RELEASE_STUB_RECEIPT"] = json.dumps({"run": "run-rel", "stations": [
+            {"name": "clippy", "verdict": "GREEN", "parts": 0, "cache_from": None},
+            {"name": "tests", "verdict": "GREEN", "parts": 1, "cache_from": "run-src"},
+            {"name": "doctests", "verdict": "CACHED", "parts": 0, "cache_from": "run-src"}]})
+        rc, out = w.run("prepare")
+        self.assertEqual(rc, 0, out)
+        ends = [e for e in w.state() if e["event"] == "end"]
+        self.assertEqual([e["step"] for e in ends], list(release.PREPARE))
+        for e in ends:
+            self.assertIsInstance(e.get("secs"), (int, float), e)
+        gate = next(e for e in ends if e["step"] == "gate")["data"]
+        # ran: c::c; cached: c::a (through run-src to run-old, 20 s), c::b (12.5 s),
+        # the whole doctests station (d1 + d2, 5 s)
+        self.assertEqual((gate["parts"], gate["parts_cached"], gate["cached_secs"]),
+                         (1, 4, 37.5), gate)
+
+    def test_master_without_a_released_section_is_not_locked(self):
+        # 0.0.3 has no `## [0.0.3]` in CHANGELOG: the pin first took 0.0.1, whose
+        # old section the fixture's CHANGELOG carries -- a lock by the contract
+        w = World(self.tmp, version="0.0.3")
+        self.assertIsNone(release.master_lock(w.root))
+
     def test_prepare_refuses_a_master_without_the_cut(self):
         w = World(self.tmp, version="0.0.1")
         rc, out = w.run("prepare")
@@ -601,6 +761,23 @@ class ReleaseScript(unittest.TestCase):
         self.assertEqual((last["step"], last["event"], last["verdict"]), ("website-check", "end", "RED"), out)
         self.assertIn("gone.txt", last["reason"])
         self.assertNotIn("Traceback", out)
+
+
+class ReleaseAudit(unittest.TestCase):
+    def test_the_release_audit_exports_the_gated_commit(self):
+        # D82 release (#1686): the release gate's export audit names the commit
+        # of the release tree (HEAD of the gated worktree), never make_export's
+        # default `master`: a master moved during the gate exported another tree
+        import gate_plan as gp
+        for mode, dry in (("release", False), ("integration", True)):
+            audit = [s for s in gp.plan(["docs/x.md"], mode, repo=None) if s.name == "export-audit"]
+            self.assertEqual(len(audit), 1, mode)
+            argv = audit[0].cmds[0]
+            self.assertIn("--rev", argv, mode)
+            self.assertEqual(argv[argv.index("--rev") + 1], "HEAD", mode)
+            self.assertNotIn("master", argv, mode)
+            self.assertEqual("--skip-cargo" in argv, dry, mode)
+            self.assertIn("{receipt}", argv, mode)
 
 
 # The website before the hand step of every release up to 0.89.6 (GH #1592,

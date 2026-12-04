@@ -526,6 +526,21 @@
           }
         },
         {
+          "from": "./dream-glue",
+          "to": "./store",
+          "condition": "has(hop.route) && hop.route == 'dbackfill'",
+          "modifier": {
+            "set_context": {
+              "store_origin": "'dream'",
+              "mem_phase": "hop.phase",
+              "dream_run": "hop.dream_run",
+              "dream_to": "hop.dream_to",
+              "dream_from": "hop.dream_from"
+            },
+            "restore_ttl": true
+          }
+        },
+        {
           "from": "./store",
           "to": "./dream-glue",
           "condition": "context.store_origin == 'dream'",
@@ -538,7 +553,10 @@
         {
           "from": "./dream-glue",
           "to": "./dreamer",
-          "condition": "has(hop.route) && hop.route == 'dream'"
+          "condition": "has(hop.route) && hop.route == 'dream'",
+          "modifier": {
+            "restore_ttl": true
+          }
         },
         {
           "from": "./dreamer",

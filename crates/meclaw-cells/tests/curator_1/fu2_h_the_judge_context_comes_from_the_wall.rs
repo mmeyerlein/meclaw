@@ -1054,14 +1054,17 @@ fn chain_args(m: &Value) -> Value {
 }
 
 /// The affinity store the brief reads: no entity row, a known trust, nothing
-/// disclosed, and two accepted clarify proposals about `member:e` -- one made
-/// in this round, one in front of another agent (no subset: never usable).
+/// disclosed, and two valid `clarification` entries about `member:e` (GH
+/// #1553: a clarification is an entry, no longer an accepted proposal) -- one
+/// made in this round, one in front of another agent (no subset: never usable).
 fn chain_store(op: &Value) -> Value {
-    let proposal = |q: &str, a: &str, origin: &str, at: &str| {
-        json!({"id": format!("clarify:{q}"), "entity_ref": "member:e",
-               "field_path": "mx.hints.clarify", "status": "accepted",
-               "origin_round": origin, "recorded_at": at,
-               "value": json!({"question": q, "answer": a, "class": "simple",
+    let clarification = |q: &str, a: &str, origin: &str, at: &str| {
+        json!({"id": format!("en-{q}"), "entity_ref": "member:e",
+               "class": "clarification", "status": "valid", "origin": "said",
+               "audience_set": origin, "recorded_at": at,
+               "release": "companion", "purpose": "[]", "supersedes": "",
+               "superseded_by": "", "valid_from": "", "valid_until": "", "expires_at": "",
+               "value": json!({"text": q, "question": q, "answer": a, "class": "simple",
                                "session_id": "s1", "asked_turn": "t1",
                                "answered_turn": "t2"}).to_string()})
     };
@@ -1071,14 +1074,14 @@ fn chain_store(op: &Value) -> Value {
     ) {
         ("select", "entities") | ("select", "disclosure") => json!([]),
         ("select", "trust") => json!([{"level": "known", "decided_at": "2026-10-01T00:00:00Z"}]),
-        ("select", "proposals") => json!([
-            proposal(
+        ("select", "entries") => json!([
+            clarification(
                 "Its concerts or its website?",
                 "its concerts",
                 CHAIN_ROUND,
                 "2026-10-29T10:00:00Z"
             ),
-            proposal(
+            clarification(
                 "Which choir?",
                 "the senior choir",
                 "[\"agent:beta\",\"member:e\"]",

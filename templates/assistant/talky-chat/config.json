@@ -1,7 +1,7 @@
 {
   "cell": {
     "type": "ref",
-    "template": "talky@9.0.3"
+    "template": "talky@10.0.0"
   },
   "override_params": {
     "brain": {

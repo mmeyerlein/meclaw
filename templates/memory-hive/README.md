@@ -1,4 +1,4 @@
-# `memory-hive@4.0.0`
+# `memory-hive@4.1.0`
 
 A **member's** memory as a hive of existing cell types — no new cell type, no Rust. Seventeen cells:
 `store` (all durable data), `writer`, `recall`, `extract-glue`, `close-glue`, `closer`,
@@ -398,7 +398,7 @@ ruling F3. Both halves use the same owning scope, so the store still has exactly
 | `tool_result` | out → your caller | condition `hop.route == 'tool_result'` on an edge FROM `./memory`. One tool_result turn under the original `hop.tool_call_id`, ready to re-enter the round that made the call. A REFUSAL leaves here too and not on `reject`: `hop.error_code` carries the recall cell's own `reject_reason` verbatim (`missing_audience`, `missing_channel`, `half_open_window`, `store_refused`) plus this hive's own two (`malformed_tool_call`, `memory_not_configured`). A call that is not answered stalls the asking round until its idle window runs out, which is why every case answers |
 | `tool_schemas` | out → your caller | condition `hop.route == 'tool_schemas'` on an edge FROM `./memory`. One `{name, description, parameters}` for `memory_recall`, provider-neutral, plus in `unknown[]` the asked names this hive does not serve and in `sidecar[]` the section this hive asks for in return: one `{section, required, schema, instruction}` with `section: "memory"` and `required: true` ([#606](https://github.com/mmeyerlein/meclaw/issues/606)). All three slots are `required: true` in the emitted body — `schemas` carries `contract.version` `1.1.0` for the new one — and `sidecar[]` is filled on EVERY answer of the cell, the `tools_missing` one included, because a section is not a response to a name. A lane of its own and NOT `tool_result`: a result belongs to a call somebody made, this belongs to a start-up question |
 | `recurring` | out → any app that subscribes | condition `hop.route == 'recurring'` on an edge FROM `./memory`. Once per dream run, one message per audience set: `{candidates: [{topic, query, tool, triggers, rrule, tz, lead_min, ttl_min, evidence}], audience_set}` — the member's routines as prewarm candidates ([#1249](https://github.com/mmeyerlein/meclaw/issues/1249), see [Recurring questions become prewarm candidates](#recurring-questions-become-prewarm-candidates-1249)). Every candidate carries a `ttl_min` and a tool. Nobody answers it, and it is no required drain |
-| `reject` | out → your drain | condition `hop.route == 'reject'` on an edge FROM `./memory`. **Drain it.** `hop.reject_reason` names the case: `missing_audience` and `missing_channel` for a turn, block or question whose provenance was incomplete (#244), `inline_invalid` for a block that did not survive validation, `ambiguous_speaker` (since 3.5.0, [#849](https://github.com/mmeyerlein/meclaw/issues/849)) for facts that name no source while the turns they may answer name more than one -- they are not filed inline and the close pass speaks for the turn, and `unknown_source` for facts that name a source who is not behind a turn they can be bound to (the receipt shows a dropped source only in reference form and counts any other value, since the name is the model's text); both may leave next to what the same block did file. `quote_missing` ([#1079](https://github.com/mmeyerlein/meclaw/issues/1079)) is for facts without a `quote` while `require_quote` is on: one receipt per block, counting and never echoing, beside what the block did file. `verify_failed` ([#1225](https://github.com/mmeyerlein/meclaw/issues/1225)) is for facts the curator's word-for-word check refused and kept (`sidecar_verify` with `"mode": "mark"`, the item carries `failed`): such a fact is filed under no source -- a quote of the advice labelled `person` would otherwise become the person's -- and the receipt counts them, never echoing. `stance_unknown`, `via_without_reported`, `answers_not_inline` and `answers_not_self` ([#1421](https://github.com/mmeyerlein/meclaw/issues/1421)) are the receipts of the three stance columns, counting and never echoing, beside what the block did file (section *How firmly the source said it* below). The transfer lane adds exactly two of its own since [#261](https://github.com/mmeyerlein/meclaw/issues/261) — `export_write_failed` (the store would not write its seed set: no marker, so the directory is not a document) and `import_failed` — and carries the substrate's own code beside them on `hop.store_error` (`transfer_seed_malformed`, `transfer_io_error`, `transfer_path_out_of_bounds`, `import_schema_drift`, …) with `hop.store_operation` naming the operation, for the reason this hive states everywhere else: that code list is OPEN, and a reason enum that had to grow with it would turn the next new code into a failed emit. Beyond those, two older things arrive here and the body says which: an inline block the hive could not bind, and a HALF window (exactly one of `recall_window_from`/`_to` non-empty), which is a caller bug and leaves at request entry before the leg fan. Undrained, a refused block is an unrouted dead end — nobody ever learns the memory was not written — and a refused question leaves the caller waiting for a bundle that never comes. A colony that ran the inline lane for weeks with only the recall half drained is where that lesson comes from. **Since 2.3.1 the same lane also carries what this hive's own STORE would not do** (`hop.reject_reason == 'store_refused'`, `hop.store_error` = the store's `error_code`, `hop.store_operation` = the op it refused): a read or a write that came back refused stops its lane there instead of being read as zero rows. The nightly consolidation reports here too -- it has no caller of its own, and the alternative was reporting nowhere. `op_not_accepted` ([#1229](https://github.com/mmeyerlein/meclaw/issues/1229)) is the writer refusing a `clock_op` that is not a `trigger` of the night: the lane ends at `./writer`, and an `add`, `modify` or `remove` from outside never reaches the clock (section *The night* below). See [When the store says no](#when-the-store-says-no-gh-343-since-231) |
+| `reject` | out → your drain | condition `hop.route == 'reject'` on an edge FROM `./memory`. **Drain it.** `hop.reject_reason` names the case: `missing_audience` and `missing_channel` for a turn, block or question whose provenance was incomplete (#244), `inline_invalid` for a block that did not survive validation (since [#1724](https://github.com/mmeyerlein/meclaw/issues/1724) its text names each dropped item by its place in the block and its reason), `inline_partial` ([#1724](https://github.com/mmeyerlein/meclaw/issues/1724)) for the items `extract-glue` dropped from a block that filed others -- one receipt per block, place and reason per item, never echoing, beside what the block did file; `subject_missing` ([#1728](https://github.com/mmeyerlein/meclaw/issues/1728)) for facts whose subject was filled in with the member but whose turn your person did not speak (a peer's or the agent's) -- counted, beside what the block did file; `ambiguous_speaker` (since 3.5.0, [#849](https://github.com/mmeyerlein/meclaw/issues/849)) for facts that name no source while the turns they may answer name more than one -- they are not filed inline and the close pass speaks for the turn, and `unknown_source` for facts that name a source who is not behind a turn they can be bound to (the receipt shows a dropped source only in reference form and counts any other value, since the name is the model's text); both may leave next to what the same block did file. `quote_missing` ([#1079](https://github.com/mmeyerlein/meclaw/issues/1079)) is for facts without a `quote` while `require_quote` is on: one receipt per block, counting and never echoing, beside what the block did file. `verify_failed` ([#1225](https://github.com/mmeyerlein/meclaw/issues/1225)) is for facts the curator's word-for-word check refused and kept (`sidecar_verify` with `"mode": "mark"`, the item carries `failed`): such a fact is filed under no source -- a quote of the advice labelled `person` would otherwise become the person's -- and the receipt counts them, never echoing. `stance_unknown`, `via_without_reported`, `answers_not_inline` and `answers_not_self` ([#1421](https://github.com/mmeyerlein/meclaw/issues/1421)) are the receipts of the three stance columns, counting and never echoing, beside what the block did file (section *How firmly the source said it* below). The transfer lane adds exactly two of its own since [#261](https://github.com/mmeyerlein/meclaw/issues/261) — `export_write_failed` (the store would not write its seed set: no marker, so the directory is not a document) and `import_failed` — and carries the substrate's own code beside them on `hop.store_error` (`transfer_seed_malformed`, `transfer_io_error`, `transfer_path_out_of_bounds`, `import_schema_drift`, …) with `hop.store_operation` naming the operation, for the reason this hive states everywhere else: that code list is OPEN, and a reason enum that had to grow with it would turn the next new code into a failed emit. Beyond those, two older things arrive here and the body says which: an inline block the hive could not bind, and a HALF window (exactly one of `recall_window_from`/`_to` non-empty), which is a caller bug and leaves at request entry before the leg fan. Undrained, a refused block is an unrouted dead end — nobody ever learns the memory was not written — and a refused question leaves the caller waiting for a bundle that never comes. A colony that ran the inline lane for weeks with only the recall half drained is where that lesson comes from. **Since 2.3.1 the same lane also carries what this hive's own STORE would not do** (`hop.reject_reason == 'store_refused'`, `hop.store_error` = the store's `error_code`, `hop.store_operation` = the op it refused): a read or a write that came back refused stops its lane there instead of being read as zero rows. The nightly consolidation reports here too -- it has no caller of its own, and the alternative was reporting nowhere. `op_not_accepted` ([#1229](https://github.com/mmeyerlein/meclaw/issues/1229)) is the writer refusing a `clock_op` that is not a `trigger` of the night: the lane ends at `./writer`, and an `add`, `modify` or `remove` from outside never reaches the clock (section *The night* below). See [When the store says no](#when-the-store-says-no-gh-343-since-231) |
 
 **The drain is enforced, and it is enforced in lanes** ([#237](https://github.com/mmeyerlein/meclaw/issues/237)).
 `params.required_drains` used to pair a PORT with the route it must drain, and it fired when
@@ -1134,6 +1134,51 @@ reader takes the class off the sidecar item itself: since [#1479](https://github
 is told to keep on the `fact` mark and knows no class by name. The rules grew from 2,341 to 2,598 characters, under a bound
 of 2,600.
 
+### Who a fact is about: `subject` ([#1724](https://github.com/mmeyerlein/meclaw/issues/1724))
+
+`subject` is required on every fact, yet the rules never named it and the collector rendered it
+out of a schema property without a description, so the example every turn copies showed
+`"subject":""`. A model copied the form: Haiku left the subject out of five facts in five, and
+`extract-glue` refused each one (`inline_invalid`). The rules now say it in one line -- who or
+what the fact is about, by name, on every fact, never empty -- with one example, and the schema
+gives `subject` the description `<who or what this fact is about, by name>`, which the example
+shows in its place. No model call is added and the ingress is unchanged. The rules grew from
+2,598 to 2,724 characters, under a bound of 2,730.
+
+A second measurement on Haiku found the subject on three facts in five and a name on two: one
+fact read `"Person"`, and the two about the person themselves (their pills, their grandson) had
+none. The rules now show that case -- a fact about your person carries the name the window gives
+them -- and say in one line that a subject is never generic, never `"Person"`, `"user"` or
+another role word (2,869 characters, under a bound of 2,875). The ingress no longer refuses the
+second kind: a fact whose `source` is `person` and whose `subject` is missing, empty or only
+blank takes the member who speaks, when the round names exactly one `member:` -- the same
+reading recall makes of a turn without its speaker -- and the fact row says so in the new column
+`facts.subject_origin` (`speaker_default`; empty on every other row). Since
+[#1728](https://github.com/mmeyerlein/meclaw/issues/1728) a fact that names no `source` at all
+(missing or empty) may be your person's too and is filled in the same way, and a close-pass
+block fills in the one `member:` of the group audience it carries itself (`audience_set` of the
+block), never of the round that asked for the close (#933). Such a fact hangs on the turn its
+block answered, which no name is checked against, so the apply phase keeps the member only where
+that turn is your person's own: on a peer's turn (the episode's source) or the agent's (its
+sender) the fact is dropped and receipted as `subject_missing` on `reject`, with a journal line.
+In a round or group of several members, in a close-pass block without a group audience and on a
+fact that names a peer or an agent nothing is filled in, and the fact is dropped with
+`subject_missing` on the receipts below. Any value that is not empty stays as the model wrote it, a name the hive has
+never seen included; a generic word is not recognised in code -- the rule line is the only place
+that speaks about it.
+
+A block that keeps some of its items no longer loses the others in silence. Every item
+`extract-glue` drops is named with its place and the field that failed -- `subject_missing`,
+`predicate_missing`, `claim_missing`, `fact_kind_invalid`, `source_not_text`, `stance_unknown`,
+`not_an_object`, `entity_invalid`, `edge_invalid` -- in one journal line each
+(`extract-glue: inline item dropped: facts[1] claim_missing`). When other items were filed, the
+block leaves a receipt on `reject` beside them, `reject_reason: inline_partial`, not terminal like
+`quote_missing`: `inline payload: dropped 1 item(s), filed the rest -- facts[1] claim_missing`. A
+block that kept nothing is refused as before (`inline_invalid`), and its text now names the same
+places and reasons. Neither ever echoes the model's words. The `reject` lane already carried
+non-terminal receipts and no consumer branches on the reason, so a new reason value changes
+nothing for a drain.
+
 ### Both voices at the close: `counter`, a stance `sharpen`, the correction ([#1423](https://github.com/mmeyerlein/meclaw/issues/1423))
 
 The per-turn block files how firmly the person said something; the close pass also keeps what the
@@ -1603,7 +1648,7 @@ the substrate answers a `transfer` body slot for every cell that has a `cell.db`
 type and before `handle()` runs ([#253](https://github.com/mmeyerlein/meclaw/issues/253), and
 since [#555](https://github.com/mmeyerlein/meclaw/issues/555) it writes and reads DIRECTORIES).
 
-`memory-hive@4.0.0` therefore carries a **walk** and nothing else. Two messages, one each way:
+`memory-hive@4.1.0` therefore carries a **walk** and nothing else. Two messages, one each way:
 
 ```json
 {"operation": "export", "to": "<dir>/memory-hive", "tables": [ …the sixteen… ]}
@@ -2009,7 +2054,7 @@ nothing, and two members of one colony shared one memory configuration. Now a mu
 member's recall and leaves the other alone:
 
 ```json
-{"add_nodes": [{"name": "alex", "template": "member@2.12.0",
+{"add_nodes": [{"name": "alex", "template": "member@3.0.0",
                 "override_params": {"memory-hive/recall": {"tier1_topk": 40,
                                                            "sem_max_distance": 0.35}}}]}
 ```
@@ -2925,6 +2970,25 @@ Three properties keep the number honest:
   where GH #9 put them.
 
 Pinned by `crates/meclaw-cells/tests/misc_1/f3_run_books.rs` (free) and the scenario `C5`.
+
+**The backfill enters the store through a door of its own (GH #1727).** It leaves with the closing bundle,
+at the far end of the night's one trace, and is up to nine store round trips (the queue, the owners, the
+texts of each owner kind, the send) before `./embed` takes the batch. A night with a judge round reached
+that bundle with 12 of its 63 routing decisions left, and the store's last answer died as `ttl_expired`:
+the queued rows waited for a night that never had the budget. So the backfill's first op travels on
+`dbackfill` instead of `dstore`, and that lane's `./dream-glue -> ./store` edge restores the budget
+(`modifier.restore_ttl`, a door of the seam table in `docs/meclaw-overview.md` § Edge model). The
+restored budget cannot loop: each phase of the backfill answers with the next one on `dstore`, the last
+leaves for `./embed`, none of them sends `dbackfill` again, and nothing on the way back from the store or
+the embedder restores; only the next night, a new strike of the clock, opens the door again. Pinned by
+`crates/meclaw-cells/tests/memory/gh1727_a_dream_pass_reaches_the_store.rs` and the seam row in
+`gh929_every_restoring_edge_sits_on_a_seam`.
+
+**The night's model call is a door too (GH #1727, review M4).** `./dream-glue -> ./dreamer` (`dream`)
+restores the budget: the night of the finding spent 51 of its 63 routing decisions from the strike to its
+closing bundle, over the seam table's cap of 47, and the store round trips behind the verdict are the
+longest stretch of it. The scope read sends the call once a night, nothing behind the verdict sends it
+again, and the dreamer's answer goes back without restoring, so only the next strike opens the door again.
 
 **And the same closing phase sweeps the lane scratch (GH #375).** Its op list is five entries
 long: the supersession the arithmetic already emitted, the belief upserts, the embedding

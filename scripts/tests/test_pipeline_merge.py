@@ -127,6 +127,8 @@ class Fixture:
             "MECLAW_SATELLITE_REPOS": "", "MECLAW_MERGE_GATE_CMD": "",
             # GH #1167 (f): the owner every commit of `master..tip` must carry
             "MECLAW_OWNER": "test <test@example.invalid>",
+            # D82 zug: no request of a test starts a real train in the background
+            "MECLAW_TRAIN_SELF_START": "0",
         })
         self._env.start()
         os.makedirs(self.root)
@@ -513,6 +515,19 @@ class LeaseTest(MergeCase):
         # The next release offers nothing to the abandoned row.
         self.assertTrue(merge.release_tree(f.db, "meclaw", "S1"))
         self.assertIsNone(f.lease())
+
+    def test_dequeue_asks_for_the_train_inside_its_transaction(self):
+        # D82 close review (Minor): `train_rides` was read before `store.tx` --
+        # a train starting in between lost a riding row to `withdrawn`
+        f = self.f
+        merge._new_merge(f.db, "meclaw", "S9", f.head(), "queued", "2026-01-01T00:00:00Z")
+        seen = []
+        real = merge.train_rides
+        with mock.patch.object(merge, "train_rides",
+                               side_effect=lambda db, repo: seen.append(db.in_transaction)
+                               or real(db, repo)):
+            self.assertEqual(merge.dequeue(f.db, "meclaw", "S9"), 1)
+        self.assertEqual([True], seen)
 
     def test_dequeue_drops_the_row_and_passes_the_offer_on(self):
         f = self.f
@@ -2476,14 +2491,17 @@ class UnreleasedConflictTest(MergeCase):
         self.assertEqual(read(f.root, "CHANGELOG.md"),
                          changelog("- p\n- master note\n- strand note\n\n### Added\n\n- a\n\n"))
 
-    # any conflict of a batch is still refused (OR-V2.v2-r3-unreleased.1)
-    def test_batch_with_an_unreleased_conflict_is_refused(self):
+    # a conflict of a batch beside CHANGELOG.md is still refused, the union
+    # resolves nothing halfway (OR-V2.v2-r3-unreleased.1; D82 #1684: the union of
+    # [Unreleased] itself holds for a batch, `test_the_union_holds_for_many_members`)
+    def test_batch_with_an_unreleased_conflict_and_another_is_refused(self):
         f = self.f
-        f.master_commit({"CHANGELOG.md": changelog("### Fixed\n\n- old\n\n")}, "base")
+        f.master_commit({"CHANGELOG.md": changelog("### Fixed\n\n- old\n\n"),
+                         "misc/other.txt": "other\n"}, "base")
         f.strand("S1", 101, {"CHANGELOG.md": changelog("### Fixed\n\n- old\n- strand fix\n\n")})
-        f.strand("S2", 102, {"templates/b/bar.txt": "bar\n"})
+        f.strand("S2", 102, {"templates/b/bar.txt": "bar\n", "misc/other.txt": "other, S2\n"})
         master = changelog("### Fixed\n\n- old\n- master fix\n\n")
-        head = f.master_commit({"CHANGELOG.md": master})
+        head = f.master_commit({"CHANGELOG.md": master, "misc/other.txt": "other, master\n"})
         rc, _, err = f.merge(["S1", "S2"])
         self.assertEqual(rc, merge.REFUSE_EXIT, err)
         self.assertNotIn("merge: resolved", err)
@@ -2497,14 +2515,19 @@ class UnreleasedConflictTest(MergeCase):
 
     # Stapel-m1: the resolver's refusals stay refusals, never a crash that
     # leaves the merge row `queued` (`heads`/`pre` None, a side without the file)
-    def test_a_release_cut_on_master_is_refused_by_the_resolver(self):
+    def test_a_release_cut_on_master_is_followed_by_the_resolver(self):
         # H1: master moves the body to `## [0.65.0]`, the strand appends to `### Added`
-        master = ("# Changelog\n\n## [Unreleased]\n\n## [0.65.0] - 2026-10-17\n\n### Added\n\n"
-                  "- a\n- master feature\n\n## [0.64.3] - 2026-10-16\n\n### Fixed\n\n- Released.\n")
-        head = self.conflict(changelog("### Added\n\n- a\n\n"), master,
-                             changelog("### Added\n\n- a\n- strand feature\n\n"))
-        self.assert_refused(head, master)
-        self.assertEqual([e["reason"] for e in self.f.events("merge_refused")], ["merge_conflict"])
+        # -- D82 #1684 (OR-W3-29): no longer refused, the entry follows into the new
+        # [Unreleased], `[0.65.0]` stays as master has it
+        cut = ("# Changelog\n\n## [Unreleased]\n\n%s## [0.65.0] - 2026-10-17\n\n### Added\n\n"
+               "- a\n- master feature\n\n## [0.64.3] - 2026-10-16\n\n### Fixed\n\n- Released.\n")
+        self.conflict(changelog("### Added\n\n- a\n\n"), cut % "",
+                      changelog("### Added\n\n- a\n- strand feature\n\n"))
+        rc, _, err = self.f.merge(["S1"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(read(self.f.root, "CHANGELOG.md"),
+                         cut % "### Added\n\n- strand feature\n\n")
+        self.assertEqual(self.f.events("merge_refused"), [])
 
     def test_a_changed_preamble_line_is_refused_by_the_resolver(self):
         # P1: the strand rewords a line above the first `### ` heading
@@ -2812,6 +2835,108 @@ class ReleasedSectionTest(MergeCase):
 def _unreleased_of(text):
     """The `[Unreleased]` body of a `changelog(...)` text."""
     return text.split("## [Unreleased]\n\n", 1)[1].split("## [0.64.3]", 1)[0]
+
+
+# OR-W3-29 (W3, merge pydeps 00:05): the strand added its entry under
+# [Unreleased], master cut 0.90.3 meanwhile -- merge_conflict, every waiting
+# strand pulled master by hand and gated again. The state of that merge, small.
+CUT_VOICE = ("- **voice: every greeted call starts as a new conversation "
+             "([#1654](https://github.com/mmeyerlein/meclaw/issues/1654)).** The fold is gone.\n")
+CUT_PYDEPS = ("- **Python packages for code cells: one locked set, laid by one script "
+              "([#1666](https://github.com/mmeyerlein/meclaw/issues/1666)).**\n")
+CUT_HEAD = "# Changelog\n\n## [Unreleased]\n\n"
+CUT_REST = "### Fixed\n\n" + CUT_VOICE + "\n## [0.90.2] \u2014 2026-11-25\n\n### Fixed\n\n- Released.\n"
+CUT_RELEASE = ("## [0.90.3] \u2014 2026-11-26\n\n0.90.3 starts every greeted call as a new "
+               "conversation.\n\n")
+CUT_BASE = CUT_HEAD + CUT_REST
+
+
+def cut_master(unreleased=""):
+    """master of OR-W3-29: the base cut to 0.90.3, `unreleased` its new body."""
+    return CUT_HEAD + unreleased + CUT_RELEASE + CUT_REST
+
+
+def cut_strand(added, fixed=""):
+    """A strand from before the cut: `added` opens `### Added` at the top of the
+    body (pydeps), `fixed` follows the voice line."""
+    return (CUT_HEAD + ("### Added\n\n" + added + "\n" if added else "")
+            + CUT_REST.replace(CUT_VOICE, CUT_VOICE + fixed, 1))
+
+
+class ChangelogUnionTest(MergeCase):
+    """D82 changelog (#1684): the union of CHANGELOG.md holds for any number of
+    members, and across a release cut master made since a member's base the
+    member's entries follow into the new `[Unreleased]`; the released section
+    stays as master has it, a changed released line is refused by name."""
+
+    def test_entries_follow_unreleased_across_a_foreign_cut(self):
+        f = self.f
+        f.master_commit({"CHANGELOG.md": CUT_BASE}, "base")
+        f.strand("S1", 101, {"CHANGELOG.md": cut_strand(CUT_PYDEPS)})
+        f.master_commit({"CHANGELOG.md": cut_master()}, "release cut")
+        rc, _, err = f.merge(["S1"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(f.state_of("S1"), "merged")
+        self.assertEqual(read(f.root, "CHANGELOG.md"),
+                         cut_master("### Added\n\n" + CUT_PYDEPS + "\n"))
+        self.assertIn("merge: resolved CHANGELOG.md [Unreleased]: master cut [0.90.3], "
+                      "strand +1 entries follow into the new [Unreleased]\n", err)
+
+    def test_a_released_section_stays_as_master_has_it(self):
+        # master writes its own line under the new [Unreleased]; the strand adds
+        # to `### Fixed`, which master has released: it joins a `### Fixed` of
+        # [Unreleased], and [0.90.3] reads byte for byte as on master
+        f = self.f
+        f.master_commit({"CHANGELOG.md": CUT_BASE}, "base")
+        f.strand("S1", 101, {"CHANGELOG.md": cut_strand(CUT_PYDEPS, "- strand fix\n")})
+        kit = "### Development\n\n- kit line\n\n"
+        master = cut_master(kit)
+        f.master_commit({"CHANGELOG.md": master}, "release cut")
+        rc, _, err = f.merge(["S1"])
+        self.assertEqual(rc, 0, err)
+        text = read(f.root, "CHANGELOG.md")
+        self.assertEqual(text, cut_master(kit + "### Added\n\n" + CUT_PYDEPS
+                                          + "\n### Fixed\n\n- strand fix\n\n"))
+        self.assertEqual(merge._released(text), merge._released(master))
+
+    def test_a_changed_released_line_is_refused_by_name(self):
+        f = self.f
+        f.master_commit({"CHANGELOG.md": CUT_BASE}, "base")
+        f.strand("S1", 101, {"CHANGELOG.md": cut_strand(CUT_PYDEPS).replace(
+            "The fold is gone.", "The fold is gone for good.")})
+        master = cut_master()
+        head = f.master_commit({"CHANGELOG.md": master}, "release cut")
+        rc, _, err = f.merge(["S1"])
+        self.assertEqual(rc, merge.REFUSE_EXIT, err)
+        self.assertIn("released_changed", err)
+        self.assertIn("[0.90.3]", err)
+        self.assertIn(CUT_VOICE.strip(), err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(f.head(), head)
+        self.assertEqual(read(f.root, "CHANGELOG.md"), master)
+        self.assertEqual(git(f.root, "status", "--porcelain"), "")
+        self.assertEqual([e["reason"] for e in f.events("merge_refused")], ["released_changed"])
+
+    def test_the_union_holds_for_many_members(self):
+        # W2 batch_conflict and OR-W3-29 together: three waiting strands from
+        # before the cut land in one candidate, no strand pulls master
+        f = self.f
+        f.master_commit({"CHANGELOG.md": CUT_BASE}, "base")
+        s1 = f.strand("S1", 101, {"CHANGELOG.md": cut_strand(CUT_PYDEPS)})
+        s2 = f.strand("S2", 102, {"CHANGELOG.md": cut_strand("", "- s2 fix\n"),
+                                  "misc/bar.txt": "bar\n"})
+        s3 = f.strand("S3", 103, {"CHANGELOG.md": cut_strand("- s3 feature\n"),
+                                  "misc/baz.txt": "baz\n"})
+        base = f.master_commit({"CHANGELOG.md": cut_master()}, "release cut")
+        rc, _, err = f.merge(["S1", "S2", "S3"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([f.state_of(s) for s in ("S1", "S2", "S3")], ["merged"] * 3)
+        self.assertEqual(f.parents(), [base, s1["tip"], s2["tip"], s3["tip"]])
+        self.assertEqual(read(f.root, "CHANGELOG.md"), cut_master(
+            "### Added\n\n" + CUT_PYDEPS + "- s3 feature\n\n### Fixed\n\n- s2 fix\n\n"))
+        self.assertEqual(read(f.root, "misc/bar.txt"), "bar\n")
+        self.assertEqual(read(f.root, "misc/baz.txt"), "baz\n")
+        self.assertEqual(git(f.root, "status", "--porcelain"), "")
 
 
 class FastForwardTest(MergeCase):
@@ -3491,6 +3616,14 @@ class GoldenLaneTest(MergeCase):
         # v2-r3-lease (fail-closed) the generator's lease would stay.
         self.addCleanup(setattr, schedule, "_lane_tree_probe", schedule._lane_tree_probe)
         schedule._lane_tree_probe = lambda ln: []
+        # `schedule.lease_take_waiting` (d82 lease, OR-W3-150) is not on this
+        # branch: a stand-in with its signature that takes once -- a free lane
+        # is a lane at once; the waiting round itself is the test's below.
+        self.waiting = mock.MagicMock(
+            side_effect=lambda db, holder, **kw: schedule.lease_take(db, holder, **kw))
+        patch = mock.patch.object(schedule, "lease_take_waiting", self.waiting, create=True)
+        patch.start()
+        self.addCleanup(patch.stop)
         golden_fixture(self)
         write(f.tmp, "lanes", "lane-a test@lane-a.invalid\nlane-b test@lane-b.invalid\n")
         res = schedule.lease_init(f.db, lanes=["lane-a", "lane-b"],
@@ -3553,21 +3686,37 @@ class GoldenLaneTest(MergeCase):
         self.assertEqual([c["lane"] for c in self.lanes_seen()], ["lane-a"])
         self.assertEqual(self.pool(), ([(self.HOLDER, "lane-a")], []))
 
-    def test_no_free_lane_refuses_the_merge_and_takes_no_queue_place(self):
+    def test_no_free_lane_makes_the_generator_wait_for_its_place(self):
+        # W3 kit find OR-W3-150 (d82 lease): with `queue=False` a full pool
+        # refused the merge (golden_failed), although the merge gate right
+        # behind it waits for its admission. The generator now waits for its
+        # place (`schedule.lease_take_waiting`, class merge) and runs on the
+        # lane that comes free.
         f = self.f
-        base = f.head()
         self.a_strand(in_branch=True)
         for other, ln in (("welle-test/X", "lane-a"), ("welle-test/Y", "lane-b")):
             res = self.schedule.lease_take(f.db, other, lane=ln, pid=os.getpid())
             self.assertEqual(res.code, 0, res.err)
+        rounds = []
+
+        def wait_for_a_lane(db, holder, **kw):
+            res = self.schedule.lease_take(db, holder, **kw)
+            rounds.append(res.code)
+            if res.code == 3:
+                # the wait: lane-b comes free, the next round takes it
+                self.assertEqual(self.schedule.lease_release(db, "welle-test/Y").code, 0)
+                res = self.schedule.lease_take(db, holder, **kw)
+                rounds.append(res.code)
+            return res
+
+        self.waiting.side_effect = wait_for_a_lane
         rc, _, err = self.merge_with(["S1"])
-        self.assertEqual(rc, merge.REFUSE_EXIT, err)
-        self.assertIn("golden_failed", err)
-        self.assertEqual(self.lanes_seen(), [])
-        self.assertEqual(f.head(), base)
-        self.assertEqual(f.gate_calls(), [])
-        self.assertEqual(self.pool(), ([("welle-test/X", "lane-a"), ("welle-test/Y", "lane-b")],
-                                       []))
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("golden_failed", err)
+        self.waiting.assert_called_once_with(f.db, self.HOLDER, lane=None, pid=os.getpid())
+        self.assertEqual(rounds, [3, 0])
+        self.assertEqual([c["lane"] for c in self.lanes_seen()], ["lane-b"])
+        self.assertEqual(self.pool(), ([("welle-test/X", "lane-a")], []))
 
     def admit_gate(self):
         """The merge gate as the engine admits it (ADMIT_GATE), its log."""
@@ -4486,6 +4635,529 @@ class InheritedRepositoryTest(MergeCase):
         self._assert_landed_in_master(res, s, base)
 
 
+class MergeTrainQueueTest(MergeCase):
+    """D82 zug (#1684), Auftrag 1: `merge <S>` files a request and returns; the
+    queue lives in the store (it outlasts the session that filed it) and
+    `merge --queue` shows it with the state of each request. A member whose
+    form fails stands in the queue with its reason."""
+
+    def _cli(self, argv):
+        parser = argparse.ArgumentParser()
+        merge.register(parser.add_subparsers())
+        args = parser.parse_args(["merge"] + argv + ["--wave", WAVE,
+                                                     "--db", os.path.join(self.f.tmp, "p.db")])
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", new=out), mock.patch("sys.stderr", new=err), \
+                mock.patch.object(merge.os, "getcwd", return_value=self.f.root):
+            rc = args.func(args)
+        return rc, out.getvalue(), err.getvalue()
+
+    def _rows(self):
+        db = store.open(os.path.join(self.f.tmp, "p.db"))   # another session's handle
+        try:
+            return [(r["strand"], r["state"], r["reason"]) for r in merge.request_queue(db, "meclaw")]
+        finally:
+            store.close(db)
+
+    def test_a_request_queues_and_returns(self):
+        f = self.f
+        s1 = self.a_strand("S1", 101)
+        f.strand("S2", 102, {"templates/b/bar.txt": "bar\n"}, review=False)
+        base = f.head()
+        rc, out, err = self._cli(["S1", "S2"])
+        self.assertEqual(rc, 0, out + err)
+        # it returned: no lease, no candidate gate, master where it was, no merge row
+        self.assertIsNone(f.lease())
+        self.assertEqual(f.gate_calls(), [])
+        self.assertEqual(f.head(), base)
+        self.assertIsNone(f.state_of("S1"))
+        self.assertEqual(self._rows(), [("S1", "waiting", None), ("S2", "blocked", "no_review")])
+        self.assertRegex(out, r"(?m)^REQUESTED S1 waiting$")
+        self.assertRegex(out, r"(?m)^REQUESTED S2 blocked \[no_review\] .*berichte/S2\.md")
+        # --queue: each request with its state, in queue order, head named
+        rc, out, err = self._cli(["--queue"])
+        self.assertEqual(rc, 0, err)
+        self.assertRegex(out, r"(?m)^QUEUE 1 S1 waiting %s since " % s1["tip"][:9])
+        self.assertRegex(out, r"(?m)^QUEUE 2 S2 blocked \S+ since .* \[no_review\] ")
+        # a request again keeps its place; the queue reads the strand anew
+        f.report("S2", "welle-test/S2", 102, [], review=True)
+        rc, _, err = self._cli(["S2"])
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self._cli(["S1"])
+        self.assertEqual(self._rows(), [("S1", "waiting", None), ("S2", "waiting", None)])
+        # a request is no merge: --strand beside a bare name is a usage error
+        rc, _, err = self._cli(["S1", "--strand", "S1"])
+        self.assertEqual(rc, 2)
+
+
+class MergeTrainTest(MergeCase):
+    """D82 zug (#1684), Auftrag 2: a train takes every request waiting at its
+    start with a green form into one candidate, plans ONE gate from master over
+    the union of its members (the selection a strand gate gets; master's move a
+    train gated is never planned again), lands every member in one step as its
+    own merge commit -- numbered in queue order -- and the next train starts by
+    itself for the requests that came during the ride."""
+
+    def _request(self, *names):
+        out = io.StringIO()
+        rc = merge.request(list(names), start=self.f.root, wave=WAVE, db=self.f.db, out_=out)
+        self.assertEqual(rc, 0, out.getvalue())
+
+    def _train(self, **kw):
+        out, err = io.StringIO(), io.StringIO()
+        rc = merge.train(start=self.f.root, wave=WAVE, db=self.f.db, out_=out, err=err, **kw)
+        return rc, out.getvalue(), err.getvalue()
+
+    def _requests(self):
+        return [(r["strand"], r["state"]) for r in self.f.db.execute(
+            "SELECT strand, state FROM merge_requests ORDER BY at, rowid")]
+
+    def test_a_train_takes_every_waiting_request(self):
+        f = self.f
+        self.a_strand("S1", 101)
+        f.strand("S2", 102, {"templates/b/bar.txt": "bar\n"})
+        f.strand("S3", 103, {"docs/other.md": "Other, again.\n"}, review=False)
+        self._request("S1", "S2", "S3")
+        rc, out, err = self._train()
+        self.assertEqual(rc, 0, out + err)
+        # one candidate, one gate, with every member whose form was green
+        self.assertEqual([c["strands"] for c in f.gate_calls()], [["S1", "S2"]])
+        self.assertRegex(out, r"(?m)^TRAIN 1 S1,S2$")
+        self.assertEqual(f.state_of("S1"), "merged")
+        self.assertEqual(f.state_of("S2"), "merged")
+        self.assertIsNone(f.state_of("S3"))
+        # the member without its form stays in the queue with its reason
+        self.assertEqual(self._requests(), [("S1", "landed"), ("S2", "landed"), ("S3", "blocked")])
+        self.assertEqual([(r["strand"], r["reason"]) for r in merge.request_queue(f.db, "meclaw")],
+                         [("S3", "no_review")])
+        self.assertIsNone(f.lease())
+
+    def test_a_train_plans_once_over_all_members(self):
+        f = self.f
+        s1 = self.a_strand("S1", 101)
+        # a stack: S2 carries S1 -- the batch of old planned from S2's tip
+        # (master's move since the stack base, again); the train plans from master
+        f.strand("S2", 102, {"templates/b/bar.txt": "bar\n"}, base=s1["branch"])
+        f.master_commit({"docs/other.md": "Gated by the train before.\n"}, msg="train before")
+        base = f.head()
+        self._request("S1", "S2")
+        rc, out, err = self._train()
+        self.assertEqual(rc, 0, out + err)
+        calls = f.gate_calls()
+        self.assertEqual(len(calls), 1, calls)
+        self.assertEqual(calls[0]["strands"], ["S1", "S2"])
+        self.assertTrue(calls[0]["train"])
+        self.assertEqual(calls[0]["gate_base"], base)
+        self.assertRegex(calls[0]["gate_reuse"], r"^train: from master over 2 members \(S1, S2\)")
+        self.assertNotIn("stack", calls[0])
+        # the gate is told it plans a train (the selection of a strand gate)
+        argv = merge.gate_argv("/t", calls[0])
+        self.assertEqual(argv[argv.index("--base") + 1], base)
+
+    def test_a_green_train_lands_each_member_as_its_own_merge(self):
+        f = self.f
+        s1 = self.a_strand("S1", 101, kind={"a": "fix"}, title="Teach a a trick")
+        s2 = f.strand("S2", 102, {"templates/b/bar.txt": "bar\n"}, kind={"b": "feature"},
+                      title="Give b a bar")
+        base = f.head()
+        self._request("S1", "S2")
+        rc, out, err = self._train()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(f.gate_calls()), 1)
+        # one step: master moved from base to S2's merge, which stands on S1's
+        m2 = f.head()
+        m1, tip2 = f.parents(m2)
+        self.assertEqual(tip2, s2["tip"])
+        self.assertEqual(f.parents(m1), [base, s1["tip"]])
+        self.assertEqual(f.subject(m1), "Merge S1 (#101): Teach a a trick")
+        self.assertEqual(f.subject(m2), "Merge S2 (#102): Give b a bar")
+        # numbers per member in queue order: S1's merge bumps a, S2's bumps b
+        self.assertEqual(version_of(f.root, "a"), "1.0.1")
+        self.assertEqual(version_of(f.root, "b"), "2.1.0")
+        self.assertEqual(json.loads(git(f.root, "show", "%s:templates/b/template.json" % m1))
+                         ["version"], "2.0.0")
+        r1, r2 = merge_receipt(f, "S1"), merge_receipt(f, "S2")
+        self.assertEqual((r1["merge_sha"], r2["merge_sha"]), (m1, m2))
+        self.assertIn("a", r1["versions"])
+        self.assertNotIn("b", r1["versions"])
+        self.assertEqual(list(r2["versions"]), ["b"])
+        self.assertEqual(r1["train"], ["S1", "S2"])
+        # issues per member, as today
+        closed = [c for c in f.gh_calls() if c[:2] == ["issue", "close"]]
+        self.assertEqual([c[2] for c in closed], ["101", "102"])
+        changelog = read(f.root, "CHANGELOG.md")
+        self.assertIn("#101", changelog)
+        self.assertIn("#102", changelog)
+
+    def test_a_late_request_rides_the_next_train(self):
+        f = self.f
+        self.a_strand("S1", 101)
+        s2 = f.strand("S2", 102, {"templates/b/bar.txt": "bar\n"})
+        self._request("S1")
+        real = merge.run_gate
+        late = []
+
+        def gate(tree, ctx):
+            if not late:   # S2 asks while the first train rides
+                late.append(ctx["strands"])
+                self._request("S2")
+            return real(tree, ctx)
+        with mock.patch.object(merge, "run_gate", side_effect=gate):
+            rc, out, err = self._train()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual([c["strands"] for c in f.gate_calls()], [["S1"], ["S2"]])
+        self.assertRegex(out, r"(?m)^TRAIN 1 S1$")
+        self.assertRegex(out, r"(?m)^TRAIN 2 S2$")
+        self.assertEqual(f.parents()[1], s2["tip"])
+        self.assertEqual(self._requests(), [("S1", "landed"), ("S2", "landed")])
+        self.assertEqual(merge.request_queue(f.db, "meclaw"), [])
+
+    def test_a_red_train_hands_back_only_the_culprit(self):
+        """Auftrag 3: a red train splits in halves as the batch search does; the
+        culprit goes back to its requester with the station and the log path
+        (its state in the queue, shown by `merge --queue`), the others land
+        without a new request."""
+        f = self.f
+        self.a_strand("S1", 101)
+        f.strand("S2", 102, {"templates/b/bar.txt": "bar\n"})
+        s3 = f.strand("S3", 103, {"docs/other.md": "Other, again.\n"})
+        write(f.tmp, "gate.py", (
+            "import subprocess, sys\n"
+            "rev = subprocess.run(['git', '-C', sys.argv[1], 'rev-parse', 'HEAD'],\n"
+            "                     capture_output=True, text=True).stdout.strip()\n"
+            "red = 'S2' in sys.argv[2].split('+')\n"
+            "print('GATE precheck [form] 35s GREEN')\n"
+            "if red:\n"
+            "    print('GATE tests [b::bar] 12s RED 1 failed: b::bar -- log logs/tests.log')\n"
+            "print('gate: rev = ' + rev)\n"
+            "print('GATE-SUMMARY strand %s 1/2 9s %s' % (rev[:7], 'RED' if red else 'GREEN'))\n"
+            "sys.exit(1 if red else 0)\n"))
+        cmd = "%s %s {tree} {strand}" % (sys.executable, os.path.join(f.tmp, "gate.py"))
+        self._request("S1", "S2", "S3")
+        with mock.patch.dict(os.environ, {"MECLAW_PIPELINE_FAKE_GATE": "",
+                                          "MECLAW_MERGE_GATE_CMD": cmd}):
+            rc, out, err = self._train()
+        self.assertEqual(rc, merge.REFUSE_EXIT, out + err)
+        # the halves of the batch search: S1 | S2+S3, then S2 | S3
+        self.assertRegex(out, r"(?m)^TRAIN 1 S1,S2,S3$")
+        self.assertNotRegex(out, r"(?m)^TRAIN 2 ")
+        self.assertEqual(f.state_of("S1"), "merged")
+        self.assertEqual(f.state_of("S2"), "refused")
+        self.assertEqual(f.state_of("S3"), "merged")
+        self.assertEqual(f.parents()[1], s3["tip"])
+        # the others landed on the one request they had
+        self.assertEqual(self._requests(), [("S1", "landed"), ("S2", "returned"),
+                                            ("S3", "landed")])
+        log = os.path.join(merge.state_dir(), "merge", "S2.gate.log")
+        row = self.f.db.execute("SELECT reason, text FROM merge_requests WHERE strand='S2'").fetchone()
+        self.assertEqual(row["reason"], "gate_red")
+        self.assertIn("tests RED 1 failed: b::bar", row["text"])
+        self.assertIn("log %s" % log, row["text"])
+        self.assertTrue(os.path.exists(log))
+        # the requester sees it in the queue; the train does not take it again
+        shown = io.StringIO()
+        self.assertEqual(merge.show_queue(start=f.root, wave=WAVE, db=f.db, out_=shown), 0)
+        self.assertRegex(shown.getvalue(),
+                         r"(?m)^QUEUE 1 S2 returned \S+ since \S+ \[gate_red\] .*"
+                         r"tests RED 1 failed: b::bar.*log %s$" % re.escape(log))
+        self.assertEqual(self._requests()[1], ("S2", "returned"))
+        rc, out, _ = self._train()
+        self.assertEqual((rc, out), (0, "TRAIN empty\n"))
+        # a new request of the culprit waits at the end of the queue again
+        self._request("S2")
+        self.assertEqual([(r["strand"], r["state"]) for r in merge.request_queue(f.db, "meclaw")],
+                         [("S2", "waiting")])
+        shown = io.StringIO()
+        merge.show_queue(start=f.root, wave=WAVE, db=f.db, out_=shown)
+        self.assertRegex(shown.getvalue(), r"^QUEUE 1 S2 waiting \S+ since \S+\n$")
+
+    def _move_master(self, rel, text, msg):
+        """Somebody (K) commits to master by hand -- `plans/` is ignored in the
+        fixture's main tree, so the path goes in with `-f`."""
+        f = self.f
+        write(f.root, rel, text)
+        git(f.root, "add", "-f", rel)
+        git(f.root, "commit", "-q", "-m", msg)
+        return f.head()
+
+    def test_a_plans_only_move_keeps_the_verdict(self):
+        """Auftrag 4: master moves during the ride only with paths no gate reads
+        (another wave's ledger) -- the train sets its candidate on the new
+        master and keeps its verdict: no second gate, every member lands as
+        its own merge commit on top of the move."""
+        f = self.f
+        s1 = self.a_strand("S1", 101)
+        s2 = f.strand("S2", 102, {"templates/b/bar.txt": "bar\n"})
+        base = f.head()
+        self._request("S1", "S2")
+        real = merge.run_gate
+        moved = []
+
+        def gate(tree, ctx):
+            verdict = real(tree, ctx)
+            if not moved:   # K commits another wave's ledger while the gate runs
+                moved.append(self._move_master("plans/other-2026-11-27/ledger.md", "A line.\n",
+                                               "other: ledger (plans-only)"))
+            return verdict
+        with mock.patch.object(merge, "run_gate", side_effect=gate):
+            rc, out, err = self._train()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(f.gate_calls()), 1)
+        m2 = f.head()
+        m1, tip2 = f.parents(m2)
+        self.assertEqual(tip2, s2["tip"])
+        self.assertEqual(f.parents(m1), [moved[0], s1["tip"]])
+        self.assertEqual(f.parents(moved[0]), [base])
+        self.assertEqual(read(f.root, "plans/other-2026-11-27/ledger.md"), "A line.\n")
+        self.assertEqual(self._requests(), [("S1", "landed"), ("S2", "landed")])
+        r1, r2 = merge_receipt(f, "S1"), merge_receipt(f, "S2")
+        self.assertEqual((r1["merge_sha"], r2["merge_sha"]), (m1, m2))
+        self.assertEqual(r2["gate"]["verdict"], "GREEN")
+        self.assertEqual(r2["rebased"], {"from": base, "onto": moved[0],
+                                         "paths": ["plans/other-2026-11-27/ledger.md"]})
+        self.assertRegex(err, r"master moved %s\.\.%s with paths no gate reads" % (
+            base[:9], moved[0][:9]))
+        self.assertIsNone(f.lease())
+
+    def test_a_code_move_during_the_ride_still_refuses(self):
+        """Beleg zu Auftrag 4: any other move of master during the ride refuses
+        as today (`master_moved`); the members go back with the reason."""
+        f = self.f
+        self.a_strand("S1", 101)
+        self._request("S1")
+        real = merge.run_gate
+        moved = []
+
+        def gate(tree, ctx):
+            verdict = real(tree, ctx)
+            if not moved:
+                moved.append(self._move_master("docs/other.md", "Read by the gate.\n", "foreign"))
+            return verdict
+        with mock.patch.object(merge, "run_gate", side_effect=gate):
+            rc, out, err = self._train()
+        self.assertEqual(rc, merge.REFUSE_EXIT, out + err)
+        self.assertEqual(f.head(), moved[0])
+        self.assertEqual(f.state_of("S1"), "refused")
+        row = f.db.execute("SELECT state, reason, text FROM merge_requests WHERE strand='S1'").fetchone()
+        self.assertEqual((row["state"], row["reason"]), ("returned", "master_moved"))
+        self.assertIn("docs/other.md", row["text"])
+
+    def test_a_train_waits_through_a_cut(self):
+        """Auftrag 4: between `merge --release` and `publish` (master's workspace
+        version has its released section and no tag yet) the train waits
+        instead of refusing -- without the tree lease -- and rides by itself
+        once publish has tagged the release."""
+        f = self.f
+        f.master_commit({
+            "Cargo.toml": CARGO, "Cargo.lock": LOCK,
+            "CHANGELOG.md": "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- A fix.\n\n"
+                            "## [0.1.0]\n\n- First.\n"}, "release base")
+        f.strand("S0", 100, {"docs/other.md": "Cut with the release.\n"})
+        rc, out, err = f.merge(["S0"], release="0.2.0", today=datetime.date(2026, 3, 4))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(f.subject(), "Release 0.2.0")
+        s1 = self.a_strand("S1", 101)
+        self._request("S1")
+        naps = []
+
+        def nap(seconds):
+            naps.append(seconds)
+            self.assertIsNone(f.lease())     # the wait holds no tree
+            self.assertEqual(self._requests(), [("S1", "waiting")])
+            git(f.root, "tag", "v0.2.0")     # publish tags the release: the cut is out
+        rc, out, err = self._train(sleep=nap)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(naps), 1)
+        self.assertRegex(out, r"(?m)^TRAIN waits: the release cut 0\.2\.0 is open \(merge --release "
+                              r"\.\. publish\)$")
+        self.assertRegex(out, r"(?m)^TRAIN 1 S1$")
+        self.assertNotIn("refused", err)
+        self.assertEqual(f.parents()[1], s1["tip"])
+        self.assertEqual(self._requests(), [("S1", "landed")])
+        # once the cut is out, a train starts at once
+        self.assertIsNone(merge.cut_open(f.root))
+
+    def test_a_request_starts_the_train_when_none_rides(self):
+        """Auftrag 4 (Naht aus Auftrag 2): filing a request starts a train in the
+        background when none rides; a riding train takes it on its next round."""
+        f = self.f
+        self.a_strand("S1", 101)
+        f.strand("S2", 102, {"templates/b/bar.txt": "bar\n"})
+        started = []
+
+        def starter(**kw):
+            started.append(kw)
+        out = io.StringIO()
+        merge.request(["S1"], start=f.root, wave=WAVE, db=f.db, out_=out, starter=starter)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0]["repo"], "meclaw")
+        self.assertRegex(out.getvalue(), r"(?m)^TRAIN started")
+        # fix round 1 (I1): a train rides while its holder holds the train lease
+        # (was: a row `riding`, which a dead train left behind for good)
+        self.assertTrue(merge.take_train(f.db, "meclaw", merge.train_holder(), store.now()))
+        merge.request(["S2"], start=f.root, wave=WAVE, db=f.db, out_=out, starter=starter)
+        self.assertEqual(len(started), 1)
+        self.assertRegex(out.getvalue(), r"(?m)^TRAIN rides -- S2 takes the next one$")
+
+    def test_now_merges_one_strand_at_once_beside_the_queue(self):
+        """Fenster-Entscheid (Auftrag 2): `merge <S> --now` runs alone and at once."""
+        f = self.f
+        s1 = self.a_strand("S1", 101)
+        base = f.head()
+        parser = argparse.ArgumentParser()
+        merge.register(parser.add_subparsers())
+        args = parser.parse_args(["merge", "S1", "--now", "--wave", WAVE,
+                                  "--db", os.path.join(f.tmp, "p.db")])
+        with mock.patch("sys.stdout", new=io.StringIO()), \
+                mock.patch("sys.stderr", new=io.StringIO()) as err, \
+                mock.patch.object(merge.os, "getcwd", return_value=f.root):
+            rc = args.func(args)
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertEqual(f.parents(), [base, s1["tip"]])
+        self.assertEqual(self._requests(), [])
+
+    def _cut_open(self):
+        """A release cut stands open on master (released section, no tag)."""
+        f = self.f
+        f.master_commit({
+            "Cargo.toml": CARGO, "Cargo.lock": LOCK,
+            "CHANGELOG.md": "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- A fix.\n\n"
+                            "## [0.1.0]\n\n- First.\n"}, "release base")
+        f.strand("S0", 100, {"docs/other.md": "Cut with the release.\n"})
+        rc, out, err = f.merge(["S0"], release="0.2.0", today=datetime.date(2026, 3, 4))
+        self.assertEqual(rc, 0, err)
+
+    def _merged_rows(self, strand):
+        return self.f.db.execute("SELECT COUNT(*) FROM merges WHERE strand=? AND state='merged'",
+                                 (strand,)).fetchone()[0]
+
+    def test_only_one_train_rides_even_through_a_cut(self):
+        """Fix round 1, I1: one train at a time -- also while it waits through a
+        cut. A request filed meanwhile starts no second train, a second
+        `merge --train` rides nothing, and no train rides a landed member again."""
+        f = self.f
+        self._cut_open()
+        # the cut's own release merge (S0) gated before any train: not a train
+        before = len(f.gate_calls())
+        self.assertEqual([c["strands"] for c in f.gate_calls()], [["S0"]])
+        self.a_strand("S1", 101)
+        f.strand("S2", 102, {"templates/b/bar.txt": "bar\n"})
+        self._request("S1")
+        started, naps, second = [], [], []
+
+        def starter(**kw):
+            started.append(kw)
+
+        def nap(seconds):
+            naps.append(seconds)
+            if len(naps) > 1:
+                return
+            # the waiting train holds the train lease, not the tree
+            self.assertIsNone(f.lease())
+            self.assertIsNotNone(merge.train_rides(f.db, "meclaw"))
+            out = io.StringIO()
+            merge.request(["S2"], start=f.root, wave=WAVE, db=f.db, out_=out, starter=starter)
+            self.assertRegex(out.getvalue(), r"(?m)^TRAIN rides -- S2 takes the next one$")
+            second.append(self._train())
+            git(f.root, "tag", "v0.2.0")     # publish: the cut is out
+        rc, out, err = self._train(sleep=nap)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(started, [])
+        self.assertEqual(len(second), 1)
+        self.assertEqual(second[0][0], 0, second[0])
+        self.assertRegex(second[0][1], r"^TRAIN rides already ")
+        self.assertNotRegex(second[0][1], r"(?m)^TRAIN \d")
+        # one train, one gate, both members together
+        self.assertEqual([c["strands"] for c in f.gate_calls()[before:]], [["S1", "S2"]])
+        self.assertRegex(out, r"(?m)^TRAIN 1 S1,S2$")
+        self.assertEqual(self._requests(), [("S1", "landed"), ("S2", "landed")])
+        self.assertIsNone(merge.train_rides(f.db, "meclaw"))
+        # no train rides a landed member again
+        rc, out, err = self._train()
+        self.assertEqual((rc, out), (0, "TRAIN empty\n"))
+        self.assertEqual(len(f.gate_calls()), before + 1)
+        self.assertEqual((self._merged_rows("S1"), self._merged_rows("S2")), (1, 1))
+
+    def test_a_dead_train_releases_its_riders(self):
+        """Fix round 1, I2: a train that ended without coming back (killed, an
+        exception) leaves no request `riding` for good: `--queue` shows the
+        riders, a request again files no second row, a new request starts a
+        train, and that train takes them again."""
+        f = self.f
+        self.a_strand("S1", 101)
+        f.strand("S2", 102, {"templates/b/bar.txt": "bar\n"})
+        f.strand("S3", 103, {"docs/other.md": "Other, again.\n"})
+        self._request("S1")
+        # (a) an exception ends the ride: the lease goes, the rider stays riding
+        with mock.patch.object(merge, "run_gate", side_effect=RuntimeError("boom")):
+            with self.assertRaisesRegex(RuntimeError, "^boom$"):
+                self._train()
+        self.assertEqual(self._requests(), [("S1", "riding")])
+        self.assertIsNone(merge.train_rides(f.db, "meclaw"))
+        # (b) a killed train: its holder names a process that is gone
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        dead = "%s:%d:gone" % (merge.own_name(), gone.pid)
+        self.assertFalse(merge.holder_alive(dead))
+        self.assertTrue(merge.holder_alive(merge.train_holder()))
+        self._request("S2")
+        f.db.execute("UPDATE merge_requests SET state='riding' WHERE strand='S2'")
+        f.db.commit()
+        self.assertTrue(merge.take_train(f.db, "meclaw", dead, store.now()))
+        self.assertIsNone(merge.train_rides(f.db, "meclaw"))
+        # --queue shows the riders
+        shown = io.StringIO()
+        self.assertEqual(merge.show_queue(start=f.root, wave=WAVE, db=f.db, out_=shown), 0)
+        self.assertRegex(shown.getvalue(), r"(?m)^QUEUE 1 S1 riding ")
+        self.assertRegex(shown.getvalue(), r"(?m)^QUEUE 2 S2 riding ")
+        # a request again for a rider files no second row
+        out = io.StringIO()
+        merge.request(["S1"], start=f.root, wave=WAVE, db=f.db, out_=out)
+        self.assertRegex(out.getvalue(), r"(?m)^REQUESTED S1 riding")
+        self.assertEqual(self._requests(), [("S1", "riding"), ("S2", "riding")])
+        # a new request starts a train: the dead one rides no more
+        started = []
+        merge.request(["S3"], start=f.root, wave=WAVE, db=f.db, out_=out,
+                      starter=lambda **kw: started.append(kw))
+        self.assertEqual(len(started), 1)
+        rc, out, err = self._train()
+        self.assertEqual(rc, 0, out + err)
+        self.assertRegex(out, r"(?m)^TRAIN 1 S1,S2,S3$")
+        self.assertEqual(self._requests(), [("S1", "landed"), ("S2", "landed"), ("S3", "landed")])
+        self.assertEqual(f.parents()[1], f.head("welle-test/S3"))
+
+    def test_a_member_lands_only_with_its_merge_commit(self):
+        """Fix round 1, I3: a request stands `landed` only with its merge commit
+        on master -- a refusal without a journal entry hands it back -- and
+        members of two waves ride one train, each with its own wave."""
+        f = self.f
+        self.a_strand("S1", 101)
+        # (a) the train's merge ends without a merge commit and without a journal
+        self._request("S1")
+        with mock.patch.object(merge, "merge", return_value=merge.REFUSE_EXIT):
+            rc, out, err = self._train()
+        self.assertEqual(rc, merge.REFUSE_EXIT, out + err)
+        self.assertIsNone(f.state_of("S1"))
+        row = f.db.execute("SELECT state, reason FROM merge_requests WHERE strand='S1'").fetchone()
+        self.assertEqual((row["state"], row["reason"]), ("returned", "not_landed"))
+        # (b) S2 belongs to another wave; both ride one train and land
+        other = "welle-other-2026-01-02"
+        f.strand("S2", 102, {"templates/b/bar.txt": "bar\n"})
+        for rel in ("straenge/S2.json", "berichte/S2.md", "receipts/S2"):
+            os.makedirs(os.path.dirname(os.path.join(f.root, "plans", other, rel)), exist_ok=True)
+            shutil.move(os.path.join(f.wdir, rel), os.path.join(f.root, "plans", other, rel))
+        self._request("S1")
+        out = io.StringIO()
+        self.assertEqual(merge.request(["S2"], start=f.root, wave=other, db=f.db, out_=out), 0)
+        self.assertRegex(out.getvalue(), r"(?m)^REQUESTED S2 waiting$")
+        rc, out, err = self._train()
+        self.assertEqual(rc, 0, out + err)
+        self.assertRegex(out, r"(?m)^TRAIN 1 S1,S2$")
+        self.assertEqual((f.state_of("S1"), f.state_of("S2")), ("merged", "merged"))
+        self.assertEqual(self._requests(), [("S1", "landed"), ("S2", "landed")])
+        self.assertEqual(f.parents()[1], f.head("welle-test/S2"))
+
+
 class StrandShEntryTest(MergeCase):
     """strand.sh itself drops an inherited repository before it dispatches
     (re-check pd-legacy M-N1): the case above stays green on `pipeline.py`'s
@@ -4555,6 +5227,29 @@ class StrandShEntryTest(MergeCase):
         self.assertEqual(self.f.parents(), [base, s["tip"]])
         self.assertEqual(self.f.state_of("S1"), "merged")
 
+    def test_strand_sh_merge_files_a_bare_strand_as_a_request(self):
+        """D82 zug (#1684): `strand.sh merge <S>` in the strand tree is a request --
+        no `--strand` of the branch beside it, nothing merged."""
+        s = self.a_strand()
+        base = self.f.head()
+        res, _ = self._strand_sh(["merge", "S1", "--wave", WAVE], s["wt"], real=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("REQUESTED S1 waiting", res.stdout)
+        self.assertEqual(self.f.head(), base)
+        self.assertIsNone(self.f.state_of("S1"))
+        self.assertEqual([r["strand"] for r in merge.request_queue(self.f.db, "meclaw")], ["S1"])
+
+    def test_strand_sh_merge_in_a_strand_tree_files_the_branch_strand(self):
+        """D82 zug (#1684), Fenster-Entscheid: a bare `strand.sh merge` in the strand
+        tree files a request for the branch's strand; it merges nothing."""
+        s = self.a_strand()
+        base = self.f.head()
+        res, _ = self._strand_sh(["merge", "--wave", WAVE], s["wt"], real=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("REQUESTED S1 waiting", res.stdout)
+        self.assertEqual(self.f.head(), base)
+        self.assertIsNone(self.f.state_of("S1"))
+
     def test_a_git_dir_the_working_directory_overrules_is_named(self):
         """m-N2: `GIT_DIR` of the strand tree from inside the main tree -- the
         working directory wins, and that is said, not swallowed."""
@@ -4568,6 +5263,66 @@ class StrandShEntryTest(MergeCase):
         self.assertEqual(os.path.realpath(seen["cwd"]), os.path.realpath(self.f.root))
         self.assertIn("strand: NOTE inherited GIT_DIR names %s, working in " % named, res.stderr)
         self.assertEqual(self._repo_state(s["wt"]), before)
+
+
+class MergeRequestOneRowTest(MergeCase):
+    """D82 close (#1712), the wave's double request: a request filed while a
+    train rode the strand made a second row (same head, left `riding` for
+    good), and `merge --dequeue` dropped only the old queue's `merges` rows,
+    never a request. One open row per strand, a landed strand rides no train
+    again, and a dequeue withdraws the request too."""
+
+    def _requests(self):
+        return [(r["strand"], r["state"]) for r in self.f.db.execute(
+            "SELECT strand, state FROM merge_requests ORDER BY at, rowid")]
+
+    def _train(self):
+        out, err = io.StringIO(), io.StringIO()
+        rc = merge.train(start=self.f.root, wave=WAVE, db=self.f.db, out_=out, err=err)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_filing_beside_a_rider_keeps_one_row(self):
+        f = self.f
+        s1 = self.a_strand("S1", 101)
+        merge.request(["S1"], start=f.root, wave=WAVE, db=f.db, out_=io.StringIO())
+        f.db.execute("UPDATE merge_requests SET state='riding' WHERE strand='S1'")
+        f.db.commit()
+        # the train set `riding` between the request's look and its write:
+        # the write itself keeps the one row
+        state = (WAVE, s1["tip"], "waiting", None, None)
+        rid, created = merge.file_request(f.db, "meclaw", "S1", state, store.now(), reopen=True)
+        self.assertFalse(created)
+        self.assertEqual(self._requests(), [("S1", "riding")])
+
+    def test_a_request_of_a_landed_strand_rides_no_train(self):
+        f = self.f
+        s1 = self.a_strand("S1", 101)
+        rc, _, err = f.merge(["S1"])          # landed on the direct path
+        self.assertEqual(rc, 0, err)
+        before = len(f.gate_calls())
+        merge.file_request(f.db, "meclaw", "S1", (WAVE, s1["tip"], "waiting", None, None),
+                           store.now())
+        rc, out, err = self._train()
+        self.assertEqual((rc, out), (0, "TRAIN empty\n"), err)
+        self.assertEqual(len(f.gate_calls()), before)
+        self.assertEqual(self._requests(), [("S1", "landed")])
+
+    def test_dequeue_withdraws_the_request(self):
+        f = self.f
+        self.a_strand("S1", 101)
+        merge.request(["S1"], start=f.root, wave=WAVE, db=f.db, out_=io.StringIO())
+        self.assertEqual(merge.dequeue(f.db, "meclaw", "S1"), 1)
+        self.assertEqual(self._requests(), [("S1", "withdrawn")])
+        self.assertEqual(merge.request_queue(f.db, "meclaw", merge.REQUEST_LISTED), [])
+        rc, out, err = self._train()
+        self.assertEqual((rc, out), (0, "TRAIN empty\n"), err)
+        # a rider no live train holds is withdrawn too; a live train keeps its own
+        merge.request(["S1"], start=f.root, wave=WAVE, db=f.db, out_=io.StringIO())
+        f.db.execute("UPDATE merge_requests SET state='riding' WHERE state='waiting'")
+        f.db.commit()
+        self.assertTrue(merge.take_train(f.db, "meclaw", merge.train_holder(), store.now()))
+        self.assertEqual(merge.dequeue(f.db, "meclaw", "S1"), 0)
+        self.assertEqual(self._requests(), [("S1", "withdrawn"), ("S1", "riding")])
 
 
 class MergeGateUnnarrowedTest(unittest.TestCase):
@@ -4609,26 +5364,34 @@ class MergeGateUnnarrowedTest(unittest.TestCase):
         # Re-check fix4 H3: a branch whose suffix is not the name -- the lease is the branch
         self.assertEqual("welle-x/S1-fix", merge.gate_holder([strand("S1", "welle-x/S1-fix")]))
 
-    def test_the_merge_gate_takes_no_queue_place(self):
-        # Kit find (h) (2): the refused merge gate left a waiter that was offered
-        # a lane it never took -- the gate in merge mode admits with queue=False.
+    def test_the_merge_gate_waits_for_its_place(self):
+        # Kit find (h) (2) said: the merge gate admits with queue=False, so no
+        # waiter it never comes back for is offered a lane. d82 lease (#1680, K
+        # decision): the merge gate's place of the merge class is bound to its
+        # candidate tree (gone with the tree), and the gate waits for it
+        # (`admit_waiting`) instead of ending Queued with exit 3 -- the merge
+        # ABORTED although its place stood. Only a final refusal is exit 3.
         from pipeline import gate, schedule
         seen = {}
 
-        def fake_admit(db, doc, **kw):
+        def fake_wait(db, doc, on_queued=None, **kw):
             seen.update(kw)
-            return schedule.Queued("lane build04 is leased")
+            return schedule.Queued("lane build04 is off", final=True)
         o = argparse.Namespace(host="build04", mode="strand", strand="welle-x/S1", wave=None,
-                               holder=None, any_lane=False, wait_admission=False)
+                               holder=None, wait_admission=False)
         with mock.patch.dict(os.environ, {"MECLAW_GATE_MODE": "merge"}), \
                 mock.patch.object(gate.lane, "load_lanes", return_value=[]), \
                 mock.patch.object(gate, "_sync"), \
+                mock.patch.object(gate.schedule, "while_locked"), \
                 mock.patch.object(gate, "holder_key", return_value="welle-x/S1"), \
-                mock.patch.object(gate.schedule, "admit", side_effect=fake_admit):
+                mock.patch.object(gate.schedule, "admit") as once, \
+                mock.patch.object(gate.schedule, "admit_waiting", side_effect=fake_wait):
             rc = gate._run_lane(o, "/t", {"repo": "meclaw"}, {}, None, io.StringIO(),
                                 io.StringIO(), meta_path="/t/m")
         self.assertEqual(3, rc)
-        self.assertIs(False, seen.get("queue"))
+        self.assertFalse(once.called, once.call_args)
+        self.assertNotIn("queue", seen)
+        self.assertEqual(os.path.abspath("/t"), seen.get("wait_tree"))
 
     def test_the_admission_wait_is_said_in_one_line(self):
         # Re-check 518f70bfb m2: `--wait-admission` waited without a word (up to
@@ -4646,7 +5409,7 @@ class MergeGateUnnarrowedTest(unittest.TestCase):
         def never_queued(db, doc, on_queued=None, **kw):
             return schedule.Queued("lane build01 is off", final=True)
         o = argparse.Namespace(host="build01", mode="strand", strand="welle-x/S1", wave=None,
-                               holder=None, any_lane=False, wait_admission=True)
+                               holder=None, wait_admission=True)
         for fake, ticks, said in ((queued_once, [100.0, 400.0],
                                    "gate: admission wait 300s (lane build01: busy)\n"),
                                   (never_queued, [], None)):
@@ -4683,6 +5446,36 @@ class MergeGateUnnarrowedTest(unittest.TestCase):
                 pass
         self.assertEqual("0", seen.get("MECLAW_GATE_NARROW"))
         self.assertEqual("merge", seen.get("MECLAW_GATE_MODE"))
+
+    def test_the_merge_gate_waits_no_longer_than_the_master_tree_lease_holds(self):
+        # D82 close (#1712, lease review A M8): the merge gate waited up to 4 h
+        # (MECLAW_ADMISSION_WAIT_SECS) while tree:master stands TTL_S (2 h) --
+        # a second merge took the tree, the first ended lease_lost after its gate
+        # review Minor: a broken value is the default with a warning (it raised
+        # in the merge), a value below 1 s is 1 (`int` made it "0", refused)
+        for given, want, warns in (("14400", merge.TTL_S // 2, False), ("600", 600, False),
+                                   ("abc", merge.TTL_S // 2, True), ("0.5", 1, False)):
+            seen = {}
+            err = io.StringIO()
+
+            def fake_run(argv, cwd=None, env=None, **_kw):
+                seen.update(env or {})
+                return subprocess.CompletedProcess(argv, 0, "GATE-SUMMARY strand abcdef123456 1/1 1s GREEN\n", "")
+            state = tempfile.TemporaryDirectory()
+            self.addCleanup(state.cleanup)
+            os.makedirs(os.path.join(state.name, "meclaw", "pipeline", "merge"))
+            with mock.patch.dict(os.environ, {"MECLAW_PIPELINE_FAKE_GATE": "",
+                                              "MECLAW_ADMISSION_WAIT_SECS": given,
+                                              "MECLAW_MERGE_GATE_CMD": "true",
+                                              "XDG_STATE_HOME": state.name}), \
+                    mock.patch.object(merge.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(sys, "stderr", err):
+                try:
+                    merge.run_gate("/nonexistent", {"rev": "abcdef123456", "base": "b", "label": "S1"})
+                except merge.Refused:
+                    pass
+            self.assertEqual(str(want), seen.get("MECLAW_ADMISSION_WAIT_SECS"), given)
+            self.assertEqual(warns, "MECLAW_ADMISSION_WAIT_SECS" in err.getvalue(), err.getvalue())
 
     def test_a_single_strand_merge_hands_its_strand_run_to_the_gate(self):
         """welle-tb S1 part B (#1159): ONE strand with its GREEN run -- the gate
@@ -5200,6 +5993,24 @@ class StackCloseTest(MergeCase):
         self.assertIn("Gate: `GATE-SUMMARY strand %s" % tip[:7], comment)
         self.assertIn("Merged as %s." % f.head()[:9], comment)
         self.assertEqual(len(commits), 1, commits)
+
+    def test_a_merge_closes_the_issues_of_its_contained_strands(self):
+        # OR-D82-187: lease left #1681..#1683 open -- the members a stack
+        # carries (`contained_strands`) close with its merge, the same way.
+        f = self.f
+        f.strand("C1", 201, {"templates/a/c1.txt": "c1\n"}, receipt=False)
+        t = self.a_strand("T", 202)
+        git(t["wt"], "merge", "-q", "--no-ff", "-m", "T: integrate", "welle-test/C1")
+        tip = git(t["wt"], "rev-parse", "HEAD")
+        f.stamp(t["wt"])
+        f.receipt("T", RUN_DIR % tip[:8], "strand", tip, "GREEN")
+        rc, out, err = f.merge(["T"])
+        self.assertEqual(rc, 0, err)
+        closed = [c for c in f.gh_calls() if c[:2] == ["issue", "close"]]
+        self.assertEqual(sorted(c[2] for c in closed), ["201", "202"], out + err)
+        c1 = [c for c in closed if c[2] == "201"][0]
+        self.assertIn("Gated and merged in the stack `T`.", c1[4])
+        self.assertNotIn("left open", out + err)
 
     def test_a_strand_outside_any_stack_still_needs_its_receipt(self):
         f = self.f

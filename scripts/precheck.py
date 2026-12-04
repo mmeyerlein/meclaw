@@ -130,12 +130,23 @@ station would grade it anyway:
                     cell reads), never a list of paths. A diff that touches
                     the check, its rules or its baseline grades the whole
                     scope; a baseline entry the tree lost is then a NOTE.
+    text-width      an ADDED line of a public text the export carries that is
+                    wider than its form: a prose line of a `docs/**` or
+                    `templates/**/README.md` page over 120 characters, where the
+                    page is wrapped (a paragraph runs over two lines -- a page
+                    written one paragraph per line has no width to keep); a
+                    `///`/`//!` line of a crate source over 100 (GH #1688,
+                    Leser form K7). Tables and code blocks are not prose.
 
 NOTE -- read, do not stop. These are the review findings that repeat, and a
 note before the review is a fix round saved:
 
     changelog-mark  a release block that names no issue, beside a diff that
                     changes a crate or a template version.
+    changelog-missing
+                    a crate (`Cargo.toml`) or template (`template.json`)
+                    version this diff moves while CHANGELOG.md is not in the
+                    diff (GH #1688, Leser form K1).
     since-sentence  a `since <version>` in a template README naming a version
                     NEWER than that template's own: a sentence written for a
                     release that has not happened (§ 4a).
@@ -175,6 +186,7 @@ rules nor anything they grade.
 USAGE
 =====
     precheck.py (--files-from FILE | --files PATH...) [--repo DIR]
+    precheck.py --close WAVE_DIR      the close check of a wave folder
 
 `--files-from -` reads paths from stdin, one per line. Output is one line per
 finding:
@@ -231,6 +243,8 @@ REASONING_EFFORT_RULES = os.path.join("workshop", "tools", "check_reasoning_effo
 # Roots that never travel (the export's FORBIDDEN_PREFIX). A file under one of
 # them may carry anything: R5 is about the tree that is published.
 NEVER_TRAVELS = re.compile(r"^(plans|ideas|archive|workshop)/")
+# Where a repository without an export (soul2me, orga-hive) keeps its plans.
+SATELLITE_PLANS = "docs/plans/"
 
 _ADR = re.compile(r"^plans/adr/\d{4}-.*\.md$")
 _ISSUE_MARK = re.compile(r"#\d+")
@@ -1002,7 +1016,9 @@ def _travels(export, path):
     if NEVER_TRAVELS.match(path):
         return False
     if export is None:
-        return True
+        # A satellite (no export) keeps its wave folders under `docs/plans/`
+        # (D82 close #1712: text-width graded its reports at 120 columns).
+        return not path.startswith(SATELLITE_PLANS)
     if getattr(export, "is_forbidden", lambda _p: False)(path):
         return False
     if path in getattr(export, "ROOT_FILES", ()):
@@ -1105,13 +1121,151 @@ def _tests_reading(repo, path):
     return out
 
 
+# --- width of the public texts (GH #1688) ------------------------------------
+#
+# Leser form K7: a guide review counted lines of 128-160 characters, a doc
+# comment broke mid-sentence. What a machine knows for sure is the width of a
+# line; whether a page keeps one is the page's own form -- a page written one
+# paragraph per line has no width to keep, a wrapped one does.
+
+MD_WIDTH = 120
+DOC_COMMENT_WIDTH = 100     # rustfmt's max_width, which rustfmt leaves to comments
+_DOC_COMMENT = re.compile(r"^\s*//[/!]")
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_LIST_OR_HEAD = re.compile(r"^\s*(?:[-*+>#]|\d+[.)])\s")
+
+
+def _md_prose(text):
+    """{line number: line} of the prose of a markdown page: no fence, no table row."""
+    out, fence = {}, False
+    for n, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+            continue
+        if not fence and not line.lstrip().startswith("|"):
+            out[n] = line
+    return out
+
+
+def _wide_by_url(line):
+    """True when one unbreakable token (a URL, a link target) alone makes
+    `line` wider than `MD_WIDTH` (D82 close #1712): the rest fits."""
+    tokens = line.split()
+    return any("://" in t and len(line) - len(t) <= MD_WIDTH for t in tokens)
+
+
+def _wrapped(prose):
+    """A page whose author wraps: one paragraph runs over two lines."""
+    return any(prose.get(n) and prose.get(n + 1) and prose[n].strip() and prose[n + 1].strip()
+               and not _LIST_OR_HEAD.match(prose[n + 1]) and not prose[n].lstrip().startswith("#")
+               for n in prose)
+
+
+def _added_lines(repo, base, paths):
+    """{path: line numbers this diff adds against `base`} for `paths` -- every
+    line of a file `base` does not have. One `git diff`, one `git ls-tree`."""
+    res = subprocess.run(["git", "-C", repo, "diff", "-U0", "--no-color", "--no-renames", base, "--"]
+                         + list(paths), capture_output=True, text=True)
+    added, path = collections.defaultdict(set), None
+    for line in (res.stdout if res.returncode == 0 else "").splitlines():
+        if line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else None
+            continue
+        m = _HUNK.match(line)
+        if m and path:
+            start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+            added[path].update(range(start, start + count))
+    res = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "--name-only", base, "--"] + list(paths),
+                         capture_output=True, text=True)
+    known = set(res.stdout.splitlines()) if res.returncode == 0 else set(paths)
+    for p in paths:
+        if p not in known and p not in added:
+            text = _read(os.path.join(repo, p)) or ""
+            added[p] = set(range(1, len(text.splitlines()) + 1))
+    return added
+
+
+def check_text_width(files, repo):
+    """An added line of a public text the export carries, wider than its form:
+    `docs/**` and `templates/**/README.md` pages that are wrapped (MD_WIDTH),
+    `///` and `//!` lines in crate sources (DOC_COMMENT_WIDTH)."""
+    texts = [f for f in files
+             if (f.endswith(".md") and (f.startswith("docs/") or
+                                        (f.startswith("templates/") and f.endswith("/README.md"))))
+             or (f.startswith("crates/") and f.endswith(".rs"))]
+    export = _export(repo)
+    texts = [f for f in texts if _travels(export, f)]
+    if not texts:
+        return
+    base = _base(repo)
+    if not base:
+        return
+    added_in = _added_lines(repo, base, texts)
+    for path in texts:
+        added = added_in.get(path)
+        if not added:
+            continue
+        text = _read(os.path.join(repo, path))
+        if text is None:
+            continue
+        if path.endswith(".rs"):
+            lines = dict(enumerate(text.splitlines(), 1))
+            wide = [(n, len(lines[n])) for n in sorted(added) if n in lines
+                    and _DOC_COMMENT.match(lines[n]) and len(lines[n]) > DOC_COMMENT_WIDTH]
+            width = DOC_COMMENT_WIDTH
+        else:
+            prose = _md_prose(text)
+            if not _wrapped(prose):
+                continue
+            wide = [(n, len(prose[n])) for n in sorted(added)
+                    if n in prose and len(prose[n]) > MD_WIDTH and not _wide_by_url(prose[n])]
+            width = MD_WIDTH
+        for n, size in wide:
+            yield Finding("RED", "text-width",
+                          "%s:%d is %d characters wide, the text keeps %d -- wrap it"
+                          % (path, n, size, width))
+
+
+# --- a moved version without its CHANGELOG line (GH #1688) -----------------------
+
+_CARGO_VERSION = re.compile(r'^version\s*=\s*"([^"]+)"', re.MULTILINE)
+_JSON_VERSION = re.compile(r'"version"\s*:\s*"([^"]+)"')
+
+
+def _show(repo, rev, path):
+    res = subprocess.run(["git", "-C", repo, "show", "%s:%s" % (rev, path)],
+                         capture_output=True, text=True)
+    return res.stdout if res.returncode == 0 else None
+
+
+def check_changelog_missing(files, repo):
+    """A crate or template version this diff moves, without CHANGELOG.md in it."""
+    if "CHANGELOG.md" in files:
+        return
+    marked = [(f, _CARGO_VERSION) for f in files if re.match(r"^(crates/[^/]+/)?Cargo\.toml$", f)]
+    marked += [(f, _JSON_VERSION) for f in files if re.match(r"^templates/[^/]+/template\.json$", f)]
+    if not marked:
+        return
+    base = _base(repo)
+    if not base:
+        return
+    for path, pattern in marked:
+        now, old = _read(os.path.join(repo, path)), _show(repo, base, path)
+        m_now = pattern.search(now or "")
+        m_old = pattern.search(old or "")
+        if m_now and m_old and m_now.group(1) != m_old.group(1):
+            yield Finding("NOTE", "changelog-missing",
+                          "%s moves its version %s -> %s and CHANGELOG.md is not in the diff"
+                          % (path, m_old.group(1), m_now.group(1)))
+
+
 NATIVE_CHECKS = (check_fmt, check_sheet_cap, check_adr_pinned_by, check_root_files,
                  check_docs_twin, check_reasoning_effort, check_test_bans,
                  check_testing_rules, check_changelog_mark,
                  check_since_sentence, check_since_doc, check_run_artefact,
                  check_plan_cap, check_name_pattern, check_kdf_off_worker,
                  check_recheck_mode, check_wave_name, check_wall_clock,
-                 check_fixed_caps)
+                 check_fixed_caps, check_text_width, check_changelog_missing)
 
 
 def _lock_check(name, fn):
@@ -1165,9 +1319,16 @@ def main(argv=None):
     src.add_argument("--files-from", metavar="FILE",
                      help="read paths from FILE, one per line ('-' = stdin)")
     src.add_argument("--files", nargs="*", metavar="PATH", help="paths on the argv")
+    src.add_argument("--close", metavar="WAVE_DIR",
+                     help="the close check of a wave folder (`close_problems`) instead of a diff")
     ap.add_argument("--repo", default=REPO_ROOT, help="the tree to read (default: this one)")
     args = ap.parse_args(argv)
 
+    if args.close is not None:
+        problems = close_problems(args.close)
+        for p in problems:
+            print("RED close: %s" % p)
+        return 1 if problems else 0
     if args.files_from is not None:
         stream = sys.stdin if args.files_from == "-" else open(args.files_from, encoding="utf-8")
         with stream if args.files_from != "-" else _null_ctx(stream) as fh:
@@ -1192,6 +1353,238 @@ class _null_ctx:
 
     def __exit__(self, *exc):
         return False
+
+
+
+# --- report references (GH #1688) --------------------------------------------------------
+#
+# What a strand report names, against what a machine knows: a commit is in the
+# object store, a path is on disk (or on master, for a path the strand removed),
+# a gate run lies in the gate archive of the wave. No word of the report is
+# judged -- only names of a fixed shape are read (owner, 23.10.: meaning is a
+# model's call, never a word list's). W2 alone had three review findings of this
+# class: a commit that did not exist, a file not in the folder, a run that was
+# another one (Leser form § 2, K2).
+
+REPORT_RUN = re.compile(r"(?<![\w-])(?:test-)?\d{8}T\d{6}Z-[0-9a-f]{8}(?![\w-])")
+# A short (7 to 12) or full (40) hex name holding a letter and a digit, not
+# part of a word, a path, a file name or an id with dashes (a uuid, a run);
+# 16 hex digits are a content key, not a commit. Bound to a key (`lock=`,
+# `t1~`, `sha256:`) or cut with an ellipsis (`cbe5a7a0…`) it is a content
+# hash, never a commit (review A-2 I2).
+_SHA_BODY = r"(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)(?:[0-9a-f]{40}|[0-9a-f]{7,12})"
+REPORT_SHA = re.compile(r"(?<![\w/.=~:#@-])" + _SHA_BODY + r"(?![\w/-])(?!\.\w)(?!\u2026|\.\.\.)")
+# A range `a..b` (or `a...b`) names two commits by its form: each side plain hex,
+# a head of digits only is a commit too (d82 closefix, #1712).
+_RANGE_SIDE = r"(?:[0-9a-f]{40}|[0-9a-f]{7,12})"
+REPORT_RANGE = re.compile(r"(?<![\w/.=~:#@-])(" + _RANGE_SIDE + r")\.{2,3}(" + _RANGE_SIDE + r")(?![\w/-])")
+# Only the form says a hex name is a commit (owner 23.10.: no word list): the
+# length git abbreviates a commit to in this kit (`--short=10`) or more, a
+# range, or a line of the head-block keys the merge reads commits from. A
+# shorter name in prose (a live id, a tree hash, a key) is not read.
+REPORT_SHA_LEN = 10
+_SHA_KEY_LINE = re.compile(r"^\s*(?:commits|basis)\s*:", re.M)
+# A path is a backticked token with a slash whose last part has a file suffix
+# -- `talky/errors` (a cell) or `w1/kit` (a branch) are not paths. A
+# trailing `:<line>` or `:<from>-<to>` is the place in the file. A relative
+# path counts only when its first part is an entry of a root: `voice/cell.rs`
+# is short for a crate path no machine can complete, `scratchpad/x.py` lives
+# in a session -- neither is read.
+REPORT_PATH = re.compile(r"`([^`\s]+)`")
+_PATH_SHAPE = re.compile(r"^[\w.~/+@-]*/[\w.+@-]*\.[A-Za-z0-9]{1,8}$")
+_PATH_PLACE = re.compile(r"(?::\d+(?:[-\u2013,]\d+)*)+$")
+
+
+def report_names(text):
+    """`(shas, paths, runs)` a report text names, each in order of first use."""
+    runs = list(dict.fromkeys(REPORT_RUN.findall(text)))
+    rest = REPORT_RUN.sub(" ", text)
+    shas = [s for pair in REPORT_RANGE.findall(rest) for s in pair]
+    rest = REPORT_RANGE.sub(" ", rest)
+    for line in rest.split("\n"):
+        keyed = _SHA_KEY_LINE.match(line) is not None
+        shas += [s for s in REPORT_SHA.findall(line) if keyed or len(s) >= REPORT_SHA_LEN]
+    shas = list(dict.fromkeys(shas))
+    paths = []
+    for token in REPORT_PATH.findall(text):
+        token = _PATH_PLACE.sub("", token).rstrip(".,;")
+        # `collector@x.y.z`: a versioned ref (`<name>@<version>`), not a file
+        if _PATH_SHAPE.match(token) and ".." not in token.split("/") and token not in paths \
+                and "@" not in token.rsplit("/", 1)[-1]:
+            paths.append(token)
+    return shas, paths, runs
+
+
+def _in_history(repo, base, paths):
+    """Did a commit of `base` or of any other ref ever hold one of `paths`? A
+    report names the file its strand removed (review A-2 I2: `entity_stop_de.jsonl`,
+    `straenge/seiten-b.json` of a helper branch)."""
+    res = subprocess.run(["git", "-C", repo, "log", "-1", "--format=%H", base, "--all", "--"] + list(paths),
+                         capture_output=True, text=True)
+    return res.returncode == 0 and bool(res.stdout.strip())
+
+
+def _missing_objects(repo, names):
+    """The names of `names` that `git cat-file --batch-check` does not find
+    in `repo` (an ambiguous short name exists)."""
+    if not names:
+        return set()
+    res = subprocess.run(["git", "-C", repo, "cat-file", "--batch-check"],
+                         input="".join(n + "\n" for n in names),
+                         capture_output=True, text=True)
+    if res.returncode != 0:
+        return set(names)
+    return {ln.rsplit(" ", 1)[0] for ln in res.stdout.splitlines() if ln.endswith(" missing")}
+
+
+def report_refs(text, repo, roots, archives, base="master", siblings=(), notes=None):
+    """Problems of a report text: a named commit in neither `repo` nor one of
+    `siblings` (the set repositories of the kit), a named path under none of
+    `roots` (absolute and `~/` paths as they are) nor on `base`, a named run
+    under none of `archives` (`<archive>/<strand>/<run>`, the gate archive of
+    the wave) nor the archive of another wave of the repository. Empty when
+    every name holds. A commit no present repository has while a sibling is
+    missing on this machine cannot be judged: it goes to
+    `notes` (a list, when given), not into the problems."""
+    shas, paths, runs = report_names(text)
+    unknown = [s for s in shas if s in _missing_objects(repo, shas)]
+    present = [s for s in siblings if os.path.isdir(s)]
+    for sib in present:
+        unknown = [s for s in unknown if s in _missing_objects(sib, unknown)]
+    absent = [s for s in siblings if s not in present]
+    if absent:
+        if notes is not None:
+            notes += ["names commit %s, which is not in the repository nor in a sibling on this "
+                      "machine (missing here: %s)" % (s, ", ".join(absent)) for s in unknown]
+        unknown = []
+    problems = ["names commit %s, which is not in the repository nor in a sibling (%s)"
+                % (s, ", ".join(siblings) or "none") for s in unknown]
+    # A crate writes its own paths from the crate root (`tests/voice/x.rs`):
+    # those resolve under `crates/<crate>/` too.
+    crates = sorted({os.path.join("crates", c) for r in roots if os.path.isdir(os.path.join(r, "crates"))
+                     for c in os.listdir(os.path.join(r, "crates"))})
+    # A wave folder among the roots is a folder of the repository: a path
+    # relative to it is looked up on `base` and in the history under its prefix.
+    prefixes = [""] + sorted({os.path.relpath(r, top) for r in roots for top in roots
+                              if r != top and r.startswith(top.rstrip("/") + "/")})
+    unfound = []
+    for p in paths:
+        if p.startswith(("/", "~")):
+            full = os.path.expanduser(p)
+            # `/opt/meclaw/...` of a host: a tree this machine does not hold is
+            # judged nowhere (its first two FOLDERS are not here; of `/tmp/x.log`
+            # only `/tmp` -- the file itself is never the judge, D82 close #1712)
+            parts = full.strip("/").split("/")
+            here = os.path.isdir(os.path.join("/", *parts[:min(2, len(parts) - 1)]))
+            if here and not os.path.exists(full):
+                problems.append("names path %s, which does not exist" % p)
+            continue
+        rel = p[2:] if p.startswith("./") else p
+        if not any(os.path.exists(os.path.join(r, rel.split("/")[0])) for r in roots):
+            continue
+        forms = [os.path.join(x, f) for x in prefixes
+                 for f in [rel] + [os.path.join(c, rel) for c in crates]]
+        # a set repository's path (`scripts/strand.py` of soul2me) is found there
+        if not any(os.path.exists(os.path.join(r, f)) for r in list(roots) + present for f in forms):
+            unfound.append((rel, forms))
+    gone = _missing_objects(repo, ["%s:%s" % (base, f) for _, forms in unfound for f in forms])
+    unfound = [(p, forms) for p, forms in unfound
+               if all("%s:%s" % (base, f) in gone for f in forms) and not _in_history(repo, base, forms)]
+    if absent and notes is not None:
+        notes += ["names path %s, which is not in the repository nor in a sibling on this machine "
+                  "(missing here: %s)" % (p, ", ".join(absent)) for p, _ in unfound]
+    problems += ["names path %s, which is neither in the tree nor on %s" % (p, base)
+                 for p, _ in unfound if not absent]
+    # A run counts when it lies in the gate archive of any wave of the
+    # repository (OR-d82.rahmen.4): a report cites the red trace of a real run
+    # of another wave; a run in no archive is red.
+    import glob
+    tops = list(roots) + [os.path.dirname(os.path.dirname(os.path.dirname(a))) for a in archives]
+    every = list(dict.fromkeys(list(archives) + sorted(
+        d for t in tops for d in glob.glob(os.path.join(t, "plans", "*", "receipts")))))
+    for run in runs:
+        if not any(os.path.isdir(os.path.join(a, s, run))
+                   for a in every if os.path.isdir(a) for s in os.listdir(a)):
+            problems.append("names gate run %s, which is in the gate archive of no wave (%s)"
+                            % (run, ", ".join(archives) or "none"))
+    return problems
+
+
+
+# --- the close check of a wave folder (GH #1688) ----------------------------------
+#
+# Leser form K6: at the close of W2 the anchor files a plan named were not in
+# the folder (close-w2 M3) and four review files lay there twice, byte-equal
+# (M5). Both are facts of the folder, no word of a text is judged.
+
+CLOSE_FILES = ("README.md", "ledger.md")
+# Archives copy by design (a run's `last-strand.json` is its receipt again).
+CLOSE_ARCHIVES = ("receipts", "orga-export")
+_ANCHOR_NAME = re.compile(r"`(?:plans/[^/`]+/)?(anker/[^`\s]+?)(?::\d+(?:-\d+)?)?`")
+
+
+_SUB_WAVE = re.compile(r"^(.+)-\d+-\d{4}-\d{2}-\d{2}$")
+
+
+def _parent_ledger(wave_dir):
+    """The ledger of a sub-wave's parent (`d51-3-<date>` → `d51-<date>/ledger.md`;
+    D82 close #1712): a sub-wave keeps no ledger of its own, and wave.py reads
+    it as optional. None for a wave that is no sub-wave or has no such parent."""
+    m = _SUB_WAVE.match(os.path.basename(os.path.normpath(wave_dir)))
+    plans = os.path.dirname(os.path.normpath(wave_dir))
+    if not m or not os.path.isdir(plans):
+        return None
+    for name in sorted(os.listdir(plans)):
+        if re.fullmatch(re.escape(m.group(1)) + r"-\d{4}-\d{2}-\d{2}", name) \
+                and os.path.isfile(os.path.join(plans, name, "ledger.md")):
+            return os.path.join(plans, name, "ledger.md")
+    return None
+
+
+def close_problems(wave_dir):
+    """What the wave folder lacks at its close, or holds twice: its own files
+    (`CLOSE_FILES`), the report of each strand file, every `anker/` file its
+    plan texts name, and no two byte-equal files outside its archives."""
+    import hashlib
+    # `wave close` hands over a pathlib.Path; os.walk yields str tops, and the
+    # archive skip below compares them (d82 closefix, #1712)
+    wave_dir = os.fspath(wave_dir)
+    if not os.path.isdir(wave_dir):
+        return ["%s is no wave folder" % wave_dir]
+    problems = ["%s is missing" % os.path.join(wave_dir, f)
+                for f in CLOSE_FILES if not os.path.isfile(os.path.join(wave_dir, f))
+                and not (f == "ledger.md" and _parent_ledger(wave_dir))]
+    sdir = os.path.join(wave_dir, "straenge")
+    for name in sorted(os.listdir(sdir)) if os.path.isdir(sdir) else ():
+        if name.endswith(".json"):
+            report = os.path.join("berichte", name[:-5] + ".md")
+            if not os.path.isfile(os.path.join(wave_dir, report)):
+                problems.append("strand %s has no report %s" % (name[:-5], report))
+    texts = [os.path.join(wave_dir, f) for f in sorted(os.listdir(wave_dir)) if f.endswith(".md")]
+    pdir = os.path.join(wave_dir, "plan-parts")
+    texts += [os.path.join(pdir, f) for f in sorted(os.listdir(pdir)) if f.endswith(".md")] \
+        if os.path.isdir(pdir) else []
+    named = []
+    for path in texts:
+        for rel in _ANCHOR_NAME.findall(_read(path) or ""):
+            if rel not in named and re.fullmatch(r"anker/[\w./+-]+", rel):
+                named.append(rel)
+    problems += ["names %s, which is not in the wave folder" % rel for rel in named
+                 if not os.path.exists(os.path.join(wave_dir, rel))]
+    seen = collections.defaultdict(list)
+    for top, dirs, names in os.walk(wave_dir):
+        if top == wave_dir:
+            dirs[:] = [d for d in dirs if d not in CLOSE_ARCHIVES]
+        dirs.sort()
+        for name in sorted(names):
+            path = os.path.join(top, name)
+            if os.path.islink(path) or not os.path.getsize(path):
+                continue
+            with open(path, "rb") as fh:
+                seen[hashlib.sha256(fh.read()).hexdigest()].append(os.path.relpath(path, wave_dir))
+    problems += ["%s are byte-equal -- keep one" % " and ".join(paths)
+                 for paths in seen.values() if len(paths) > 1]
+    return problems
 
 
 if __name__ == "__main__":

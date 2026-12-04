@@ -214,7 +214,10 @@
         {
           "from": ".",
           "to": "./enrol",
-          "condition": "has(hop.route) && hop.route == 'in_propose_ack' && has(context.sa_enrol) && context.sa_enrol != ''"
+          "condition": "has(hop.route) && hop.route == 'in_propose_ack' && has(context.sa_enrol) && context.sa_enrol != ''",
+          "modifier": {
+            "restore_ttl": true
+          }
         },
         {
           "from": "./enrol",

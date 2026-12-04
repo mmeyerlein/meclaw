@@ -46,19 +46,8 @@ use std::path::{Path, PathBuf};
 /// `talky/decide` (GH #1247) is the same decisions road on every turn: its
 /// `./collector` stops waiting for the route stamp after `route_wait_ms` (the one
 /// bound of the wait, GH #1562), so its 3 s is a deadline.
-/// `talky/screen_model` (#1279) judges the screen form beside the route stamp: a
-/// form later than the turn is about a screen the person no longer sees.
-/// `talky/second_judge` (D54g GH #1506) sharpens an unsure route stamp: its
-/// operation timeout bounds its one call and stays under the wait of a
-/// sharpened turn (`./route` `second_wait_ms`), after which a verdict stamps
-/// nothing.
-const DEADLINE_CELLS: &[&str] = &[
-    "presenter/decide",
-    "display/judge",
-    "talky/decide",
-    "talky/screen_model",
-    "talky/second_judge",
-];
+/// GH #1718: `talky/second_judge` (D54g GH #1506) is gone, and its row with it.
+const DEADLINE_CELLS: &[&str] = &["presenter/decide", "display/judge", "talky/decide"];
 
 /// The slowest measured decision of the decisions road (its measurement,
 /// eight in parallel, 2026-10-02, `E_parallel_8.max` 1006.8 ms; the live wire with 41

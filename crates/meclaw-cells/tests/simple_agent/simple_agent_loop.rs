@@ -906,12 +906,25 @@ pub(crate) async fn wait_route(h: &ColonyHandle, from: &str, to: &str, route: &s
     }
 }
 
+/// The `identity_entries` of the test agent for `simple-agent@3`'s enrolment
+/// (GH #1553, affinity 4: the identity is entries, no document): the names Ava
+/// and Quill and one `core` entry carrying `core`.
+pub(crate) fn identity_entries(core: &str) -> Value {
+    json!([
+        {"class": "name", "value": {"part": "first", "text": "Ava"}},
+        {"class": "name", "value": {"part": "last", "text": "Quill"}},
+        {"class": "core", "value": {"text": core}}
+    ])
+}
+
 /// The AIEOS protocol version of the test persona. Spelled in two halves: as
 /// one literal it equals the version of `templates/simple-agent`, and the
 /// merge point's cascade check (`cascade-dry`) reads any such literal in a file
 /// that names the template as a template pin that the bump would leave behind.
 const AIEOS_VERSION: &str = concat!("1.1", ".0");
 
+/// The AIeOS seed of the frozen `simple-agent@1.1.4` door only (its `aieos`
+/// param); `@3` enrols `identity_entries`.
 pub(crate) fn aieos(motivation: &str) -> Value {
     json!({"standard": {"protocol": "AIEOS", "version": AIEOS_VERSION},
            "metadata": {"instance_id": "ava-1"},

@@ -1264,3 +1264,217 @@ async fn a_round_with_the_conversation_events_on_leaves_only_declared_dead_lette
     );
     lab.h.shutdown().await;
 }
+
+/// OR-W4-39 (orga lab, six rounds red: `hive_no_route .../member/affinity/gate
+/// -> member route=entry_changed`): a member of the library with no judge and no
+/// reader of its record wired -- no `character` -- writes an entity whose name
+/// becomes a valid `name` entry, and nothing leaves on `entry_changed` or
+/// `entry_proposed`, so nothing dead-letters on them. The gate sends either
+/// lane only while its knob is on, and the knob is set where the edge to a
+/// consumer is drawn (the `stamp_out` pattern). The ack of the write is the
+/// event the absence is read after: the gate emits the announcement before
+/// the ack in one emission, and the sentinel follows both. Red before: the
+/// change climbed member, org and shell and ended at `/os` as `hive_no_route`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_without_a_consumer_changes_an_entry_without_a_dead_letter() {
+    if !shipped() {
+        return;
+    }
+    let lab = Lab::boot().await;
+    let mut dead = lab.drain().await;
+    lab.shell().await;
+    lab.grow(
+        "org",
+        json!({"scope": "/os", "level": "org", "name": ORG, "template": pin("org")}),
+    )
+    .await;
+    lab.grow(
+        "member",
+        json!({"scope": "/os/orgs/lab", "level": "member", "name": MEMBER,
+               "template": pin("member")}),
+    )
+    .await;
+    dead.extend(lab.drain().await);
+
+    let mark = lab.mark().await;
+    let op = json!({"op": "upsert_entity", "entity_id": "entity:dana", "kind": "person",
+                    "display_name": "Dana Moss", "owner_member": "member:member"});
+    lab.h
+        .send(
+            MessageBuilder::new(Path::new(MEMBER_PATH))
+                .hop(as_map(&json!({"route": "in_propose"})))
+                .context(as_map(
+                    &json!({"actor": "member:member", "audience_set": AUDIENCE}),
+                ))
+                .body(Body::Inline(json!({"messages": [
+                    {"origin": "assistant", "type": "tool_call", "id": "gh974-upsert",
+                     "text": op.to_string()}]})))
+                .build(),
+        )
+        .await;
+    lab.wait_hop(
+        &mark,
+        "the gate's accepted ack of the upsert at the top",
+        &[MEMBER_PATH],
+        |to, hop| to == "/os" && hop["route"] == "ack" && hop["outcome"] == "accepted",
+    )
+    .await;
+    let hits = lab.sentinel(&mut dead).await;
+    assert_eq!(hits.len(), 1, "the sentinel: {:#?}", say(&hits));
+    report("entry", &dead);
+    let entry: Vec<String> = dead
+        .iter()
+        .filter(|d| d.route == "entry_changed" || d.route == "entry_proposed")
+        .map(Dead::say)
+        .collect();
+    assert!(
+        entry.is_empty(),
+        "a member with no consumer of its record dead-lettered an entry lane: {entry:#?}"
+    );
+    lab.h.shutdown().await;
+}
+
+/// GH #1723: the one library member grown with its record's change lane on
+/// (`affinity/gate` `changes_out` "1", the knob a reader's edge needs) and
+/// `over` on top, plus the lab's probe connector at `reader` under `scope`,
+/// fed by `from` on `entry_changed`. Returns the lab after the shell, the org,
+/// the member and the reader stand.
+async fn grown_with_a_reader(over: Value, scope: &str, from: &str) -> (Lab, Vec<Dead>) {
+    let lab = Lab::boot().await;
+    let mut dead = lab.drain().await;
+    lab.shell().await;
+    lab.grow(
+        "org",
+        json!({"scope": "/os", "level": "org", "name": ORG, "template": pin("org")}),
+    )
+    .await;
+    let mut gate = json!({"changes_out": "1"});
+    for (k, v) in over.as_object().into_iter().flatten() {
+        gate[k.as_str()] = v.clone();
+    }
+    lab.grow(
+        "member",
+        json!({"scope": "/os/orgs/lab", "level": "member", "name": MEMBER,
+               "template": pin("member"),
+               "override_params": {"affinity/gate": gate}}),
+    )
+    .await;
+    let out = lab
+        .apply(json!({"manifest": [{"scope": scope, "ctx": {}, "diff": {
+            "add_nodes": [{"name": "reader", "template": format!("{PROBE_CHANNEL}@1.0.0")}],
+            "add_edges": [{"from": from, "to": "./reader",
+                           "condition": "has(hop.route) && hop.route == 'entry_changed'"}]}}]}))
+        .await;
+    assert!(out.is_committed(), "the reader must stand: {out:?}");
+    dead.extend(lab.drain().await);
+    (lab, dead)
+}
+
+/// GH #1723: write an entity whose name becomes a valid `name` entry through
+/// the member's own door, and wait for the gate's ack at the top.
+async fn upsert_dana(lab: &Lab) -> Mark {
+    let mark = lab.mark().await;
+    let op = json!({"op": "upsert_entity", "entity_id": "entity:dana", "kind": "person",
+                    "display_name": "Dana Moss", "owner_member": "member:member"});
+    lab.h
+        .send(
+            MessageBuilder::new(Path::new(MEMBER_PATH))
+                .hop(as_map(&json!({"route": "in_propose"})))
+                .context(as_map(
+                    &json!({"actor": "member:member", "audience_set": AUDIENCE}),
+                ))
+                .body(Body::Inline(json!({"messages": [
+                    {"origin": "assistant", "type": "tool_call", "id": "gh1723-upsert",
+                     "text": op.to_string()}]})))
+                .build(),
+        )
+        .await;
+    lab.wait_hop(
+        &mark,
+        "the gate's accepted ack of the upsert at the top",
+        &[MEMBER_PATH],
+        |to, hop| to == "/os" && hop["route"] == "ack" && hop["outcome"] == "accepted",
+    )
+    .await;
+    mark
+}
+
+/// GH #1723 (a): a member whose reader of the record sits INSIDE it (the
+/// product's `character`) and that set no rim knob keeps the change inside.
+/// The inner reader gets `entry_changed` -- the positive receipt -- and no
+/// copy climbs past the member's rim, so nothing dead-letters on an entry lane.
+/// Red before: the level carried every `entry_changed` out on `.`
+/// unconditionally, and the second copy ended as `hive_no_route` at the top.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gh1723_an_inner_reader_keeps_the_change_inside_the_member() {
+    if !shipped() {
+        return;
+    }
+    let (lab, mut dead) = grown_with_a_reader(json!({}), MEMBER_PATH, "./affinity").await;
+    let mark = upsert_dana(&lab).await;
+    let reader = format!("{MEMBER_PATH}/reader");
+    let (_, _, body) = lab
+        .wait(
+            &mark,
+            "the change at the reader inside the member",
+            &[MEMBER_PATH],
+            |(to, route, _)| *to == reader && route == "entry_changed",
+        )
+        .await;
+    assert!(
+        body.contains("entity:dana"),
+        "the change names the entity: {body}"
+    );
+    let hits = lab.sentinel(&mut dead).await;
+    assert_eq!(hits.len(), 1, "the sentinel: {:#?}", say(&hits));
+    let out: Vec<String> = lab
+        .since(&mark, None)
+        .await
+        .iter()
+        .map(delivery)
+        .filter(|(to, route, _)| route == "entry_changed" && !to.starts_with(MEMBER_PATH))
+        .map(|(to, _, _)| to)
+        .collect();
+    assert!(
+        out.is_empty(),
+        "no copy of the change leaves the member: {out:?}"
+    );
+    let entry: Vec<String> = dead
+        .iter()
+        .filter(|d| {
+            ["entry_changed", "entry_proposed", "entries_result"].contains(&d.route.as_str())
+        })
+        .map(Dead::say)
+        .collect();
+    assert!(
+        entry.is_empty(),
+        "an inner reader leaves no dead letter: {entry:#?}"
+    );
+    lab.h.shutdown().await;
+}
+
+/// GH #1723 (b): the same member with the rim knob on (`entries_rim` "1")
+/// hands the change OUT: a reader beside the member in its org gets
+/// `entry_changed`, read positively at that reader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gh1723_with_the_rim_knob_on_the_change_reaches_a_reader_outside() {
+    if !shipped() {
+        return;
+    }
+    let (lab, _dead) =
+        grown_with_a_reader(json!({"entries_rim": "1"}), "/os/orgs/lab", "./members").await;
+    let mark = upsert_dana(&lab).await;
+    let (_, _, body) = lab
+        .wait(
+            &mark,
+            "the change at the reader outside the member",
+            &[MEMBER_PATH, "/os/orgs/lab"],
+            |(to, route, _)| to == "/os/orgs/lab/reader" && route == "entry_changed",
+        )
+        .await;
+    assert!(
+        body.contains("entity:dana"),
+        "the change names the entity: {body}"
+    );
+    lab.h.shutdown().await;
+}

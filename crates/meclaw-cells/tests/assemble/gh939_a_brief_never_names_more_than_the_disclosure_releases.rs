@@ -88,19 +88,37 @@ fn store_reply(asked: &Value, rows: Value) -> Value {
     })
 }
 
-/// Jonas Peter Berg, called Jo, recorded as "Jonas Berg": four name parts, a
-/// channel style, an agent's own brain -- each released or not per case.
-fn answer_of(op: &Value, released: &[&str]) -> Value {
-    let aieos = json!({
-        "identity": {"names": {"first": "Jonas", "middle": "Peter", "last": "Berg",
-                               "nickname": "Jo"}},
-        "motivations": {"core_drive": "keep the choir singing"},
-        "interests": {"hobbies": ["choir"]},
-        "linguistics": {"text_style": {"formality": "casual"}}
-    });
-    let mx = json!({"brain": {"identity": {"soul": "a calm voice"}}});
+/// Jonas Peter Berg, called Jo, recorded as "Jonas Berg": four name entries,
+/// each released to this round or not (`parts`), a channel persona, an agent's
+/// own brain -- each released or not per case (`released`, disclosure paths).
+/// A name part outside `parts` is held by the record with no audience set, so
+/// no round may read it (R-AF-3, fail-closed).
+fn answer_of(op: &Value, released: &[&str], parts: &[&str]) -> Value {
+    let mx = json!({"brain": {"identity": {"soul": "a calm voice"}},
+                    "channel_personas": {CHANNEL: "casual, short sentences"}});
     let entity = json!({"entity_id": SUBJECT, "kind": "person", "display_name": "Jonas Berg",
-                        "status": "active", "aieos": aieos.to_string(), "mx": mx.to_string()});
+                        "status": "active", "mx": mx.to_string()});
+    let entries: Vec<Value> = [
+        ("en-1", "first", "Jonas"),
+        ("en-2", "middle", "Peter"),
+        ("en-3", "last", "Berg"),
+        ("en-4", "nickname", "Jo"),
+    ]
+    .iter()
+    .map(|(id, part, text)| {
+        let round = parts.contains(part).then(|| json!(["*"]).to_string());
+        json!({"id": id, "entity_ref": SUBJECT, "class": "name",
+               "value": json!({"part": part, "text": text}).to_string(),
+               "origin": "said", "status": "valid", "audience_set": round,
+               "release": "companion", "purpose": "[]", "supersedes": "", "superseded_by": "",
+               "valid_from": "", "valid_until": "", "expires_at": "",
+               "recorded_at": "2026-09-25T00:00:00Z"})
+    })
+    .collect();
+    let mut paths: Vec<&str> = released.to_vec();
+    if !parts.is_empty() {
+        paths.push("entry:name");
+    }
     match (
         op["operation"].as_str().unwrap_or_default(),
         op["table"].as_str().unwrap_or_default(),
@@ -113,11 +131,23 @@ fn answer_of(op: &Value, released: &[&str]) -> Value {
             }
             json!([row])
         }
+        ("select", "entries") => {
+            let classes = op["where"]["class"]["in"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            Value::Array(
+                entries
+                    .into_iter()
+                    .filter(|e| classes.contains(&e["class"]))
+                    .collect(),
+            )
+        }
         ("select", "trust") => {
             json!([{"level": "known", "decided_at": "2026-09-25T00:00:00.000000Z"}])
         }
         ("select", "disclosure") => Value::Array(
-            released
+            paths
                 .iter()
                 .map(|p| {
                     json!({"field_path": p, "mode": "share",
@@ -132,12 +162,12 @@ fn answer_of(op: &Value, released: &[&str]) -> Value {
 }
 
 /// One brief, run to its answer, the subject in the round.
-fn brief(slots: Value, released: &[&str]) -> Value {
-    brief_in(slots, released, &[ASKER, SUBJECT])
+fn brief(slots: Value, released: &[&str], parts: &[&str]) -> Value {
+    brief_in(slots, released, parts, &[ASKER, SUBJECT])
 }
 
 /// One brief, run to its answer, for the round given.
-fn brief_in(slots: Value, released: &[&str], round: &[&str]) -> Value {
+fn brief_in(slots: Value, released: &[&str], parts: &[&str], round: &[&str]) -> Value {
     let mut doc = door(slots, round);
     for _ in 0..12 {
         let (out, _) = run_cell(BRIEF, &[], doc.clone());
@@ -151,7 +181,7 @@ fn brief_in(slots: Value, released: &[&str], round: &[&str]) -> Value {
             })
             .collect();
         assert_eq!(next.len(), 1, "one store read per phase: {out:?}");
-        doc = store_reply(next[0], answer_of(&op_of(next[0]), released));
+        doc = store_reply(next[0], answer_of(&op_of(next[0]), released, parts));
     }
     panic!("the lane never answered");
 }
@@ -193,12 +223,13 @@ fn assert_never_named(ans: &Value, withheld: &[&str]) {
     }
 }
 
-const PERSON: &[&str] = &[
-    "aieos.motivations",
-    "aieos.interests",
-    "aieos.linguistics.text_style",
-    "mx.relations",
-];
+/// Everything of the person but the names: the relations and the channel
+/// persona (the old document's motivations, interests and style are gone,
+/// OR-D51-6).
+const PERSON: &[&str] = &["mx.relations", "mx.channel_personas"];
+
+/// Every name part the record holds.
+const ALL_PARTS: &[&str] = &["first", "middle", "last", "nickname"];
 
 // ═════════════════════════════════════ (a) the first name only
 
@@ -207,8 +238,6 @@ fn a_round_given_the_first_name_reads_no_other_name_in_any_slot_text() {
     if !shipped() {
         return;
     }
-    let mut released = vec!["aieos.identity.names.first"];
-    released.extend_from_slice(PERSON);
     let ans = brief(
         json!([
             "identity",
@@ -217,7 +246,8 @@ fn a_round_given_the_first_name_reads_no_other_name_in_any_slot_text() {
             "relationship",
             "channel"
         ]),
-        &released,
+        PERSON,
+        &["first"],
     );
     let texts = slot_texts(&ans);
     let served: Vec<&str> = texts.iter().map(|(s, _)| s.as_str()).collect();
@@ -256,6 +286,7 @@ fn a_round_given_no_name_reads_no_name_in_any_slot_text() {
     let ans = brief(
         json!(["identity", "peer", "relationship", "channel"]),
         PERSON,
+        &[],
     );
     assert!(!slot_texts(&ans).is_empty(), "something is served: {ans}");
     assert_never_named(&ans, &["Jonas", "Berg", "Peter", "\"Jo\""]);
@@ -266,7 +297,7 @@ fn a_brain_brief_given_no_name_names_nobody_in_its_receipt_line() {
     if !shipped() {
         return;
     }
-    let ans = brief(json!(["brain"]), &["mx.brain"]);
+    let ans = brief(json!(["brain"]), &["mx.brain"], &[]);
     assert_eq!(
         ans["system"]["identity"]["soul"]["text"], "a calm voice",
         "the brain leaf is served verbatim: {ans}"
@@ -284,9 +315,7 @@ fn a_round_given_the_whole_name_reads_the_record_name_as_before() {
     if !shipped() {
         return;
     }
-    let mut released = vec!["aieos.identity.names"];
-    released.extend_from_slice(PERSON);
-    let ans = brief(json!(["identity", "peer"]), &released);
+    let ans = brief(json!(["identity", "peer"]), PERSON, ALL_PARTS);
     for (slot, text) in slot_texts(&ans) {
         assert!(
             text.starts_with(&format!("affinity brief on Jonas Berg (person) -- {slot}")),
@@ -302,11 +331,8 @@ fn a_served_brief_on_a_subject_outside_the_round_names_nobody_in_who() {
     if !shipped() {
         return;
     }
-    for released in [
-        PERSON.to_vec(),
-        [&["aieos.identity.names.first"][..], PERSON].concat(),
-    ] {
-        let ans = brief_in(json!(["identity", "peer"]), &released, &[ASKER]);
+    for parts in [&[][..], &["first"][..]] {
+        let ans = brief_in(json!(["identity", "peer"]), PERSON, parts, &[ASKER]);
         assert!(!slot_texts(&ans).is_empty(), "the brief is served: {ans}");
         assert!(
             ans.get("who").is_none_or(Value::is_null),
@@ -325,9 +351,7 @@ fn a_served_brief_on_a_subject_in_the_round_names_it_in_who_as_gh848() {
     if !shipped() {
         return;
     }
-    let mut released = vec!["aieos.identity.names.first"];
-    released.extend_from_slice(PERSON);
-    let ans = brief(json!(["identity", "peer"]), &released);
+    let ans = brief(json!(["identity", "peer"]), PERSON, &["first"]);
     // Because of PP-S3-10 (the coordinator's ruling: `who.name` follows the
     // disclosure): a round released the first name only reads the first name in
     // `who` too, as in every head. A contract change of GH #848, not a test

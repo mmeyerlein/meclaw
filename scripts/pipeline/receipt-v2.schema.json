@@ -32,6 +32,9 @@
     "plan_reason"
   ],
   "properties": {
+    "own_target_evicted": {
+      "type": "object"
+    },
     "schema": {
       "enum": [
         "meclaw.gate.receipt/2"
@@ -203,6 +206,12 @@
           },
           "load_flake": {
             "type": "array"
+          },
+          "width": {
+            "type": "object"
+          },
+          "reuse": {
+            "type": "object"
           }
         }
       }
@@ -358,6 +367,12 @@
                 },
                 "load_flake": {
                   "type": "array"
+                },
+                "width": {
+                  "type": "object"
+                },
+                "reuse": {
+                  "type": "object"
                 }
               }
             }

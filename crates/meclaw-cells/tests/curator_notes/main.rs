@@ -1,11 +1,17 @@
 //! Test harness `curator_notes` of `meclaw-cells`: one binary, one module per old file.
 //! Written by scripts/harness_fold.py from tests/HARNESS.toml -- edit the table, not this file.
 
+#[path = "../support/curator_feed.rs"]
+pub mod curator_feed;
 #[path = "../support/curator_hive.rs"]
 pub mod curator_hive;
+#[path = "../support/curator_live.rs"]
+pub mod curator_live;
 #[path = "../support/curator_profiles.rs"]
 pub mod curator_profiles;
 pub mod gh1512_a_turn_note_reaches_the_target_that_speaks;
+pub mod gh1717_fest_a_held_class_of_notes_is_never_trimmed;
+pub mod gh1717_fest_b_the_phone_seed_carries_every_kept_note;
 pub mod gh_d54s_wohlfilter_a_wellbeing_fact_stays_out_of_the_state_line;
 pub mod gh_d58_note_a_once_note_left_out_for_space_stays_open;
 pub mod gh_d58_note_a_once_note_never_rides_a_live_feed;

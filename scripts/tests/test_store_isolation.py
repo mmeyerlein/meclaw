@@ -174,6 +174,32 @@ class StoreIsolationGuard(unittest.TestCase):
                     else:
                         os.environ[n] = old
 
+    def test_isolate_hands_no_gate_variable_of_an_outer_merge(self):
+        # d82 closefix (#1712): a kit-only merge gate runs locally and its
+        # gate-selftest inherited what merge.run_gate sets -- MECLAW_GATE_WAVE
+        # made gate._full_wave plan the outer wave, MECLAW_GATE_CACHE_FROM put
+        # "offer=0/0" into the plan line; two d82 tests red in the closefix train
+        names = ("MECLAW_GATE_WAVE", "MECLAW_GATE_CACHE_FROM", "MECLAW_GATE_STRAND_RUN",
+                 "MECLAW_GATE_MODE", "MECLAW_GATE_TRAIN")
+        before = {n: os.environ.get(n) for n in names}
+        outer = {"MECLAW_GATE_WAVE": "welle-x-2026-10-08", "MECLAW_GATE_CACHE_FROM": "run-x",
+                 "MECLAW_GATE_STRAND_RUN": "run-y", "MECLAW_GATE_MODE": "merge",
+                 "MECLAW_GATE_TRAIN": "1"}
+        os.environ.update(outer)
+        try:
+            store_isolation.isolate()
+            try:
+                self.assertEqual({}, {n: os.environ[n] for n in names if n in os.environ})
+            finally:
+                store_isolation.restore()
+            self.assertEqual(outer, {n: os.environ.get(n) for n in names})
+        finally:
+            for n, old in before.items():
+                if old is None:
+                    os.environ.pop(n, None)
+                else:
+                    os.environ[n] = old
+
     def test_isolate_puts_fakes_for_systemd_remote_and_power_in_front_of_path(self):
         """The lane tests run the lane side HERE through a fake `ssh`.
 

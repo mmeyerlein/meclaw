@@ -360,6 +360,20 @@ fn word(n: usize) -> &'static str {
         // (forty-five doors, sixty leaving).
         (180, "one hundred and eighty"),
         (105, "one hundred and five"),
+        // w4 schirmrichter (#1719): the screen judge and its model leave with
+        // eleven edges -- five of round, two doors (`in_model`, `in_params`)
+        // and four leaving (`verdict`, the refused push, two params answers):
+        // one hundred and sixty-nine, seventy of round, the boundary
+        // ninety-nine (forty-three doors, fifty-six leaving).
+        (169, "one hundred and sixty-nine"),
+        (99, "ninety-nine"),
+        // Stack pruef (w4 #1719 + #1718): with the second judge's ten edges gone
+        // too -- five of round, two doors, three leaving -- one hundred and
+        // fifty-nine, sixty-five of round, the boundary ninety-four (forty-one
+        // doors, fifty-three leaving).
+        (159, "one hundred and fifty-nine"),
+        (94, "ninety-four"),
+        (53, "fifty-three"),
     ]
     .into_iter()
     .collect();

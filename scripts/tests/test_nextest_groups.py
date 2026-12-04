@@ -12,9 +12,10 @@ thread cap:
   `workshop_scenario`). At full lane width (24 threads) too many of them at
   once ran the colony half of the B-proofs past its timeout (GH #1088).
 
-A third, `long-first` (`max-threads = 4`), is no boot cap but a schedule: the
-47 measured longest tests by name, so that `priority` does not start them all
-at once (GH #1164; pinned in `test_pipeline_ir_path.py`).
+A third, `long-first` (four tests of two slots at a time), is no boot cap but a
+schedule: the measured longest tests by name, so that `priority` does not start
+them all at once (GH #1164; written from receipts by `pipeline.py tests
+longfirst`, GH #1692; pinned in `test_pipeline_ir_path.py`).
 
 nextest puts a test into exactly ONE group: of the overrides that set
 `test-group`, the first one whose filter matches wins -- the profile's own
@@ -402,8 +403,9 @@ class TestGroups(unittest.TestCase):
                   if "bootstrap_from_filesystem" in t
                   and not boots_a_colony("%s::%s" % (b.split("::")[0], stem), t)]
         self.assertGreater(len(light), 10)
-        # `long-first` is no boot cap: it holds the 47 measured longest tests by
-        # name (GH #1164), pinned in test_pipeline_ir_path.py; the rest of their
+        # `long-first` is no boot cap: it holds the measured longest tests by
+        # name (GH #1164; written from receipts, GH #1692), pinned in
+        # test_pipeline_ir_path.py; the rest of their
         # binaries keeps full width (the `nothing_else` control there).
         boot_caps = ("colony-boot", "webkit")
         grouped = ["%s %s" % (b, p) for b, p, t in light

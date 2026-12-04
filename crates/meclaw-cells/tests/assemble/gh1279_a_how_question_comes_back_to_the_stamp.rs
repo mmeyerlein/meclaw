@@ -8,10 +8,11 @@
 //! of the person's next ambiguous turn guessed from scratch again. Now:
 //!
 //! 1. `affinity/brief` serves the slot `hints` (asked for, never by default):
-//!    the accepted `mx.hints.clarify` proposals about the subject, newest
-//!    first, each usable only in a round that is a subset of the round it was
-//!    made in (R-AF-3 on `origin_round`), with no disclosure row needed -- the
-//!    proposal is the agent's own observation in that round, not a release;
+//!    the valid `clarification` entries about the subject (GH #1553; formerly the
+//!    accepted `mx.hints.clarify` proposals), newest first, each usable only in
+//!    a round that is a subset of the round it was made in (R-AF-3 on the
+//!    entry's `audience_set`), with no disclosure row needed -- the entry is the
+//!    agent's own observation in that round, not a release;
 //! 2. `collector/assemble` with `brief_hints` "1" asks for it on every turn:
 //!    about the counterpart when the turn names one, else about the one person
 //!    of the round (the same rule the curator proposes under), and carries
@@ -75,17 +76,20 @@ fn store_reply(asked: &Value, rows: Value) -> Value {
     })
 }
 
-fn proposal(question: &str, answer: &str, class: &str, origin: &[&str], at: &str) -> Value {
+/// One valid `clarification` entry about the person, made in the round `origin`.
+fn clarify(question: &str, answer: &str, class: &str, origin: &[&str], at: &str) -> Value {
     json!({"id": format!("clarify:{question}"), "entity_ref": PERSON,
-           "field_path": "mx.hints.clarify", "status": "accepted",
-           "origin_round": json!(origin).to_string(), "recorded_at": at,
+           "class": "clarification", "status": "valid", "origin": "said",
+           "audience_set": json!(origin).to_string(), "recorded_at": at,
+           "release": "companion", "purpose": "[]", "supersedes": "", "superseded_by": "",
+           "valid_from": "", "valid_until": "", "expires_at": "",
            "value": json!({"question": question, "answer": answer, "class": class,
                            "session_id": "s1", "asked_turn": "t1",
                            "answered_turn": "t2"}).to_string()})
 }
 
 /// The store: no entity row, a known trust, nothing disclosed -- and the
-/// proposals the hints read finds, newest first as asked.
+/// `clarification` entries the hints read finds, newest first as asked.
 fn answer_of(op: &Value) -> Value {
     match (
         op["operation"].as_str().unwrap_or_default(),
@@ -94,8 +98,8 @@ fn answer_of(op: &Value) -> Value {
         ("select", "entities") => json!([]),
         ("select", "trust") => json!([{"level": "known", "decided_at": "2026-10-01T00:00:00Z"}]),
         ("select", "disclosure") => json!([]),
-        ("select", "proposals") => json!([
-            proposal(
+        ("select", "entries") => json!([
+            clarify(
                 "Its concerts or its website?",
                 "its concerts",
                 "simple",
@@ -103,14 +107,14 @@ fn answer_of(op: &Value) -> Value {
                 "2026-10-29T10:00:00Z"
             ),
             // made in front of another agent: this round is no subset of it
-            proposal(
+            clarify(
                 "Which choir?",
                 "the senior choir",
                 "research",
                 &["agent:beta", PERSON],
                 "2026-10-28T10:00:00Z"
             ),
-            proposal(
+            clarify(
                 "Today or tomorrow?",
                 "tomorrow",
                 "simple",
@@ -155,12 +159,12 @@ fn the_brief_serves_the_persons_hints_by_their_round() {
     let (ans, asked) = brief(json!(["hints"]));
     let read = asked
         .iter()
-        .find(|op| op["table"] == "proposals")
-        .unwrap_or_else(|| panic!("no proposals read: {asked:?}"));
+        .find(|op| op["table"] == "entries")
+        .unwrap_or_else(|| panic!("no entries read: {asked:?}"));
     assert_eq!(read["operation"], "select");
     assert_eq!(
         read["where"],
-        json!({"entity_ref": PERSON, "field_path": "mx.hints.clarify", "status": "accepted"}),
+        json!({"entity_ref": PERSON, "class": "clarification"}),
         "{read}"
     );
     assert_eq!(
@@ -181,7 +185,7 @@ fn the_brief_serves_the_persons_hints_by_their_round() {
              "class": "simple"},
             {"question": "Today or tomorrow?", "answer": "tomorrow", "class": "simple"}
         ]),
-        "newest first, only what this round may use (R-AF-3 on origin_round): {ans}"
+        "newest first, only what this round may use (R-AF-3 on the entry's round): {ans}"
     );
     let text = ans["messages"][0]["text"]
         .as_str()
@@ -217,7 +221,7 @@ fn the_hints_count_the_asker_into_the_round() {
 fn a_brief_without_the_hints_slot_reads_no_proposal() {
     let (ans, asked) = brief(json!(["peer", "channel"]));
     assert!(
-        asked.iter().all(|op| op["table"] != "proposals"),
+        asked.iter().all(|op| op["table"] != "entries"),
         "no slot, no read: {asked:?}"
     );
     assert!(ans.get("hints").is_none(), "no slot, no field: {ans}");

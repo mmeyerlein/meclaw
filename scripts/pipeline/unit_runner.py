@@ -34,6 +34,14 @@ units are the DIRECTORIES that match an include (not descended into), each
 run as `<python> -m unittest discover -s <dir> -t <dir>` -- a dir without
 `__init__.py` whose modules import their neighbours (`import _setup`).
 
+`--by-module-in DIR` (by=dir, repeats; #1695): the named directory
+is split into one unit per module, `<dir>/<module>.py`; the other directories
+stay one unit each. With `--top unit` the modules are the directory's
+`test*.py` (discover's pattern), each run as `discover -s <dir> -t <dir> -p
+<module>.py`; a module unit's files for the selection are itself and the
+directory's files that are no test module (what reached the directory reaches
+it). The key command of `--reuse-key` gets module units in that form.
+
 Every unit runs with the root at the head of PYTHONPATH, so a script finds
 `tests.support...` like a module run from the root does.
 
@@ -81,7 +89,45 @@ Python file an unresolved import of the hulls may name; `--select-all
 REASON` (release, ci) runs every unit. The summary (and `--list`'s `UNIT-LIST`) ends in
 ` -- selected <k> of <n> files: <reason>`; a diff that reaches no unit is
 GREEN with `selected 0 of <n>`. The station register hands these flags to a
-station with `"select": "imports"` (`register.py`).
+station with `"select": "imports"` (`register.py`), a lab station per
+directory or module as well, and asks `reach` at plan time: a station whose
+diff reaches no unit does not run and says so in the plan (#1695).
+
+REUSE (#1695)
+=============
+`--reuse-key '<json argv>'` names the repository's key command (the station
+file's `"reuse": {"key": [...]}`, `register.py`): run from the root with the
+units appended as arguments, it prints one line `<unit> <key>` per unit --
+the unit's input key, which the repository owns (the core knows neither its
+sets nor its binaries). A value that is no non-empty JSON list of strings is a
+usage error (exit 2). Before the pool the runner asks the key command for
+every unit it would run and the kit's store (`store.default_path()`, table
+`unit_reuse`, created here and nowhere else) for each key: the same repository,
+station, unit and key, GREEN, at most seven days before `store.now()` (and not
+after it) -- the unit is
+`UNIT <unit> 0.0s CACHED ... -- <secs>s saved, key <k> from run <r> at <at>`
+and does not run; CACHED counts as passed in the summary. After the pool every
+GREEN unit is stored under its key (never RED, never a unit without a key).
+`--full` asks no store (every unit runs, GREEN is still stored): the night's
+full pass. A key command that fails, or a store that cannot be read, serves
+nothing -- every unit runs. The station's numbers stand in one line before the
+summary, `UNIT-REUSE ran=<n> cached=<c> saved=<s>s[ -- <why>]` (`reuse_counts`
+reads it back), and a CACHED unit's jsonl line carries `saved_s`. The
+register hands `--station=<name>` with the key, so stations stay apart, and
+`--reuse-repo=<word>` (its register word; by hand: the register word of
+`--root`, else the core's), so repositories stay apart -- the store is the
+machine's, and a GREEN unit never serves another repository.
+
+The store is the coordinator's, not the lane's (#1695): a
+station planned by the register gets `--reuse-hits '<json>'`, the units the
+coordinator found in the kit's store under an equal GREEN key
+(`{unit: {key, secs, tests, run, at}}`, asked at plan time in the tree of the
+run). Then the runner asks and writes no store of its own: it serves a unit
+whose key on the lane equals the handed one, runs the rest and prints
+`UNIT-KEY <unit> <key>` for every unit it ran, so the coordinator stores
+the GREEN ones from the station log (`register.reuse_after`). `--full`
+serves no hit. Without `--reuse-hits` (a run by hand) the runner asks
+`store.default_path()` itself as above.
 
 Standard library only: the runner travels in the kit to a lane
 (`/srv/target/kit/<sha8>/scripts/pipeline/`) and runs there as a script.
@@ -104,10 +150,12 @@ import time
 try:  # as part of the package (tests, `pipeline.py`) ...
     from . import events as _events
     from . import hang_dump
+    from . import store as _store
 except ImportError:  # ... or as a script from the kit
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from pipeline import events as _events  # noqa: E402
     from pipeline import hang_dump  # noqa: E402
+    from pipeline import store as _store  # noqa: E402
 
 BY = ("file", "dir", "module")
 RUN = ("unittest", "script")
@@ -223,17 +271,62 @@ def find_dirs(root, include, exclude=()):
     return sorted(found)
 
 
-def units(root, by, include, exclude=(), top="root"):
-    """`[(unit, [modules])]`, sorted by unit (by=dir with top=unit: `[(dir, [])]`)."""
+# the modules of a `--top unit` directory run by module: unittest's discover pattern
+DISCOVER_PATTERN = "test*.py"
+
+
+def _dir_modules(root, d):
+    """The test modules directly in `d` (`<d>/<module>.py`), as discover finds them."""
+    try:
+        names = os.listdir(os.path.join(root, d))
+    except OSError:
+        return []
+    return sorted("%s/%s" % (d, f) for f in names
+                  if fnmatch.fnmatch(f, DISCOVER_PATTERN) and f.endswith(".py")
+                  and os.path.isfile(os.path.join(root, d, f)))
+
+
+def _test_subpackages(root, d):
+    """The packages below `d` that hold a test module: discover on `d` ran
+    them, the modules directly in `d` do not."""
+    out = []
+    for here, dirs, files in os.walk(os.path.join(root, d)):
+        dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS)
+        rel = os.path.relpath(here, root).replace(os.sep, "/")
+        if rel != d and "__init__.py" in files and any(
+                fnmatch.fnmatch(f, DISCOVER_PATTERN) and f.endswith(".py") for f in files):
+            out.append(rel)
+    return out
+
+
+def units(root, by, include, exclude=(), top="root", by_module_in=()):
+    """`[(unit, [modules])]`, sorted by unit (by=dir with top=unit: `[(dir, [])]`).
+    by=dir: a directory named in `by_module_in` gives one unit per module
+    (`<dir>/<module>.py`) instead of one for the directory (#1695). ValueError
+    for such a directory (top=unit) with test subpackages: they would not run."""
+    split = {d.strip("/") for d in by_module_in or ()}
     if by == "dir" and top == "unit":
-        return [(d, []) for d in find_dirs(root, include, exclude)]
+        out = []
+        for d in find_dirs(root, include, exclude):
+            if d in split:
+                subs = _test_subpackages(root, d)
+                if subs:
+                    raise ValueError("--by-module-in %s: test subpackage(s) %s would not run "
+                                     "by module; name them or keep the directory one unit"
+                                     % (d, ", ".join(subs)))
+            out += [(m, []) for m in _dir_modules(root, d)] if d in split else [(d, [])]
+        return sorted(out)
     files = find_files(root, include, exclude)
     if by in ("file", "module"):
         return [(rel, [module_of(rel)]) for rel in files]
-    groups = {}
+    groups, out = {}, []
     for rel in files:
-        groups.setdefault(os.path.dirname(rel) or ".", []).append(module_of(rel))
-    return sorted((d, mods) for d, mods in groups.items())
+        d = os.path.dirname(rel) or "."
+        if d in split:
+            out.append((rel, [module_of(rel)]))
+        else:
+            groups.setdefault(d, []).append(module_of(rel))
+    return sorted(out + list(groups.items()))
 
 
 # --- the selection (#1605) ------------------------------------------------------
@@ -590,6 +683,13 @@ def select_files(root, files, changed, guards=()):
 def _dir_files(root, unit, modules):
     if modules:
         return [m.replace(".", "/") + ".py" for m in modules]
+    if unit.endswith(".py"):
+        # a module of a top=unit directory run by module: itself and the
+        # directory's files that are no test module of their own (`_setup.py`),
+        # what reached the directory reaches its modules
+        d = os.path.dirname(unit)
+        others = set(_dir_modules(root, d)) - {unit}
+        return [unit] + [f for f in _dir_files(root, d, []) if f not in others]
     out = []
     for cur, dirs, files in os.walk(os.path.join(root, unit)):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
@@ -642,8 +742,11 @@ def unit_argv(unit, modules, root, python, run="unittest", top="root"):
     if run == "script":
         return [python, unit]
     if top == "unit" and not modules:
-        where = os.path.join(root, unit)
-        return hang_dump.argv(python, "unittest") + ["discover", "-s", where, "-t", where]
+        where, pattern = os.path.join(root, unit), []
+        if unit.endswith(".py"):
+            # a module of a directory run by module (#1695): from its directory
+            where, pattern = os.path.dirname(where), ["-p", os.path.basename(unit)]
+        return hang_dump.argv(python, "unittest") + ["discover", "-s", where, "-t", where] + pattern
     # Through the hang dump: a unit stuck past the cap shows its stacks (TV-Z5).
     return hang_dump.argv(python, "unittest") + list(modules)
 
@@ -746,6 +849,8 @@ def line(res):
     tests = "n/a" if res["tests"] is None else "%d" % res["tests"]
     text = "UNIT %s %.1fs %s tests=%s fail=%d" % (res["unit"], res["secs"], res["verdict"],
                                                  tests, res["fail"])
+    if res["verdict"] == "CACHED":
+        return "%s -- %.1fs saved, %s" % (text, res["saved_s"], res["reason"])
     return "%s -- %s" % (text, res["reason"]) if res["verdict"] == "RED" and res["reason"] else text
 
 
@@ -756,7 +861,7 @@ def summary(results, secs, run="unittest"):
     test-less unit stays GREEN. Only counted units decide it: a unit without a
     readable count (`tests=n/a`, mostly script mode) is not "no test ran", and
     its exit code rules (GH #1313)."""
-    green = sum(1 for r in results if r["verdict"] == "GREEN")
+    green = sum(1 for r in results if r["verdict"] in ("GREEN", "CACHED"))
     verdict = "GREEN" if results and green == len(results) else "RED"
     text = "UNIT-SUMMARY %d/%d %.1fs %s" % (green, len(results), secs, verdict)
     counted = [r["tests"] for r in results]
@@ -780,10 +885,153 @@ def test_result_rows(results, run, station):
                 "secs": float(res["secs"]), "tests": res["tests"], "fail": res["fail"]}
         if res["reason"]:
             data["reason"] = res["reason"]
+        if res["verdict"] == "CACHED":
+            data["saved_s"] = float(res["saved_s"])
         _events.validate("test_result", "note", data)
         rows.append({"at": _now(), "run": run, "kind": "note", "event": "test_result",
                      "text": _events.summary_text("test_result", data), "data": data})
     return rows
+
+
+# --- the reuse per unit (#1695) ---------------------------------------------------
+
+REUSE_TABLE = "unit_reuse"
+REUSE_MAX_AGE = datetime.timedelta(days=7)
+REUSE_VERDICTS = ("GREEN",)  # a RED, a timeout, a FLAKY is never served again
+REUSE_KEY_TIMEOUT_S = 600
+_REUSE_LINE = re.compile(r"^UNIT-REUSE ran=(\d+) cached=(\d+) saved=([\d.]+)s\b", re.M)
+# the store's own section of the runner: created here, beside the kit's tables,
+# never through the store's numbered migrations (additive, `IF NOT EXISTS`).
+# The store is the machine's, shared by every repository: a row belongs to its
+# repository (the register word, `schedule.repo_of`) as the kit's cache keeps
+# `meta.repo` -- a GREEN unit never serves another repository.
+_REUSE_DDL = ("CREATE TABLE IF NOT EXISTS %s (repo TEXT NOT NULL, station TEXT NOT NULL, "
+              "unit TEXT NOT NULL, key TEXT NOT NULL, verdict TEXT NOT NULL, secs REAL, "
+              "tests INTEGER, run TEXT, at TEXT NOT NULL, "
+              "PRIMARY KEY (repo, station, unit, key))" % REUSE_TABLE)
+
+
+def reuse_open(path=None):
+    """The kit's store (`store.default_path()` unless `path`) with the runner's
+    table `unit_reuse`. A table of the first form (no `repo`) is dropped: its
+    rows name no repository, and a reuse store only saves time."""
+    db = _store.open(path)
+    with _store.tx(db):
+        cols = [r[1] for r in db.execute("PRAGMA table_info(%s)" % REUSE_TABLE)]
+        if cols and "repo" not in cols:
+            db.execute("DROP TABLE %s" % REUSE_TABLE)
+        db.execute(_REUSE_DDL)
+    return db
+
+
+def _repo_word(repo):
+    if not isinstance(repo, str) or not repo.strip():
+        raise ValueError("the reuse store needs the repo of its rows, not %r" % (repo,))
+    return repo.strip()
+
+
+def unit_repo(root):
+    """The repository of the tree `root` as the kit names it (`schedule.repo_of`:
+    a satellite's register word, else the core's); None when it cannot be told."""
+    try:
+        try:
+            from . import schedule
+        except ImportError:
+            from pipeline import schedule  # noqa: E402
+        return schedule.repo_of(root)
+    except Exception:  # noqa: BLE001 -- no repository: the store is not used
+        return None
+
+
+def unit_keys(root, argv, names, timeout_s=REUSE_KEY_TIMEOUT_S):
+    """`(keys, error)`: the repository's key per unit -- `argv` run from the
+    root with the units appended, one line `<unit> <key>` each. A unit the
+    command names no key for runs; a command that fails serves nothing."""
+    if not names:
+        return {}, None
+    try:
+        proc = subprocess.run(list(argv) + list(names), cwd=root, capture_output=True,
+                              text=True, timeout=timeout_s)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {}, "key command failed (%s)" % (getattr(exc, "strerror", None) or exc)
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [""]
+        return {}, "key command failed (exit %d%s)" % (proc.returncode,
+                                                       ": " + tail[0] if tail[0] else "")
+    want, keys = set(names), {}
+    for text in proc.stdout.splitlines():
+        parts = text.strip().rsplit(" ", 1)
+        if len(parts) == 2 and parts[0] in want and parts[1]:
+            keys[parts[0]] = parts[1]
+    return keys, None
+
+
+def reuse_lookup(db, repo, station, keys, now=None):
+    """`{unit: row}` of the units of `keys` (`{unit: key}`) the store holds
+    GREEN under the same repository, station and key, at most `REUSE_MAX_AGE`
+    before `now` (default `store.now()`) and not after it."""
+    repo = _repo_word(repo)
+    now_dt = _store.parse_at(now or _store.now())
+    out = {}
+    for unit, key in sorted(keys.items()):
+        row = db.execute("SELECT * FROM %s WHERE repo=? AND station=? AND unit=? AND key=?"
+                         % REUSE_TABLE, (repo, station, unit, key)).fetchone()
+        if row is None or row["verdict"] not in REUSE_VERDICTS:
+            continue
+        try:
+            age = now_dt - _store.parse_at(row["at"])
+        except (TypeError, ValueError):
+            continue
+        if datetime.timedelta(0) <= age <= REUSE_MAX_AGE:
+            out[unit] = dict(row)
+    return out
+
+
+def reuse_record(db, repo, station, keys, results, run, at=None, verdicts=REUSE_VERDICTS):
+    """Store the GREEN results of `results` under their repository and key --
+    never another verdict, never a unit without a key, never a CACHED one."""
+    repo = _repo_word(repo)
+    if any(v not in REUSE_VERDICTS for v in verdicts):
+        raise ValueError("only %s are stored, not %s" % (REUSE_VERDICTS, list(verdicts)))
+    at = at or _store.now()
+    with _store.tx(db):
+        for res in results:
+            key = keys.get(res["unit"])
+            if res["verdict"] not in verdicts or not key:
+                continue
+            db.execute("INSERT OR REPLACE INTO %s VALUES (?,?,?,?,?,?,?,?,?)" % REUSE_TABLE,
+                       (repo, station, res["unit"], key, res["verdict"], float(res["secs"]),
+                        res.get("tests"), run, at))
+
+
+def cached_result(unit, row):
+    """The result of a unit served from the store: it did not run, its stored
+    seconds are saved."""
+    return {"unit": unit, "verdict": "CACHED", "secs": 0.0, "tests": row.get("tests"), "fail": 0,
+            "reason": "key %s from run %s at %s" % (row["key"][:12], row.get("run"), row.get("at")),
+            "output": "", "saved_s": float(row.get("secs") or 0.0), "worker": None, "slot": None}
+
+
+def reuse_line(results, full=False, error=None, why="full"):
+    """`UNIT-REUSE ran=<n> cached=<c> saved=<s>s[ -- <why>]`: the station's numbers
+    for the receipt (`reuse_counts` reads them back from the log)."""
+    cached = [r for r in results if r["verdict"] == "CACHED"]
+    text = "UNIT-REUSE ran=%d cached=%d saved=%.1fs" % (
+        len(results) - len(cached), len(cached), sum(r["saved_s"] for r in cached))
+    if full:
+        text += " -- %s: the store is not asked" % (why or "full")
+    elif error:
+        text += " -- reuse: %s" % error
+    return text
+
+
+def reuse_counts(text):
+    """`{ran, cached, saved_s}` of a station's `UNIT-REUSE` line, None without one."""
+    found = _REUSE_LINE.findall(text or "")
+    if not found:
+        return None
+    ran, cached, saved = found[-1]
+    return {"ran": int(ran), "cached": int(cached), "saved_s": float(saved)}
 
 
 # --- command line ---------------------------------------------------------------
@@ -796,6 +1044,8 @@ def _parser():
                     help="script: each file as `<python> <file>`, its exit code the verdict")
     ap.add_argument("--top", choices=TOP, default="root",
                     help="unit (by=dir): discover each matching dir with itself as top level")
+    ap.add_argument("--by-module-in", action="append", default=[], metavar="DIR",
+                    help="by=dir: this directory runs one unit per module (repeats)")
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--include", action="append", default=[])
     ap.add_argument("--exclude", action="append", default=[])
@@ -815,7 +1065,81 @@ def _parser():
                     help="a glob of units that always run under --select")
     ap.add_argument("--select-all", default=None, metavar="REASON",
                     help="under --select: run every unit, for this reason (release, ci)")
+    ap.add_argument("--reuse-key", default=None, metavar="JSON_ARGV",
+                    help="the repository's command that prints '<unit> <key>' per unit")
+    ap.add_argument("--reuse-repo", default=None, metavar="WORD",
+                    help="the repository of the store's rows (default: the register word "
+                         "of --root, else the core's)")
+    ap.add_argument("--reuse-hits", default=None, metavar="JSON",
+                    help="the coordinator's hits {unit: {key, secs, tests, run, at}}: "
+                         "no store of the lane is asked or written")
+    ap.add_argument("--full", action="store_true",
+                    help="with --reuse-key: ask no store, every unit runs (its GREEN is stored)")
+    ap.add_argument("--full-why", default="full",
+                    help="with --full: why no store is asked (release, ci, cache off), "
+                         "named in the UNIT-REUSE line")
     return ap
+
+
+def reuse_key_argv(value):
+    """The key command of `--reuse-key`: a non-empty JSON list of strings, else None."""
+    try:
+        argv = json.loads(value)
+    except ValueError:
+        return None
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
+        return None
+    return argv
+
+
+def reuse_hits(value):
+    """The hits of `--reuse-hits`: `{unit: row}` with a string `key`, else None."""
+    try:
+        hits = json.loads(value)
+    except ValueError:
+        return None
+    if not isinstance(hits, dict) or not all(
+            isinstance(u, str) and isinstance(r, dict) and isinstance(r.get("key"), str)
+            for u, r in hits.items()):
+        return None
+    return hits
+
+
+def planned_units(root, argv):
+    """For the coordinator (#1695): the units a station's runner argv (the
+    words after `unit_runner.py`) would run over the tree at `root` after
+    its selection; None when the argv cannot be read."""
+    try:
+        args = _parser().parse_args(list(argv))
+    except SystemExit:
+        return None
+    if not args.include:
+        return None
+    try:
+        todo = units(root, args.by, args.include, args.exclude, args.top, args.by_module_in)
+    except ValueError:  # the runner refuses it on the lane: the station runs and says why
+        return None
+    return [u for u, _m in _narrow(root, todo, args)[0]]
+
+
+def reach(root, argv):
+    """For the planner (#1695): `(picked, found, note)` of a station's runner
+    argv (the words after `unit_runner.py`) over the tree at `root` -- the
+    units its `--select` keeps, the units it finds and the summary's
+    ` -- selected k of n ...`; None when the argv does not select or cannot be
+    read (the station then runs, fail-safe)."""
+    try:
+        args = _parser().parse_args(list(argv))
+    except SystemExit:
+        return None
+    if not args.select or not args.include:
+        return None
+    try:
+        todo = units(root, args.by, args.include, args.exclude, args.top, args.by_module_in)
+    except ValueError:  # the runner refuses it on the lane: the station runs and says why
+        return None
+    picked, note = _narrow(root, todo, args)
+    return len(picked), len(todo), note
 
 
 def _narrow(root, todo, args):
@@ -823,7 +1147,7 @@ def _narrow(root, todo, args):
     the summary's ` -- selected k of n <files|dirs>: <reason>`; else unchanged."""
     if not args.select:
         return todo, ""
-    word = "dirs" if args.by == "dir" else "files"
+    word = "units" if args.by_module_in else "dirs" if args.by == "dir" else "files"
     if args.select_all is not None:
         return todo, " -- selected %d of %d %s: %s" % (len(todo), len(todo), word,
                                                           args.select_all or "every file")
@@ -833,6 +1157,33 @@ def _narrow(root, todo, args):
     keep = set(picked)
     return [t for t in todo if t[0] in keep], " -- selected %d of %d %s: %s" % (
         len(keep), len(todo), word, reason)
+
+
+def _serve(keys, todo, repo, station):
+    """`(served, rest)`: the units the store holds under their key, and the rest.
+    A store that cannot be read serves nothing (every unit runs)."""
+    try:
+        db = reuse_open()
+        try:
+            hits = reuse_lookup(db, repo, station, keys)
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001 -- a broken store never fails the station
+        print("unit_runner: reuse store not read (%s)" % exc, file=sys.stderr)
+        return [], todo
+    return ([cached_result(u, hits[u]) for u, _m in todo if u in hits],
+            [t for t in todo if t[0] not in hits])
+
+
+def _store_green(keys, results, repo, station, run):
+    try:
+        db = reuse_open()
+        try:
+            reuse_record(db, repo, station, keys, results, run)
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001 -- the verdict stands without the store
+        print("unit_runner: reuse store not written (%s)" % exc, file=sys.stderr)
 
 
 def main(argv=None):
@@ -850,8 +1201,27 @@ def main(argv=None):
     if args.top == "unit" and args.by != "dir":
         print("unit_runner: --top unit is a form of --by dir", file=sys.stderr)
         return 2
+    if args.by_module_in and args.by != "dir":
+        print("unit_runner: --by-module-in splits the dirs of --by dir", file=sys.stderr)
+        return 2
+    if args.reuse_key is not None and reuse_key_argv(args.reuse_key) is None:
+        print("unit_runner: --reuse-key must be a JSON list of strings", file=sys.stderr)
+        return 2
+    handed = None
+    if args.reuse_hits is not None:
+        handed = reuse_hits(args.reuse_hits)
+        if handed is None or args.reuse_key is None:
+            print("unit_runner: --reuse-hits must be a JSON object of {unit: {key, ...}} "
+                  "beside --reuse-key", file=sys.stderr)
+            return 2
+    try:
+        found_units = units(root, args.by, args.include, args.exclude, args.top,
+                            args.by_module_in)
+    except ValueError as exc:
+        print("unit_runner: %s" % exc, file=sys.stderr)
+        return 2
     if args.list:
-        todo = units(root, args.by, args.include, args.exclude, args.top)
+        todo = found_units
         todo, note = _narrow(root, todo, args)
         for unit, _mods in todo:
             print("UNIT %s" % unit)
@@ -867,12 +1237,32 @@ def main(argv=None):
         print("unit_runner: the slots of the workers must be distinct", file=sys.stderr)
         return 2
     t0 = time.monotonic()
-    todo = units(root, args.by, args.include, args.exclude, args.top)
+    todo = found_units
     found = len(todo)
     todo, note = _narrow(root, todo, args)
+    keys, served, key_error = {}, [], None
+    repo = args.reuse_repo or (unit_repo(root) if args.reuse_key is not None else None)
+    if args.reuse_key is not None and todo and not repo:
+        key_error = "no repository for the store"
+    elif args.reuse_key is not None and todo:
+        keys, key_error = unit_keys(root, reuse_key_argv(args.reuse_key), [u for u, _m in todo],
+                                    min(args.timeout_s, REUSE_KEY_TIMEOUT_S))
+        if handed is not None:
+            # the coordinator asked the kit's store; the lane checks the key itself
+            if not args.full:
+                hit = {u: r for u, r in handed.items() if keys.get(u) == r["key"]}
+                served = [cached_result(u, dict(hit[u], key=keys[u]))
+                          for u, _m in todo if u in hit]
+                todo = [t for t in todo if t[0] not in hit]
+        elif keys and not args.full:
+            served, todo = _serve(keys, todo, repo, args.station)
     results = run_pool(todo, root, args.python, min(args.workers, max(1, len(todo))),
                        slots, args.slot_env, args.timeout_s, run=args.run,
                        top=args.top) if todo else []
+    if keys and handed is None:
+        _store_green(keys, results, repo, args.station, args.run_id)
+    ran_keys = [(r["unit"], keys[r["unit"]]) for r in results if keys.get(r["unit"])]
+    results = sorted(results + served, key=lambda r: r["unit"])
     secs = time.monotonic() - t0
     for res in results:
         print(line(res))
@@ -883,6 +1273,10 @@ def main(argv=None):
     elif not results:
         text += " -- no unit matched %s" % " ".join(args.include)
     text += note
+    if args.reuse_key is not None:
+        for unit, key in sorted(ran_keys):
+            print("UNIT-KEY %s %s" % (unit, key))
+        print(reuse_line(results, args.full, key_error, args.full_why))
     print(text, flush=True)
     for res in results:
         if res["verdict"] == "RED":

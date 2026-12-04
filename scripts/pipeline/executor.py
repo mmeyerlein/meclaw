@@ -12,10 +12,11 @@ A station is ready when every station it comes `after` has ended and its
 guard (`when`) holds; ready stations start in CPM order (longest remaining
 path over the measured `calib_s`, else a declared `prior_s`, else
 `timeout_min`), ties by least slack,
-as soon as their `needs` fit the free capacity. `cpu` may be overbooked by
-`+cpu_overbook` (the core plan only, `schedule.cpu_overbook`: a satellite pass
-stays within the lane's threads, GH #1703); every other dimension never; a
-station bigger than the lane starts alone. A station with `alone: true` (`plan.ALONE`, GH #1191) books
+as soon as their `needs` fit the free capacity (the run's booking, d82 buchung
+#1682). Only a station declared `light` may overbook `cpu`, by `+cpu_overbook`
+of the booking (the core plan only, `schedule.cpu_overbook`: a satellite pass
+stays within the lane's threads, GH #1703); every other station and dimension
+never; a station bigger than the lane starts alone. A station with `alone: true` (`plan.ALONE`, GH #1191) books
 `ALONE_CPU`, more than any lane holds: it starts on an empty lane, and nothing
 with a booking starts beside it.
 
@@ -86,7 +87,8 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
-from . import events, finding, flakes, gitenv, hang_dump, ports, receipt, store
+from . import events, finding, flakes, gitenv, hang_dump, ports, receipt, store, unit_runner
+from . import register as satellites  # `register` is this module's CLI hook
 
 # W2's `hygiene.check(ctx, dispatch, ...)` collects and evicts workspaces under
 # the lane root; it runs in FRONT of this executor (`lane_sync.sh guard` ->
@@ -387,6 +389,12 @@ def _free_g(path):
 # total (gate.sh `browser_short`): its `station_ended` carries `in_total`.
 COUNTED_SKIP_PREFIXES = ("no-node:", "no-playwright:")
 
+# The lines a satellite's unit runner prints (lab/satkit #1695): its reuse
+# summary (`unit_runner.reuse_counts`) and the key of each unit
+# (`register.reuse_after`). A station log without them asks neither.
+UNIT_REUSE_MARK = "UNIT-REUSE "
+UNIT_KEY_MARK = "UNIT-KEY "
+
 
 def legacy_v1(doc):
     """The v1 file of a v2 receipt (`target/gate/<tree>/<mode>-<rev>.json`).
@@ -431,6 +439,22 @@ def _needs(st):
         n["cpu"] = ALONE_CPU
     if "needs" not in st and st.get("cargo") == 1:  # legacy plan without `needs` only
         n["cargo"] = max(n["cargo"], 1)
+    return n
+
+
+def _light(st):
+    """d82 buchung (#1682): a station the plan declares `light` (its threads are
+    mostly idle) may start into the run's overbook; every other one is heavy."""
+    return bool(st.get("light")) and not st.get("alone")
+
+
+def _heavy_needs(st, overbook):
+    """The needs a station holds against the booking: a light one's cpu lives in
+    the overbook, so the reservations (`reserve`) leave it out -- only where
+    there is one (D82 close #1712: without it a light station books as heavy)."""
+    n = _needs(st)
+    if _light(st) and overbook > 1.0:
+        n["cpu"] = 0.0
     return n
 
 
@@ -1361,8 +1385,12 @@ class _Run:
         self.names = set(self.by_name)
         cap = dict(d.get("capacity") or {})
         self.cap = {k: float(cap.get(k, RUN_SLOTS.get(k, 0)) or 0) for k in DIMS}
-        self.cap["cpu"] *= float(d.get("+cpu_overbook") or 1.0)
+        # d82 buchung (#1682): the overbook is no longer the lane's: a heavy station
+        # never goes past the run's booking (`capacity`), a station declared
+        # `light` may go into booking x `+cpu_overbook` (`_fits`).
+        self.overbook = max(1.0, float(d.get("+cpu_overbook") or 1.0))
         self.used = {k: 0.0 for k in DIMS}
+        self.used_light = 0.0   # the cpu of the running light stations
         # The colony slots (GH #1161): a station gets the lowest free slots it booked,
         # never one a running station holds; a booking the register cannot serve is
         # RED before the station starts (`_red_before_start`).
@@ -1537,12 +1565,25 @@ class _Run:
         cp = max([rank[n] + es[n] for n in names] or [0])
         self.prio = {n: (-rank[n], cp - es[n] - rank[n], i) for i, n in enumerate(names)}
 
-    def _fits(self, needs):
+    def _fits(self, needs, light=False):
         for dim in DIMS:
-            n = needs[dim]
+            n = needs.get(dim, 0)
             if n <= 0:
                 continue
             cap = self.cap[dim]
+            if dim == "cpu":
+                # d82 buchung (#1682): heavy stations within the booking beside the
+                # light ones; everything within booking x overbook
+                total = self.used[dim] + n <= cap * self.overbook + 1e-9
+                heavy = light or self.used[dim] - self.used_light + n <= cap + 1e-9
+                if light and self.overbook > 1.0:
+                    # D82 close (#1712, lease review B M4): a light station goes
+                    # into the overbook's room only -- its cpu is 0 in the
+                    # reservations, so the booking stays the heavy ones'
+                    total = total and self.used_light + n <= cap * (self.overbook - 1.0) + 1e-9
+                if (total and heavy) or self.used[dim] == 0:
+                    continue
+                return False
             if dim == "colony":
                 # Re-check tb-s3 n1 M-neu-1: a lane's colonies (`cores=`, 12 on
                 # build04) can exceed the register's slots (8); a third colony
@@ -1696,7 +1737,7 @@ class _Run:
             if s == "running":
                 e = self.est.get(n)
                 ends[n] = None if e is None else max(now, self.started_at[n] + e)
-                ivals.append((_needs(self.by_name[n]), self.started_at[n], ends[n]))
+                ivals.append((_heavy_needs(self.by_name[n], self.overbook), self.started_at[n], ends[n]))
         pos, rows = {}, []
         for b, passes in blocked:
             ready_at, after = now, []
@@ -1714,7 +1755,7 @@ class _Run:
                 ready_at = None if ready_at is None or end is None else max(ready_at, end)
             pos[b] = len(rows)
             rows.append(({}, ready_at, 0.0, after) if passes
-                        else (_needs(self.by_name[b]), ready_at, self.est.get(b), after))
+                        else (_heavy_needs(self.by_name[b], self.overbook), ready_at, self.est.get(b), after))
         before = reserve(rows, ivals, self.cap)
         moved = reserve(rows, ivals + [(needs, now, now + est)], self.cap)
         return (before is None or moved is None
@@ -1758,11 +1799,11 @@ class _Run:
                 self.ended(name, "SKIP", 0, why)
                 progressed = True
                 continue
-            if not self._fits(needs):
+            if not self._fits(needs, light=_light(st)):
                 blocked.append((name, False))
                 continue
             if (name not in aged
-                    and self._moves_reservations(blocked, needs, self.est.get(name), now)):
+                    and self._moves_reservations(blocked, _heavy_needs(st, self.overbook), self.est.get(name), now)):
                 self.held_since.setdefault(name, now)
                 holding.add(name)
                 blocked.append((name, False))
@@ -1783,6 +1824,8 @@ class _Run:
             self.held_secs.pop(name, None)
             for k in DIMS:
                 self.used[k] += needs[k]
+            if _light(st):
+                self.used_light += needs["cpu"]
             self._take_slots(name, needs)
             t = threading.Thread(target=self._station, args=(st,), daemon=True)
             self.threads.append(t)
@@ -2289,10 +2332,31 @@ class _Run:
             with self.cond:
                 for k, v in _needs(st).items():
                     self.used[k] -= v
+                if _light(st):
+                    self.used_light -= _needs(st)["cpu"]
                 self._give_slots(name)
                 self._finish(name, done.get("verdict", "ABORTED"), done.get("secs", 0.0),
                              red=done.get("red"))
                 self.cond.notify_all()
+
+    def _width(self, st):
+        """d82 buchung (#1682): the booked width of a station (its plan `needs`) and
+        the width it starts with -- the threads `_book_threads` hands it (the Egon
+        cap included) and the colony slots it holds. leser-testlast § 1: the driven
+        width stood in no log and no receipt."""
+        booked = st.get("needs") or {}
+        env = {}
+        _book_threads(env, st, egon=egon_capped(getattr(self, "d", None)))
+        threads = env.get(THREAD_KEYS[0])
+
+        def whole(v):
+            try:
+                return int(float(v or 0))
+            except (TypeError, ValueError):
+                return 0
+        return {"booked": {"cpu": whole(booked.get("cpu")), "colony": whole(booked.get("colony"))},
+                "started": {"cpu": int(threads) if threads else 0,
+                            "colony": len(getattr(self, "slots", {}).get(st["name"]) or [])}}
 
     def _station_run(self, st, t0, done):
         name = st["name"]
@@ -2302,7 +2366,8 @@ class _Run:
         cmds, excluded = ([], []) if st.get("build") is not None else self._cmds(st)
         self.emit("station_started", {"station": name, "needs": st.get("needs") or {},
                                       "cmds": len(st.get("cmds") or []) or len(cmds),
-                                      "scope": st.get("scope", "")})
+                                      "scope": st.get("scope", ""),
+                                      "width": self._width(st)})
         for part in excluded:
             ck = self.cached_parts[name][part]
             self.emit("cache_hit", {"station": name, "part": part, "key": ck.get("key"),
@@ -2407,6 +2472,11 @@ class _Run:
             extra["run_s"] = round(secs, 3)
         if emptied is not None:
             extra["cached_parts"] = emptied
+        log_text = self._log_text(log_path)
+        if UNIT_REUSE_MARK in log_text:
+            # d82 platte (#1683): what the per-unit reuse of a satellite runner
+            # (lab/satkit #1695) saved stands in the receipt row of its station.
+            extra["reuse"] = unit_runner.reuse_counts(log_text)
         data = self._ended_data(name, verdict, secs, reason, rc, scope=scope, **extra)
         result = None
         if (verdict == "RED" and not red and not timed_out and not self.aborted and failed_cmd
@@ -2485,7 +2555,30 @@ class _Run:
             if event == "station_ended":
                 verdict = body["verdict"]
                 done["red"] = ends_red(body)
+        self._store_units(st, log_text)
         done.update(verdict=verdict, secs=secs)
+
+    @staticmethod
+    def _log_text(path):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
+    def _store_units(self, st, text):
+        """d82 platte (#1683): after a station whose runner names unit keys
+        (`UNIT-KEY`, a satellite's reuse station, lab/satkit #1695) its GREEN
+        units go to the kit's reuse store (`register.reuse_after`), so the
+        next pass of an equal key runs them from the store. A store that
+        cannot be written costs the next pass its reuse, never this pass.
+        `text`: the station log, read once (D82 close #1712)."""
+        if UNIT_KEY_MARK not in text:
+            return
+        try:
+            satellites.reuse_after(st, text, self.run_id)
+        except Exception as exc:  # noqa: BLE001 -- the verdict stands without the store
+            print("exec: reuse store not written for %s: %s" % (st["name"], exc), file=self.err)
 
     @staticmethod
     def _log_has(path, text):
@@ -2521,8 +2614,8 @@ class _Run:
         tier's `no tests matched: ` (a refused filterset has its own line) is
         one the cache cut; something WAS subtracted; every subtracted part is a
         green hit with a key and its run, the key EQUAL to the plan's own key
-        (`cache_keys`; filter and narrowing are in it, V12 -- no plan key, no
-        proof); every part left in the selection is in the reused build
+        (`cache_keys`; the part's own filter is in it since d82 huelle, the
+        narrowing state no longer -- no plan key, no proof); every part left in the selection is in the reused build
         (`binaries.json`), so a rest that was never built cannot look empty;
         and `nextest list` with the very same argv (`MECLAW_TIER_LIST`) lists
         no test -- run through `_spawn` (re-check H2 m-N1): registered as the
@@ -2919,6 +3012,7 @@ class _Run:
         if threshold <= 0:
             return
         while not self.stop_event.wait(WATCH_PERIOD_S):
+            self._prune_sessions()
             free = _free_g(self.target)
             # Fail closed like the entry check (GH #1154): a disk the watcher
             # cannot measure is no disk above the floor.
@@ -2928,6 +3022,39 @@ class _Run:
                                              "action": "aborted"}, kind="finding")
                 self.abort("disk")
                 return
+
+    def _prune_sessions(self):
+        """d82 platte (#1683, OR-d82.platte.3): the watcher of the run leaves one
+        incremental session per crate (`hygiene.incremental_prune`), as the gate
+        start does -- build01 grew about 20 G an hour during runs (OR-W3-7/-40).
+        On a lane every warm and aux target of its root (a session a compile holds
+        stays). D82 close (#1712, lease review B M3) as `hygiene.check` and
+        `Watcher.tick`: no prune off a lane (local) or under a legacy run's lock,
+        and no exception of it ends the watch -- the floor check follows always."""
+        from . import hygiene  # lazy like lane: the executor runs without it
+        root = self.d.get("+lane_root") or None
+        if not root:
+            return
+        try:
+            ctx = hygiene.Ctx(root=root, runner=self.runner, run_id=self.run_id, err=self.err)
+            ctx.emit = lambda event, kind, data, run=None: self.emit(event, data, kind=kind)
+            if not hygiene.legacy_lock_held(ctx):
+                hygiene.incremental_prune(ctx, targets=None)
+        except Exception as exc:  # noqa: BLE001 -- the watch goes on to the floor check
+            print("exec: session prune: %s" % exc, file=self.err)
+
+    def _own_target_evicted(self):
+        """d82 platte (#1683): the guard's marker beside this run's target when it
+        evicted it (`hygiene._say_evicted`) -- read and removed, so it is said once."""
+        from . import hygiene
+        path = self.target + hygiene.EVICTED_SUFFIX
+        try:
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            os.remove(path)
+        except (OSError, ValueError):
+            return None
+        return doc if isinstance(doc, dict) else None
 
     def _aux_target(self, st):
         return aux_target_dir(self.target, st.get("aux_target") or st["name"].replace(":", "-"),
@@ -2964,10 +3091,15 @@ class _Run:
         free = _free_g(self.target)
         # A floor that cannot be measured refuses (fail-closed, Delta A I-neu-1).
         ok = free >= need if free is not None else need <= 0
-        self.emit("hygiene_checked", {"runner": self.runner, "free_g": free, "reserved_g": need,
-                                      "leftovers": 0, "zombies": 0, "ports_busy": 0,
-                                      "drift": [], "verdict": "GREEN" if ok else "ABORTED"},
-                  kind="note" if ok else "finding")
+        data = {"runner": self.runner, "free_g": free, "reserved_g": need,
+                "leftovers": 0, "zombies": 0, "ports_busy": 0,
+                "drift": [], "verdict": "GREEN" if ok else "ABORTED"}
+        evicted = self._own_target_evicted()
+        if evicted:
+            data["own_target_evicted"] = evicted
+            print("exec: NOTE the guard evicted this run's own target (%s G): it builds cold"
+                  % evicted.get("g"), file=self.err)
+        self.emit("hygiene_checked", data, kind="note" if ok else "finding")
         if not ok:
             print("exec: only %sG free on %s -- need %sG (reserve + live + expected)"
                   % (free, self.target, need), file=self.err)

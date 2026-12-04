@@ -220,6 +220,44 @@ fn every_porter_carries_its_store_column_for_column() {
     }
 }
 
+/// GH #1552 (affinity 4.0.0): the porter still READS the old form -- an entity
+/// row of 3.x carries a whole document in `aieos` -- and names those columns in
+/// `LEGACY`. A legacy column is read and never written, so it must be a column
+/// the store no longer has: one that is live again in the store would be dropped
+/// on every import without failing anything, which is the loss this file exists
+/// to make loud.
+#[test]
+fn an_old_column_is_read_and_never_a_live_one() {
+    if !shipped() {
+        return;
+    }
+    let h = &HIVES[0];
+    assert_eq!(h.name, "affinity");
+    let store = read_json(h.store);
+    let c = constants(h.porter, &["LEGACY", "SCHEMA"]);
+    let legacy = c["LEGACY"]
+        .as_object()
+        .expect("affinity names its legacy columns");
+    assert_eq!(
+        legacy.get("entities"),
+        Some(&meclaw_core::serde_json::json!(["aieos", "aieos_version"])),
+        "the document of 3.x is the one old form the import reads"
+    );
+    for (table, cols) in legacy {
+        for col in cols.as_array().unwrap_or(&vec![]) {
+            let col = col.as_str().unwrap_or_default();
+            assert!(
+                !keys(&store["params"]["schema"][table]).contains(col),
+                "{table}.{col} is a column of the store again, and the import drops it"
+            );
+            assert!(
+                !keys(&c["SCHEMA"][table]).contains(col),
+                "{table}.{col} is in the mirror and in the legacy list at once"
+            );
+        }
+    }
+}
+
 #[test]
 fn what_stays_behind_stays_behind_by_name() {
     if !shipped() {

@@ -1200,17 +1200,63 @@ class MergeNarrowTest(StageBase):
         doc, tests = self.build("merge", moved, strand_run=run)
         self.assertNotIn("alpha", tests["select"]["rdeps"], doc.get("notes"))
 
-    def test_merge_from_the_covered_tip_names_its_stage(self):
-        """w1 stapelmerge (#1603): planned from the strand (or stack) tip, the
-        merge stays unnarrowed and the plan names the decision as `stage:`."""
-        gated = self.strand()
+    def tip_merge(self):
+        """A strand that writes a docs page, gated on its tip; master moves the
+        store meanwhile; the merge. Planned from the tip, the diff is master's
+        move -- the lie of a strand gate over foreign files."""
+        git(self.root, "checkout", "-q", "-b", "welle/s", self.map_rev)
+        gated = self.write({"docs/strand.md": "# strand\n"})
+        git(self.root, "checkout", "-q", "master")
+        self.edit_store("// master moved\n")
+        return gated
+
+    def test_the_tip_path_narrows_like_a_strand_gate(self):
+        """d82 mergeplan (OR-W2-16): planned from the strand tip its GREEN clean
+        receipt covers (`merge.gate_base`), the merge narrows over tip..HEAD
+        like a strand gate over the same diff -- under the same conditions as
+        from master (no revert, no conflict, no hand Rust). Rewrites w1
+        stapelmerge's `test_merge_from_the_covered_tip_names_its_stage`, which
+        pinned the tip path unnarrowed ("nothing left to narrow")."""
+        gated = self.tip_merge()
         run = self.gate_run(gated)
         self.merge("welle/s")
         doc, tests = self.build("merge", gated, strand_run=run)
-        self.assertFalse((tests["select"].get("narrow") or {}).get("on"), tests["select"])
-        self.assertTrue(any("stage:merge from the tip %s" % gated[:9] in n
-                            for n in doc.get("notes") or []), doc.get("notes"))
-        self.assertIn("stage:merge from the tip", doc["narrowing"]["why"])
+        sel = tests["select"]
+        term = "stage:merge narrowed parent=%s strand-run=%s" % (gated[:9], run)
+        self.assertTrue((sel.get("narrow") or {}).get("on"), (sel, doc.get("notes")))
+        self.assertEqual(term, sel["narrow"]["narrowed"])
+        self.assertEqual("merge", doc["stage"])
+        self.assertEqual("narrowed", doc["narrowing"]["tests"])
+        self.assertEqual(gated, doc["narrowing"]["since"])
+        self.assertNotIn("alpha", sel["rdeps"], doc.get("notes"))
+        self.assertIn("beta::b1_uses_alpha", sel["binaries"])
+        # the same selection a strand gate plans over the same diff
+        sdoc, stests = self.build("strand", gated)
+        self.assertEqual(stests["select"]["binaries"], sel["binaries"])
+        self.assertEqual(stests["select"]["rdeps"], sel["rdeps"])
+
+    def test_the_tip_path_keeps_every_doubt_unnarrowed(self):
+        """The conditions of the tip path are those of the master path: a red
+        or dirty strand gate, a gate of another tree, a revert keep it whole."""
+        gated = self.tip_merge()
+        self.merge("welle/s")
+        cases = {
+            "not a GREEN strand gate of a clean tree": self.gate_run(gated, verdict="RED"),
+        }
+        cases["dirty"] = self.gate_run(gated, dirty=True)
+        cases["differs from the gated tree"] = self.gate_run(self.map_rev)
+        for why, run in cases.items():
+            with self.subTest(why=why):
+                doc, tests = self.build("merge", gated, strand_run=run)
+                self.assert_unnarrowed(doc, tests, "merge stays unnarrowed")
+                if why != "dirty":
+                    self.assertTrue(any(why in n for n in doc.get("notes") or []),
+                                    (why, doc.get("notes")))
+        run = self.gate_run(gated)
+        git(self.root, "commit", "-q", "--amend", "-m", 'Revert "x"')
+        gate_plan._SOURCE_CACHE.clear()
+        doc, tests = self.build("merge", gated, strand_run=run)
+        self.assert_unnarrowed(doc, tests, "a revert")
 
     def test_merge_judges_the_maps_age_by_the_plans_clock(self):
         """GH #1199 B-3: the merge leg hands `build_plan(now=...)` to the narrowing."""
@@ -1422,7 +1468,8 @@ class MergeNarrowTest(StageBase):
 
     def test_narrowed_merge_with_no_rdeps_to_replace_is_still_on(self):
         """V12: the narrowing state, not only the coverage use, tells a
-        narrowed merge from an unnarrowed one (the cache key reads `on`)."""
+        narrowed merge from an unnarrowed one (the plan reports `on`; the
+        cache key reads the part's own filter instead, d82 huelle)."""
         # re-check m-N7: a Rust diff without rdeps (a crate test file) keeps
         # the map path; a python/docs-only one plans floor + graph (below)
         git(self.root, "checkout", "-q", "-b", "welle/d", self.map_rev)
@@ -2255,6 +2302,10 @@ class GraphFreshTest(NarrowScopeBase):
 
     @staticmethod
     def graph_built_rows():
+        # d82 selftest (#1689): the module's store is made by the first write; a
+        # test that runs first (shuffled order, or alone) reads none yet.
+        if not store.default_path().is_file():
+            return []
         db = store.open_ro()
         try:
             rows = db.execute("SELECT data FROM journal WHERE event='graph_built' "
@@ -2402,6 +2453,327 @@ class GraphDirPruneTest(unittest.TestCase):
         self.assertNotIn("%s.lock" % revs[1], names)
         self.assertTrue((self.dir / ("%s.json" % revs[1])).exists())
         self.assertEqual({"%s.json" % revs[0], "%s.lock" % revs[0]}, names)
+
+
+# --- d82 huelle mergeplan (GH #1685, OR-W2-16): the merge point's writes ------
+
+def _write(root, files):
+    for rel, text in files.items():
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path) or root, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+
+def _manifests(ws="0.90.3", own="0.90.3", serde_req="1.0"):
+    """A workspace manifest, a crate manifest with an inter-crate pin, a lock."""
+    return {
+        "Cargo.toml": ('[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n\n'
+                       '[workspace.package]\nversion = "%s"\nedition = "2021"\n\n'
+                       '[workspace.dependencies]\nserde = "%s"\n' % (ws, serde_req)),
+        "crates/meclaw-cells/Cargo.toml": (
+            '[package]\nname = "meclaw-cells"\nversion = "%s"\nedition = "2021"\n\n'
+            '[dependencies]\nmeclaw-core = { path = "../meclaw-core", version = "%s" }\n'
+            % (own, own)),
+        "Cargo.lock": ('version = 3\n\n[[package]]\nname = "meclaw-cells"\nversion = "%s"\n\n'
+                       '[[package]]\nname = "meclaw-core"\nversion = "%s"\n\n'
+                       '[[package]]\nname = "serde"\nversion = "1.0.210"\n'
+                       'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                       % (own, own)),
+    }
+
+
+_LINK = "[#%s](https://github.com/mmeyerlein/meclaw/issues/%s)"
+
+
+def _or_w2_16(voice="2.10.1", fs="3.1.7", merged=False):
+    """The places the merge point of OR-W2-16 wrote (c81d4f2a08..0078b28e74,
+    halbduplex #1630: `voice` 2.10.1 -> 2.10.2, `freeswitch` 3.1.7 -> 3.1.8 by
+    the pin cascade), cut to their merge-point lines: template versions, the
+    purpose's history sentence, JSON and Rust and Markdown pins, the catalogue
+    row, the corpus line that copies a template, the CHANGELOG line, the
+    ROADMAP line of the closed issue."""
+    hist = (" Since 3.1.7 (%s) the template pins `voice@2.10.1`; it is the third digit."
+            % (_LINK % (1557, 1557)))
+    if merged:
+        hist += (" Since 3.1.8 (%s) the template pins `voice@2.10.2`; it is the third digit."
+                 % (_LINK % (1630, 1630)))
+    fs_template = json.dumps({"name": "freeswitch", "version": fs, "description": {
+        "purpose": "A telephone as a CHANNEL of a person." + hist}}, indent=2) + "\n"
+    changelog = "# Changelog\n\n## [Unreleased]\n\n- **Duplex (#1630):** the half-duplex line.\n"
+    if merged:
+        changelog += ("- **Template versions (#1630):** third digit, `voice@%s`; third digit "
+                      "for the pins that follow, `freeswitch@%s`.\n" % (voice, fs))
+    changelog += "\n## [0.90.3] - 2026-11-20\n\n- older\n"
+    roadmap = "# Roadmap\n\n## Now\n\n- other work (#1600)\n"
+    if not merged:
+        roadmap += "- half duplex (#1630)\n"
+    roadmap += "\n## Next\n\n- later (#1700)\n"
+    corpus = json.dumps({"source": "templates/voice/template.json", "kind": "template",
+                         "text": "CONTRACT: instantiating `voice@%s` requires no ctx.\n\n{\n"
+                                 "  \"name\": \"voice\",\n  \"version\": \"%s\",\n" % (voice, voice),
+                         "id": "d0349"}) + "\n"
+    return {
+        "CHANGELOG.md": changelog,
+        "ROADMAP.md": roadmap,
+        "templates/voice/template.json": json.dumps(
+            {"name": "voice", "version": voice,
+             "description": {"purpose": "A spoken conversation behind one cell."}},
+            indent=2) + "\n",
+        "templates/freeswitch/template.json": fs_template,
+        "templates/freeswitch/voice/config.json": json.dumps(
+            {"cell": {"template": "voice@%s" % voice}}, indent=2) + "\n",
+        "templates/README.md": ("| Template | Version | Purpose |\n|---|---|---|\n"
+                                "| [`freeswitch`](freeswitch/) | %s | A telephone. |\n"
+                                "| [`voice`](voice/) | %s | A spoken conversation. |\n" % (fs, voice)),
+        "templates/voice/README.md": ("# `voice@%s`\n\n"
+                                      '  "add_nodes": [{"name": "channels/voice", "template": "voice@%s",\n'
+                                      % (voice, voice)),
+        "docs/stability.en.md": "third kind: since `freeswitch@%s` the channel ships no access.\n" % fs,
+        "templates/builder-librarian/store/seed/docs.jsonl": corpus,
+        "crates/meclaw-cells/tests/voice/voice_t6_template.rs": (
+            "#[test]\nfn the_readme_manifest_binds() {\n"
+            "    assert_eq!(nodes[0][\"template\"], json!(\"voice@%s\"));\n}\n" % voice),
+    }
+
+
+class MergePointWritesTest(unittest.TestCase):
+    """d82 huelle mergeplan (GH #1685, OR-W2-16): what the merge point writes
+    itself -- versions, the pin cascade, the corpus, CHANGELOG, ROADMAP -- is
+    read neutral (`narrow.merge_point_neutral`, one rule for every kind of
+    file, the Cargo manifests through `version_neutral`) and plans only the
+    stations that check exactly that writing. A real change stays what it is."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        git(self.root, "init", "-q")
+
+    def commit(self, files, msg):
+        _write(self.root, files)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", msg)
+        return git(self.root, "rev-parse", "HEAD")
+
+    def names(self, files, neutral):
+        return [st.name for st in gate_plan.plan(files, "strand", None, neutral=neutral)]
+
+    def test_a_version_only_manifest_is_not_class_workspace(self):
+        """Auftrag 1: a manifest and a lock that differ only in the bump's
+        version lines are no `workspace` in the diff -- no all(), no cargo
+        station; precheck (version-lock) still reads them. A real Cargo
+        difference stays class `workspace`."""
+        a = self.commit(_manifests(), "0.90.3")
+        b = self.commit(_manifests(ws="0.91.0", own="0.91.0"), "the merge point's bump")
+        files = sorted(_manifests())
+        writes = narrow.merge_point_writes(self.root, a, b, files, tip=a)
+        self.assertEqual(files, writes)
+        stations = gate_plan.plan(files, "strand", None, neutral=writes)
+        names = [st.name for st in stations]
+        for cargo in ("fmt", "clippy", "unwrap-budget", "build", "doctests"):
+            self.assertNotIn(cargo, names)
+        tier = [st.cmds for st in gate_plan.plan([], "strand", None) if st.name == "tests"]
+        self.assertEqual(tier, [st.cmds for st in stations if st.name == "tests"])
+        pre = next(st for st in stations if st.name == "precheck")
+        self.assertEqual(files, sorted(pre.paths))
+        c = self.commit(_manifests(ws="0.91.0", own="0.91.0", serde_req="1.1"), "a real dep")
+        kept = narrow.merge_point_writes(self.root, a, c, files, tip=a)
+        self.assertEqual(["Cargo.lock", "crates/meclaw-cells/Cargo.toml"], kept)
+        self.assertIn("workspace", gate_plan.classify([p for p in files if p not in kept]))
+
+    def test_merge_point_writes_plan_only_their_own_checks(self):
+        """The red trace of OR-W2-16: master unmoved, the merge point raised the
+        versions and 24 pins in 10 files, and the gate planned the template,
+        Rust-test, docs and corpus readers (1 204 s). Read neutral, those writes
+        plan only what checks them: precheck (pin-lock, version-lock) over
+        every file, the committed corpus, the catalogue."""
+        a = self.commit(_or_w2_16(), "the strand tip")
+        b = self.commit(_or_w2_16(voice="2.10.2", fs="3.1.8", merged=True), "the merge point")
+        files = sorted(_or_w2_16())
+        writes = narrow.merge_point_writes(self.root, a, b, files, tip=a)
+        self.assertEqual(files, writes)
+        stations = gate_plan.plan(files, "strand", None, neutral=writes)
+        names = [st.name for st in stations]
+        for reader in ("build", "fmt", "clippy", "scenarios:builder", "export-audit",
+                       "browser:display", "export-selftest"):
+            self.assertNotIn(reader, names)
+        for check in ("precheck", "corpus-committed", "catalogue"):
+            self.assertIn(check, names)
+        # the tests station runs what an empty diff runs (the floor tier), no reader
+        tier = [st.cmds for st in gate_plan.plan([], "strand", None) if st.name == "tests"]
+        self.assertEqual(tier, [st.cmds for st in stations if st.name == "tests"])
+        pre = next(st for st in stations if st.name == "precheck")
+        self.assertEqual(files, sorted(pre.paths))
+
+    def test_an_unmoved_master_merge_with_pins_stays_small(self):
+        """A merge with moved pins plans as the merge without them: the Cargo
+        bump and the template cascade together plan nothing beyond an empty
+        merge point but their own checks. A hand line among them -- an assert
+        that is no pin, a docs sentence the merge point never writes -- is a
+        real change and stays in the diff (fail-closed)."""
+        a = self.commit(dict(_or_w2_16(), **_manifests()), "the strand tip")
+        merged = dict(_or_w2_16(voice="2.10.2", fs="3.1.8", merged=True),
+                      **_manifests(ws="0.91.0", own="0.91.0"))
+        b = self.commit(merged, "the merge point")
+        files = sorted(merged)
+        writes = narrow.merge_point_writes(self.root, a, b, files, tip=a)
+        self.assertEqual(files, writes)
+        own = {"precheck", "catalogue"}
+        self.assertEqual(set(self.names(files, writes)) - own, set(self.names([], ())) - own)
+        rs = "crates/meclaw-cells/tests/voice/voice_t6_template.rs"
+        hand = dict(merged)
+        hand[rs] = merged[rs].replace("assert_eq!(nodes[0]", "assert_ne!(nodes[1]")
+        hand["docs/stability.en.md"] = merged["docs/stability.en.md"].replace(
+            "ships no access", "ships an access")
+        c = self.commit(hand, "a hand line at the merge point")
+        self.assertEqual(sorted(set(files) - {rs, "docs/stability.en.md"}),
+                         narrow.merge_point_writes(self.root, a, c, files, tip=a))
+
+    def test_one_rule_reads_every_kind(self):
+        """One source: the Cargo manifests through `version_neutral` inside
+        `merge_point_neutral`; a shorthand pin (`name@N`) is no merge-point
+        write; a file that is no text reads as nothing (fail-closed)."""
+        for rel, text in _manifests().items():
+            self.assertEqual(narrow.version_neutral(rel, text),
+                             narrow.merge_point_neutral(rel, text))
+        self.assertEqual(narrow.merge_point_neutral("docs/a.md", "uses `voice@2.10.1`\n"),
+                         narrow.merge_point_neutral("docs/a.md", "uses `voice@2.10.2`\n"))
+        self.assertNotEqual(narrow.merge_point_neutral("docs/a.md", "uses `voice@2`\n"),
+                            narrow.merge_point_neutral("docs/a.md", "uses `voice@3`\n"))
+        self.assertIsNone(narrow.merge_point_neutral("crates/x/src/a.bin", "\x00"))
+
+    def test_a_strand_pin_or_contract_version_is_no_merge_point_write(self):
+        """Fix-Runde 1 (Review huelle, Important): neutral is what the merge
+        point writes, not what has its form. A pin of a template the diff
+        does not move -- in `crates/*/src`, a fixture's foreign name (gh424
+        checks `leaf@1.0.0`) -- and a `"version"` outside `template.json`
+        and the corpus (a cell's `contract.version`) are real changes; a pin
+        of a moved template stays neutral wherever the cascade writes it."""
+        src = "crates/meclaw-cells/src/a.rs"
+        fixture = "crates/meclaw-colony/tests/misc/gh424.rs"
+        contract = "templates/objects/source/config.json"
+        pinned = "crates/meclaw-cells/src/b.rs"
+
+        def tree(talky, leaf, cv, voice):
+            return {
+                src: 'const T: &str = "talky@%s";\n' % talky,
+                fixture: 'assert_eq!(pin, "leaf@%s");\n' % leaf,
+                contract: json.dumps({"contract": {"version": cv}}, indent=2) + "\n",
+                pinned: 'const V: &str = "voice@%s";\n' % voice,
+                "templates/voice/template.json": json.dumps(
+                    {"name": "voice", "version": voice}, indent=2) + "\n",
+            }
+        files = sorted(tree("1.2.3", "1.0.0", "1.0.0", "2.10.1"))
+        a = self.commit(tree("1.2.3", "1.0.0", "1.0.0", "2.10.1"), "base")
+        b = self.commit(tree("1.3.0", "9.9.9", "2.0.0", "2.10.2"), "strand and merge point")
+        self.assertEqual([pinned, "templates/voice/template.json"],
+                         narrow.merge_point_writes(self.root, a, b, files, tip=a))
+        stations = self.names(files, narrow.merge_point_writes(self.root, a, b, files, tip=a))
+        for reader in ("fmt", "clippy", "unwrap-budget"):
+            self.assertIn(reader, stations)
+
+    def test_a_path_the_strand_touched_is_read_raw(self):
+        """Fix-Runde 1: a path `base..tip` (the strand's own commits) touches
+        is no merge-point write, even when its difference has the form of one
+        -- the merge point did not write it alone (fail-closed). A path the
+        strand left alone stays neutral."""
+        doc, other = "docs/a.md", "docs/b.md"
+
+        def tree(voice, hand, pin_b):
+            return {doc: "uses `voice@%s`\n" % hand,
+                    other: "uses `voice@%s`\n" % pin_b,
+                    "templates/voice/template.json": json.dumps(
+                        {"name": "voice", "version": voice}, indent=2) + "\n"}
+        files = sorted(tree("2.10.1", "2.10.1", "2.10.1"))
+        a = self.commit(tree("2.10.1", "2.10.1", "2.10.1"), "base")
+        tip = self.commit(tree("2.10.1", "2.10.2", "2.10.1"), "the strand pins by hand")
+        b = self.commit(tree("2.10.2", "2.10.2", "2.10.2"), "the merge point")
+        self.assertIn(doc, narrow.merge_point_writes(self.root, a, b, files, tip=a))
+        got = narrow.merge_point_writes(self.root, a, b, files, tip=tip)
+        self.assertNotIn(doc, got)
+        self.assertIn(other, got)
+        self.assertEqual([], narrow.merge_point_writes(self.root, a, b, files))
+
+    def test_a_train_reads_every_members_own_change_raw(self):
+        """d82 huelle, Nachtrag tip als Liste: in a train every member is its
+        own merge commit; plan.py hands the second parents of all of them as
+        `tip`. A path any `base..tip_i` touches is read raw -- here the first
+        member pins `voice@` by hand, the second does not, and the last head
+        alone would not see it; the second member pins `voice@` by hand in
+        `own`, which only its own head names. Without the tip mechanism
+        both pins would read neutral. An empty list stays fail-closed."""
+        doc, other, own = "docs/a.md", "docs/b.md", "docs/c.md"
+
+        def tree(voice, hand, pin_b, mine):
+            return {doc: "uses `voice@%s`\n" % hand,
+                    other: "uses `voice@%s`\n" % pin_b,
+                    own: "uses `voice@%s`\n" % mine,
+                    "templates/voice/template.json": json.dumps(
+                        {"name": "voice", "version": voice}, indent=2) + "\n"}
+        files = sorted(tree("2.10.1", "2.10.1", "2.10.1", "2.10.1"))
+        a = self.commit(tree("2.10.1", "2.10.1", "2.10.1", "2.10.1"), "base")
+        one = self.commit(tree("2.10.1", "2.10.2", "2.10.1", "2.10.1"), "member one pins by hand")
+        git(self.root, "checkout", "-q", "--detach", a)
+        two = self.commit(tree("2.10.1", "2.10.1", "2.10.1", "2.10.2"), "member two pins by hand")
+        b = self.commit(tree("2.10.2", "2.10.2", "2.10.2", "2.10.2"), "the merge point")
+        bump = "templates/voice/template.json"
+        # Both hand pins have the form of a merge-point write: a head that
+        # touched neither reads them neutral ...
+        self.assertEqual([doc, other, own, bump],
+                         narrow.merge_point_writes(self.root, a, b, files, tip=a))
+        # ... each head alone takes out only its own pin ...
+        self.assertEqual([other, own, bump],
+                         narrow.merge_point_writes(self.root, a, b, files, tip=one))
+        self.assertEqual([doc, other, bump],
+                         narrow.merge_point_writes(self.root, a, b, files, tip=two))
+        # ... and the train reads both raw.
+        self.assertEqual([other, bump],
+                         narrow.merge_point_writes(self.root, a, b, files, tip=[one, two]))
+        self.assertEqual([], narrow.merge_point_writes(self.root, a, b, files, tip=[]))
+
+    def test_a_strand_path_with_a_space_or_umlaut_is_read_raw(self):
+        """Delta-Check e5e79e8a36: the strand's touched paths are read with
+        `-z` -- without it git quotes `docs/ä b.md` and splits at the
+        space, the path never matches and its hand pin went neutral."""
+        odd, other = "docs/\u00e4 b.md", "docs/b.md"
+
+        def tree(voice, hand):
+            return {odd: "uses `voice@%s`\n" % hand,
+                    other: "uses `voice@%s`\n" % voice,
+                    "templates/voice/template.json": json.dumps(
+                        {"name": "voice", "version": voice}, indent=2) + "\n"}
+        files = sorted(tree("2.10.1", "2.10.1"))
+        a = self.commit(tree("2.10.1", "2.10.1"), "base")
+        tip = self.commit(tree("2.10.1", "2.10.2"), "the strand pins by hand")
+        b = self.commit(tree("2.10.2", "2.10.2"), "the merge point")
+        self.assertIn(odd, narrow.merge_point_writes(self.root, a, b, files, tip=a))
+        got = narrow.merge_point_writes(self.root, a, b, files, tip=tip)
+        self.assertNotIn(odd, got)
+        self.assertIn(other, got)
+
+
+class FloorSwapTest(unittest.TestCase):
+    """w4 floorfix (#1726): the t0 floor is a TIER (`test-tier.sh t0`), its
+    command carries no filter. A narrowing or a full suite that moves the
+    select away from the floor builds the new parts; the command must run
+    them too, never the floor over a build without `--lib --bins`."""
+
+    def row(self):
+        return {"name": "tests", "scope": "t0 floor", "cmd": ["scripts/test-tier.sh", "t0"],
+                "select": {"floor": True, "filter": gate_plan.T0_FLOOR}}
+
+    def test_a_floor_row_runs_the_filter_it_was_swapped_to(self):
+        row = self.row()
+        narrow._swap_filter(row, gate_plan.T0_FLOOR, "binary_id(=a::b)")
+        self.assertEqual(["scripts/test-tier.sh", "filter", "binary_id(=a::b)"], row["cmd"])
+        self.assertEqual("binary_id(=a::b)", row["scope"])
+
+    def test_the_floor_kept_stays_the_tier(self):
+        row = self.row()
+        narrow._swap_filter(row, gate_plan.T0_FLOOR, gate_plan.T0_FLOOR)
+        self.assertEqual(["scripts/test-tier.sh", "t0"], row["cmd"])
+        self.assertEqual("t0 floor", row["scope"])
 
 
 if __name__ == "__main__":

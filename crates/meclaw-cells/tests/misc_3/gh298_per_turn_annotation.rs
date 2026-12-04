@@ -531,3 +531,485 @@ fn parked_payload(msgs: &[serde_json::Value]) -> String {
         })
         .expect("the block is parked while its turn is resolved")
 }
+
+// ------------------------------------- the subject of the speaker (GH #1724)
+
+/// A one-to-one round: the person `hanna` and the agent. One `member:`, so
+/// the member who speaks can be told from the round alone.
+const ROUND_1724: &str = r#"["agent:assistant","member:hanna"]"#;
+
+/// A block of one fact about the person's own pills, in a round of the
+/// caller's choosing; `subject` exactly as given (`None`: the key is absent).
+fn pills(round: &str, subject: Option<&str>) -> serde_json::Value {
+    let mut fact = serde_json::json!({
+        "episode_id": "e1724", "predicate": "takes_medication",
+        "claim": "takes pills in the morning", "quote": "my pills",
+        "fact_kind": "world", "source": "person", "valid_from": null
+    });
+    if let Some(s) = subject {
+        fact["subject"] = serde_json::json!(s);
+    }
+    let payload = serde_json::json!({
+        "episode_id": "e1724", "facts": [fact],
+        "topic": {"movement": "continue", "source": "person"}
+    });
+    let mut doc = annotation(&payload.to_string());
+    doc["header"]["context"]["audience_set"] = serde_json::json!(round);
+    doc
+}
+
+/// The one fact the lane staged, or a panic naming what it emitted instead.
+fn staged_fact(msgs: &[serde_json::Value]) -> serde_json::Value {
+    let op = staged(msgs).unwrap_or_else(|| panic!("nothing staged: {msgs:?}"));
+    let payload: serde_json::Value =
+        serde_json::from_str(op["row"]["payload"].as_str().expect("payload text"))
+            .expect("staged json");
+    payload["facts"][0].clone()
+}
+
+fn refused_as_invalid(msgs: &[serde_json::Value]) -> bool {
+    msgs.iter()
+        .any(|m| m["header"]["reject_reason"] == "inline_invalid")
+}
+
+#[test]
+fn a_fact_without_a_subject_takes_the_member_who_speaks() {
+    // (a) + (d) Measured on Haiku (GH #1724): two facts in five came without a
+    // subject, both about the person themselves, and both were refused. The
+    // round names exactly one member and the fact says it rests on your
+    // person's turn, so who it is about needs no guess: the member, with the
+    // origin of the value said on the fact itself.
+    let msgs = emit(pills(ROUND_1724, None));
+    assert!(!refused_as_invalid(&msgs), "not refused: {msgs:?}");
+    let fact = staged_fact(&msgs);
+    assert_eq!(fact["subject"], "hanna", "{fact}");
+    assert_eq!(fact["subject_origin"], "speaker_default", "{fact}");
+}
+
+#[test]
+fn an_empty_or_blank_subject_takes_the_member_who_speaks() {
+    // (b) + (d) Empty and only-whitespace are the same absence as a missing key.
+    for blank in ["", "   "] {
+        let msgs = emit(pills(ROUND_1724, Some(blank)));
+        assert!(
+            !refused_as_invalid(&msgs),
+            "{blank:?} not refused: {msgs:?}"
+        );
+        let fact = staged_fact(&msgs);
+        assert_eq!(fact["subject"], "hanna", "{blank:?}: {fact}");
+        assert_eq!(
+            fact["subject_origin"], "speaker_default",
+            "{blank:?}: {fact}"
+        );
+    }
+}
+
+#[test]
+fn a_written_subject_stays_as_the_model_wrote_it() {
+    // (c) Any value that is not empty is the model's, a name the hive has never
+    // heard included: a new person is a legitimate entity, and the code judges
+    // no word. No origin is written beside a subject nobody filled in.
+    for name in ["Hanna", "Bertram Okonkwo"] {
+        let fact = staged_fact(&emit(pills(ROUND_1724, Some(name))));
+        assert_eq!(fact["subject"], name, "{fact}");
+        assert!(fact.get("subject_origin").is_none(), "{fact}");
+    }
+}
+
+#[test]
+fn a_round_of_two_members_fills_in_nobody() {
+    // No guess: with two members in the round the speaker cannot be told from
+    // it, so a fact without a subject is refused as it always was.
+    let round = r#"["agent:assistant","member:hanna","member:rita"]"#;
+    let msgs = emit(pills(round, None));
+    assert!(refused_as_invalid(&msgs), "refused as before: {msgs:?}");
+}
+
+#[test]
+fn the_fact_row_says_where_its_subject_came_from() {
+    // The visible place: the row the apply phase inserts carries the origin in
+    // its own column, so a reader of the store can tell a filled-in subject
+    // from a written one.
+    let op = staged(&emit(pills(ROUND_1724, None))).expect("staged");
+    let bid = op["row"]["key"].as_str().expect("batch key").to_string();
+    let eps = serde_json::json!({"e1724": {"happened_at": "2026-12-03T09:00:00Z",
+                                           "session_id": SESSION, "channel": CHANNEL,
+                                           "audience_set": ROUND_1724, "source": ""}});
+    let rows = serde_json::json!([
+        {"key": bid, "kind": "payload", "payload": op["row"]["payload"]},
+        {"key": bid, "kind": "known", "payload": "[]"},
+        {"key": bid, "kind": "episodes", "payload": eps.to_string()}
+    ])
+    .to_string();
+    let applied = emit(echo("apply", &bid, "select", &rows));
+    let row = store_ops(&applied)
+        .into_iter()
+        .find(|a| a["table"] == "facts" && a["operation"] == "insert")
+        .unwrap_or_else(|| panic!("no fact written: {applied:?}"))["row"]
+        .clone();
+    assert_eq!(row["subject"], "hanna", "{row}");
+    assert_eq!(row["subject_origin"], "speaker_default", "{row}");
+}
+
+// ------------------------------------ a part of a block falls, visibly (GH #1724)
+
+/// A block of the given facts in the 1:1 round, on the turn `e1724`.
+fn facts_block(round: &str, facts: serde_json::Value) -> serde_json::Value {
+    let payload = serde_json::json!({
+        "episode_id": "e1724", "facts": facts,
+        "topic": {"movement": "continue", "source": "person"}
+    });
+    let mut doc = annotation(&payload.to_string());
+    doc["header"]["context"]["audience_set"] = serde_json::json!(round);
+    doc
+}
+
+/// One fact of the block, `subject` and `source` as given.
+fn fact_of(subject: &str, source: &str) -> serde_json::Value {
+    serde_json::json!({
+        "episode_id": "e1724", "subject": subject, "predicate": "likes",
+        "claim": "likes the garden", "quote": "the garden",
+        "fact_kind": "world", "source": source, "valid_from": null
+    })
+}
+
+/// Every fact the lane staged.
+fn staged_facts(msgs: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let op = staged(msgs).unwrap_or_else(|| panic!("nothing staged: {msgs:?}"));
+    let payload: serde_json::Value =
+        serde_json::from_str(op["row"]["payload"].as_str().expect("payload text"))
+            .expect("staged json");
+    payload["facts"].as_array().cloned().unwrap_or_default()
+}
+
+/// The text of the one receipt with this reason, or a panic naming what came.
+fn receipt(msgs: &[serde_json::Value], reason: &str) -> String {
+    let hits: Vec<&serde_json::Value> = msgs
+        .iter()
+        .filter(|m| m["header"]["route"] == "reject" && m["header"]["reject_reason"] == reason)
+        .collect();
+    assert_eq!(hits.len(), 1, "one `{reason}` receipt: {msgs:?}");
+    hits[0]["messages"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn a_block_with_one_valid_and_one_invalid_item_stores_one_and_reports_one() {
+    // Until now a block that kept one item said nothing about the one it lost:
+    // no receipt, no journal line, no count. The valid item is filed, the lost
+    // one is reported with its reason, never with its words.
+    let mut broken = fact_of("Hanna", "person");
+    broken.as_object_mut().unwrap().remove("claim");
+    let msgs = emit(facts_block(
+        ROUND_1724,
+        serde_json::json!([fact_of("Hanna", "person"), broken]),
+    ));
+    assert_eq!(
+        staged_facts(&msgs).len(),
+        1,
+        "the valid one is filed: {msgs:?}"
+    );
+    let text = receipt(&msgs, "inline_partial");
+    assert!(
+        text.contains("dropped 1") && text.contains("claim_missing"),
+        "count and reason: {text}"
+    );
+    assert!(
+        !refused_as_invalid(&msgs),
+        "not a refusal of the block: {msgs:?}"
+    );
+}
+
+#[test]
+fn an_empty_subject_in_a_round_of_two_members_is_reported_not_silent() {
+    let round = r#"["agent:assistant","member:hanna","member:rita"]"#;
+    let msgs = emit(facts_block(
+        round,
+        serde_json::json!([fact_of("Hanna", "person"), fact_of("", "person")]),
+    ));
+    assert_eq!(staged_facts(&msgs).len(), 1, "{msgs:?}");
+    assert!(
+        receipt(&msgs, "inline_partial").contains("subject_missing"),
+        "{msgs:?}"
+    );
+    // And alone in its block it is refused with the same reason named.
+    let alone = emit(facts_block(
+        round,
+        serde_json::json!([fact_of("", "person")]),
+    ));
+    assert!(
+        receipt(&alone, "inline_invalid").contains("subject_missing"),
+        "{alone:?}"
+    );
+}
+
+#[test]
+fn a_peer_or_agent_fact_without_a_subject_takes_no_member() {
+    // Review M1: only your person's turn is the member's. A peer's or the
+    // agent's fact with an empty subject is not filed under the member.
+    for source in ["peer:a8e021ae", "agent:self"] {
+        let msgs = emit(facts_block(
+            ROUND_1724,
+            serde_json::json!([fact_of("Hanna", "person"), fact_of("", source)]),
+        ));
+        let facts = staged_facts(&msgs);
+        assert_eq!(facts.len(), 1, "{source}: {msgs:?}");
+        assert!(
+            facts[0].get("subject_origin").is_none(),
+            "{source}: {facts:?}"
+        );
+        assert!(
+            receipt(&msgs, "inline_partial").contains("subject_missing"),
+            "{source}: {msgs:?}"
+        );
+    }
+}
+
+/// A round of two members: the speaker cannot be told from it.
+const ROUND_TWO_1728: &str = r#"["agent:assistant","member:hanna","member:rita"]"#;
+
+/// A close-pass block of the given facts: the round on its context is the one
+/// that ASKED for the close; `group` is the group audience the block carries
+/// (`None`: the block carries none).
+fn close_block(asked: &str, group: Option<&str>, facts: serde_json::Value) -> serde_json::Value {
+    let mut doc = facts_block(asked, facts);
+    doc["header"]["context"]["close_pass"] = serde_json::json!("1");
+    if let Some(g) = group {
+        doc["payload"]["audience_set"] = serde_json::json!(g);
+    }
+    doc
+}
+
+#[test]
+fn a_fact_without_subject_and_without_source_takes_the_member() {
+    // GH #1728 (OR-W4-101 c): a fact that names no source parks as the
+    // person's statement (it binds like `person` at the apply phase), so a
+    // missing subject on it is the member who speaks, exactly as with an
+    // explicit `source: person`.
+    let mut bare = fact_of("", "person");
+    let obj = bare.as_object_mut().unwrap();
+    obj.remove("subject");
+    obj.remove("source");
+    let msgs = emit(facts_block(ROUND_1724, serde_json::json!([bare])));
+    assert!(!refused_as_invalid(&msgs), "not refused: {msgs:?}");
+    let fact = staged_fact(&msgs);
+    assert_eq!(fact["subject"], "hanna", "{fact}");
+    assert_eq!(fact["subject_origin"], "speaker_default", "{fact}");
+    assert!(
+        fact.get("source").is_none(),
+        "parks without a source: {fact}"
+    );
+}
+
+#[test]
+fn a_close_pass_fact_without_subject_takes_the_one_member() {
+    // GH #1728: a close-pass block carries its group audience explicitly; with
+    // exactly one member in it, the member is the one the fact is about. The
+    // round that asked for the close (two members here) is never read.
+    let msgs = emit(close_block(
+        ROUND_TWO_1728,
+        Some(ROUND_1724),
+        serde_json::json!([fact_of("Hanna", "person"), fact_of("", "person")]),
+    ));
+    let facts = staged_facts(&msgs);
+    assert_eq!(facts.len(), 2, "{msgs:?}");
+    assert_eq!(facts[1]["subject"], "hanna", "{facts:?}");
+    assert_eq!(facts[1]["subject_origin"], "speaker_default", "{facts:?}");
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| m["header"]["reject_reason"] == "inline_partial"),
+        "nothing dropped: {msgs:?}"
+    );
+}
+
+#[test]
+fn a_close_pass_fact_without_subject_and_two_members_is_dropped_visibly() {
+    // GH #1728: two members in the block's group audience -- no guess, the fact
+    // falls with its reason named, beside what the block could file. The one
+    // member of the round that ASKED for the close does not count (GH #933).
+    let msgs = emit(close_block(
+        ROUND_1724,
+        Some(ROUND_TWO_1728),
+        serde_json::json!([fact_of("Hanna", "person"), fact_of("", "person")]),
+    ));
+    assert_eq!(staged_facts(&msgs).len(), 1, "{msgs:?}");
+    assert!(
+        receipt(&msgs, "inline_partial").contains("facts[1] subject_missing"),
+        "{msgs:?}"
+    );
+    let alone = emit(close_block(
+        ROUND_1724,
+        Some(ROUND_TWO_1728),
+        serde_json::json!([fact_of("", "person")]),
+    ));
+    assert!(
+        receipt(&alone, "inline_invalid").contains("subject_missing"),
+        "{alone:?}"
+    );
+}
+
+#[test]
+fn a_close_pass_never_takes_the_member_from_the_round_that_asked() {
+    // Review M1 of #1724, narrowed by GH #1728: the round that asked for a
+    // close is never a source (GH #933). A close-pass block that carries no
+    // group audience of its own names nobody for a fact that names nobody,
+    // even when the asking round holds exactly one member -- and says so.
+    let msgs = emit(close_block(
+        ROUND_1724,
+        None,
+        serde_json::json!([fact_of("Hanna", "person"), fact_of("", "person")]),
+    ));
+    let facts = staged_facts(&msgs);
+    assert_eq!(facts.len(), 1, "{msgs:?}");
+    assert!(facts[0].get("subject_origin").is_none(), "{facts:?}");
+    assert!(
+        receipt(&msgs, "inline_partial").contains("subject_missing"),
+        "{msgs:?}"
+    );
+}
+
+/// A one-member round with a peer in it: the shape of gh849's group rounds.
+const ROUND_PEER_1728: &str = r#"["agent:assistant","member:hanna","peer:a8e021ae"]"#;
+
+/// A fact about nobody by nobody: neither `subject` nor `source`.
+fn bare_fact() -> serde_json::Value {
+    let mut bare = fact_of("", "person");
+    let obj = bare.as_object_mut().unwrap();
+    obj.remove("subject");
+    obj.remove("source");
+    bare
+}
+
+/// The apply phase of a staged block, its turn `e1724` spoken as `turn` says
+/// (`source` and `sender` as the episode page derives them).
+fn applied_on(
+    staged_msgs: &[serde_json::Value],
+    turn: serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let op = staged(staged_msgs).unwrap_or_else(|| panic!("nothing staged: {staged_msgs:?}"));
+    let bid = op["row"]["key"].as_str().expect("batch key").to_string();
+    let mut ep = serde_json::json!({"happened_at": "2026-12-03T09:00:00Z",
+                                    "session_id": SESSION, "channel": CHANNEL,
+                                    "audience_set": ROUND_PEER_1728});
+    for (k, v) in turn.as_object().expect("turn fields") {
+        ep[k] = v.clone();
+    }
+    let eps = serde_json::json!({ "e1724": ep });
+    let rows = serde_json::json!([
+        {"key": bid, "kind": "payload", "payload": op["row"]["payload"]},
+        {"key": bid, "kind": "known", "payload": "[]"},
+        {"key": bid, "kind": "episodes", "payload": eps.to_string()}
+    ])
+    .to_string();
+    emit(echo("apply", &bid, "select", &rows))
+}
+
+fn fact_rows(msgs: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    store_ops(msgs)
+        .into_iter()
+        .filter(|a| a["table"] == "facts" && a["operation"] == "insert")
+        .map(|a| a["row"].clone())
+        .collect()
+}
+
+#[test]
+fn a_fact_without_source_on_a_peer_turn_takes_no_member() {
+    // GH #1728 fix round b: a fact that names no source hangs on the turn the
+    // block answered, and that turn may be a peer's. The member is who a
+    // subject-less fact is about only on your person's own turn; on a peer's
+    // turn the fact is dropped, visibly, never filed as "hanna ..." from sam.
+    let turn = serde_json::json!({"source": "a8e021ae", "sender": "peer"});
+    let per_turn = emit(facts_block(
+        ROUND_PEER_1728,
+        serde_json::json!([bare_fact()]),
+    ));
+    let close = emit(close_block(
+        ROUND_1724,
+        Some(ROUND_PEER_1728),
+        serde_json::json!([bare_fact()]),
+    ));
+    for (road, staged_msgs) in [("per-turn", per_turn), ("close pass", close)] {
+        assert_eq!(
+            staged_facts(&staged_msgs)[0]["subject_origin"],
+            "speaker_default",
+            "{road}: staged as the member's: {staged_msgs:?}"
+        );
+        let applied = applied_on(&staged_msgs, turn.clone());
+        assert!(fact_rows(&applied).is_empty(), "{road}: {applied:?}");
+        assert!(
+            receipt(&applied, "subject_missing").contains("dropped 1"),
+            "{road}: {applied:?}"
+        );
+    }
+}
+
+#[test]
+fn a_fact_without_source_on_an_agent_turn_takes_no_member() {
+    // The agent's own answers carry no source either (GH #849), so the turn's
+    // sender is what tells them from your person's: the episode page carries
+    // it, and a filled-in subject on an agent's turn is dropped the same way.
+    let page = serde_json::json!([
+        {"id": "e1724", "happened_at": "2026-12-03T09:00:00Z", "session_id": SESSION,
+         "channel": CHANNEL, "audience_set": ROUND_1724, "sender": "assistant", "speaker": ""}
+    ])
+    .to_string();
+    let parked = store_ops(&emit(echo("known-eps", "b1728", "select", &page)))
+        .into_iter()
+        .find(|a| a["table"] == "scratch")
+        .unwrap_or_else(|| panic!("the episode page is parked"));
+    let eps: serde_json::Value =
+        serde_json::from_str(parked["row"]["payload"].as_str().expect("payload")).expect("json");
+    assert_eq!(eps["e1724"]["sender"], "assistant", "{eps}");
+    let staged_msgs = emit(facts_block(ROUND_1724, serde_json::json!([bare_fact()])));
+    let applied = applied_on(&staged_msgs, eps["e1724"].clone());
+    assert!(fact_rows(&applied).is_empty(), "{applied:?}");
+    receipt(&applied, "subject_missing");
+    // And on your person's own turn the member stays (the positive side).
+    let own = applied_on(
+        &staged_msgs,
+        serde_json::json!({"source": "", "sender": "user", "audience_set": ROUND_1724}),
+    );
+    let rows = fact_rows(&own);
+    assert_eq!(rows.len(), 1, "{own:?}");
+    assert_eq!(rows[0]["subject"], "hanna", "{rows:?}");
+}
+
+/// Delta review M1: an item the stance screen took out before `validate` must
+/// not shift the place a later dropped item is reported at.
+#[test]
+fn a_dropped_item_is_named_by_its_place_in_the_block() {
+    let mut unsure = fact_of("Hanna", "person");
+    unsure["stance"] = serde_json::json!("maybe");
+    let mut broken = fact_of("Hanna", "person");
+    broken.as_object_mut().unwrap().remove("claim");
+    let msgs = emit(facts_block(
+        ROUND_1724,
+        serde_json::json!([unsure, fact_of("Hanna", "person"), broken]),
+    ));
+    assert_eq!(staged_facts(&msgs).len(), 1, "{msgs:?}");
+    let text = receipt(&msgs, "inline_partial");
+    assert!(
+        text.contains("facts[2] claim_missing"),
+        "the place in the block the model wrote: {text}"
+    );
+    receipt(&msgs, "stance_unknown");
+}
+
+/// Delta review M2: a block refused whole keeps every receipt -- the stance
+/// screen's count leaves next to the refusal, not only in the journal.
+#[test]
+fn a_refused_block_keeps_every_receipt() {
+    let mut unsure = fact_of("Hanna", "person");
+    unsure["stance"] = serde_json::json!("maybe");
+    let mut broken = fact_of("Hanna", "person");
+    broken.as_object_mut().unwrap().remove("claim");
+    let msgs = emit(facts_block(ROUND_1724, serde_json::json!([unsure, broken])));
+    assert!(
+        receipt(&msgs, "inline_invalid").contains("facts[1] claim_missing"),
+        "{msgs:?}"
+    );
+    receipt(&msgs, "stance_unknown");
+}

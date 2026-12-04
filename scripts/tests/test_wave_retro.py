@@ -27,7 +27,7 @@ REPO = SCRIPTS.parent
 sys.path.insert(0, str(SCRIPTS))
 
 import wave_retro as wr  # noqa: E402
-from retro import gates  # noqa: E402
+from retro import gates, metrics, render, reports  # noqa: E402
 
 WAVE = "welle-t-2026-01-01"
 SESSION = "11111111-2222-3333-4444-555555555555"
@@ -106,18 +106,18 @@ def fixture_wave(case):
         "# Review alpha\nVerdikt: Fix needed\n\n"
         "| Fund | Schwere |\n|---|---|\n| C1 | Critical |\n| N2 | Nit |\n\n"
         "## Critical\n\n"
-        "### C1 — Der Lock prueft die falsche Zeile\n\n"
+        "### C1 — Der Lock prueft die falsche Zeile [Inhalt]\n\n"
         "`alpha.rs:10` vergleicht die zweite statt der ersten Kachel.\n\n"
         "## Nit\n\n"
         "### N2 — Die Zeile im Verzeichnis passt nicht\n\n"
-        "Der Wortlaut im CHANGELOG nennt die alte Fassung.\n",
+        "Der Wortlaut im CHANGELOG nennt die alte Fassung. [Form]\n",
         encoding="utf-8")
     (wave / "berichte" / "beta-report.md").write_text(
         "# beta\nGATE-SUMMARY strand abc1234 12/12 300s GREEN\n",
         encoding="utf-8")
     (wave / "berichte" / "beta-review.md").write_text(
         "# Review beta\nVerdikt: Approved\n\n## Minor\n\n"
-        "### N1 — Die Abweisung wird nicht geprueft\n",
+        "### N1 — Die Abweisung wird nicht geprueft [Inhalt]\n",
         encoding="utf-8")
 
     # An analysis document inside the wave that QUOTES a run of another
@@ -579,15 +579,15 @@ class MetricTests(unittest.TestCase):
         self.assertEqual(q["wert"], "33 %")
 
     def test_q5_reads_the_body_of_a_finding_not_only_its_heading(self):
-        """N2's heading says nothing about wording; the sentence under it
-        does. A classifier that stops at the heading calls it substance."""
+        """N2's mark stands in the sentence under its heading, not in the
+        heading. A reader that stops at the heading misses the mark."""
         root, troot = fixture_wave(self)
         run_retro(self, root, troot)
         text = (root / "plans" / WAVE / "retro.md").read_text(encoding="utf-8")
         self.assertEqual(wr.metric_row(text, "Q5")["wert"], "33 %")
 
     def test_q5_splits_form_findings_from_real_ones(self):
-        """Three findings, one of them wording -- 33 %. The third is written
+        """Three findings, one of them marked form -- 33 %. The third is written
         as a heading (`### N1 — ...`), the shape every H2/H3 review uses; a
         finder that only reads bullets would count two and report 50 %."""
         q = wr.metric_row(self.retro, "Q5")
@@ -1339,8 +1339,20 @@ def _store_fixture(case, root):
 
     one("s1", "strand", "2026-01-01T08:00:00Z", "2026-01-01T09:00:00Z", 5400.0, 2700.0,
         {"green": 4})
-    one("i1", "integration", "2026-01-01T10:00:00Z", "2026-01-01T10:30:00Z", 1800.0, 900.0,
-        {"green": 1, "cached": 3})
+    one("i1", "release", "2026-01-01T10:00:00Z", "2026-01-01T11:00:00Z", 1800.0, 900.0,
+        {"green": 1, "cached": 1})
+    # d82 R-82-2: Q16 weighs seconds -- 75 s from the cache (s1's claims) next to
+    # 25 s that ran; Q14 is occupancy -- 1 h on s1 plus 1 h on i1
+    def station(run, name, secs, verdict="GREEN"):
+        pevents.emit(db, "station_ended", "status",
+                     {"run": run, "station": name, "verdict": verdict, "secs": secs,
+                      "exit": 0, "scope": "x"}, run=run, at="2026-01-01T08:30:00Z")
+    station("s1", "claims", 75)
+    station("i1", "fmt", 25)
+    station("i1", "claims", 0, "CACHED")
+    pevents.emit(db, "cache_hit", "note", {"run": "i1", "station": "claims", "part": "",
+                                           "key": "k", "from_run": "s1"},
+                 run="i1", at="2026-01-01T10:01:00Z")
     return path
 
 
@@ -1400,6 +1412,158 @@ class CliTests(unittest.TestCase):
             capture_output=True, text=True, timeout=4 * kit_time.HANG)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("retro.md", r.stdout)
+
+class Q5MarkTests(unittest.TestCase):
+    """d82 R-82-2: Q5 counts the reviewer's mark per finding, `[Form]` or
+    `[Inhalt]`, in the first review section only; a finding without a mark is
+    a number of its own, never guessed from its words."""
+
+    def _wave(self, files):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        wave = pathlib.Path(tmp.name) / WAVE
+        (wave / "berichte").mkdir(parents=True)
+        for name, text in files.items():
+            (wave / "berichte" / name).write_text(text, encoding="utf-8")
+        return wave
+
+    def _q5_row(self, wave):
+        spec = {"metrics": [m for m in wr.load_thresholds()["metrics"] if m["id"] == "Q5"]}
+        (row,) = metrics.rows({"findings": reports.findings(wave), "undocumented": {}}, spec)
+        return row
+
+    def test_q5_counts_the_reviewers_mark_only(self):
+        wave = self._wave({
+            "gamma.md": "---\nstrang: gamma\n---\n\n## Auftrag\nx\n",
+            "gamma-review.md": (
+                "# Review gamma\nVerdikt: Fix needed\n\n## Important\n\n"
+                # every word of the old vocabulary, and the reviewer says substance
+                "### I1 — Wortlaut im CHANGELOG, Kommentar, README-Link [Inhalt]\n\n"
+                "Der Lock zaehlt die Zeile doppelt.\n\n"
+                # no word of the vocabulary, and the reviewer says form
+                "### M2 — Die Zahl im Bericht stimmt nicht [Form]\n\n"
+                "Der Bericht nennt 178 s, das Log 184,8 s.\n\n"
+                # the fix round is not the first review section
+                "# Fix-Runde\n\n"
+                "### M3 — Nachtrag [Form]\n\nGeprueft und ok: README, CHANGELOG.\n"),
+        })
+        self.assertEqual(reports.findings(wave), {"form": 1, "content": 1, "unmarked": 0})
+        self.assertEqual(self._q5_row(wave)["value"], "50 %")
+        self.assertFalse(hasattr(reports, "FORM_WORDS"))
+        # the spelling of the mark is part of the rule set rahmen/regeln copy
+        readme = render.readme(wr.load_thresholds())
+        self.assertIn("`[Form]`", readme)
+        self.assertIn("`[Inhalt]`", readme)
+
+    def test_a_finding_without_a_mark_is_counted_apart(self):
+        wave = self._wave({
+            "delta.md": (
+                "---\nstrang: delta\n---\n\n## Review\n"
+                "- C1 Der Lock prueft die falsche Zeile. [Inhalt]\n"
+                "- M2 Wortlaut im CHANGELOG stimmt nicht.\n"
+                "- N3 Zeile zu lang. [Form]\n"
+                "- N4 Zwei Marken [Form] [Inhalt]: die Kopfzeile traegt beide, ohne Marke.\n"),
+        })
+        self.assertEqual(reports.findings(wave), {"form": 1, "content": 1, "unmarked": 2})
+        row = self._q5_row(wave)
+        self.assertEqual(row["value"], "50 %")
+        self.assertIn("2 Funde ohne Marke", row["advice"])
+        # no mark at all: no number, and the row says why
+        bare = self._wave({"eps.md": "---\nstrang: eps\n---\n\n## Review\n- M1 Wortlaut.\n"})
+        self.assertEqual(reports.findings(bare), {"form": 0, "content": 0, "unmarked": 1})
+        row = self._q5_row(bare)
+        self.assertEqual(row["value"], "n/a")
+        self.assertIn("1 Funde ohne Marke", row["advice"])
+
+    # The review form of the d82 wave: `[Mark] File:Line — finding — proposal`
+    # as bullets, numbered items or table rows under Critical/Important/Minor;
+    # no finding carries an id. "Checked and ok", the verdict and the
+    # outsourced line are no findings.
+    REVIEW_PART_A = """## Review (Teil A)
+Verdikt: nein
+
+Checked: diff base...head for the reader and the table; the kit tests are green.
+
+### Critical
+
+- [Inhalt] scripts/reader.py:41-45 — The reader sees only findings that carry an id. — Proposal: count every line under a severity heading.
+
+### Important
+
+- [Inhalt] scripts/reader.py:143-169 — Only the first heading that names a review counts. — Proposal: read every part before the fix round.
+- [Form] scripts/table.py:44 — A person's name in a comment. — Proposal: name the ruling instead.
+
+### Minor
+
+| Mark | Place | Finding |
+|---|---|---|
+| [Form] | scripts/cli.py:12 | The help text names the old default. |
+|  | scripts/cli.py:30 | A row the reviewer left without a mark. |
+
+- scripts/table.py:163 — The column counts strands, not runs. — Proposal: count the runs.
+
+### Geprüft und ok
+
+- C1 Pin checked, green.
+- [Inhalt] The union of the intervals holds.
+
+Outsourced findings: none
+"""
+    REVIEW_PART_B = """
+## Review (Teil B)
+Verdikt: nein
+
+### Critical
+(keine)
+
+### Important
+1. [Inhalt] scripts/longfirst.py:58 — The width was raised beyond the plan. — Proposal: measure it on the next lane run.
+
+### Minor
+1. [Form] .config/x.toml:429 — The comment says the width is kept.
+   It is not: the code writes it new.
+
+### Geprüft und ok
+- [Form] The block is byte-equal.
+
+Outsourced findings: none
+
+## Fix-Runde 1
+
+### Important
+- [Form] scripts/x.py:1 — A finding of the fix round is no first review.
+"""
+
+    def _report(self, review):
+        return ("---\nstrang: zeta\n---\n\n## Auftrag\nx\n\n## Review\n\n"
+                "(the reviewer adds the verdict line with the review file)\n\n" + review)
+
+    def test_q5_counts_findings_without_an_id(self):
+        wave = self._wave({"zeta.md": self._report(self.REVIEW_PART_A)})
+        self.assertEqual(reports.findings(wave), {"form": 2, "content": 2, "unmarked": 2})
+        self.assertEqual(self._q5_row(wave)["value"], "50 %")
+
+    def test_the_opening_line_decides_the_mark(self):
+        """The mark of a finding comes from the line that opens it: one kind
+        of mark there counts, both kinds there make it unmarked, a mark quoted
+        below changes nothing. Only an opening line without a mark lets the
+        first mark below count."""
+        review = ("## Review (Teil A)\nVerdikt: nein\n\n### Critical\n\n"
+                  "- [Inhalt] scripts/reader.py:41 — A probe with one [Inhalt]-, one [Form]-"
+                  " and one unmarked finding gives zero. — Proposal: count them.\n"
+                  "- [Form] scripts/table.py:44 — A name in a comment.\n"
+                  "  The reviewer of part B called it [Inhalt]; it stays form.\n"
+                  "- scripts/cli.py:12 — The help text names the old default.\n"
+                  "  Below: [Form], then a quoted [Inhalt].\n\n"
+                  "Outsourced findings: none\n")
+        wave = self._wave({"zeta.md": self._report(review)})
+        self.assertEqual(reports.findings(wave), {"form": 2, "content": 0, "unmarked": 1})
+
+    def test_every_review_part_before_the_fix_round_counts(self):
+        wave = self._wave({"zeta.md": self._report(self.REVIEW_PART_A + self.REVIEW_PART_B)})
+        # part B adds one [Inhalt] and one [Form]; its checked list and the
+        # fix round after it add nothing
+        self.assertEqual(reports.findings(wave), {"form": 3, "content": 3, "unmarked": 2})
 
 
 if __name__ == "__main__":

@@ -15,20 +15,28 @@
 //!    `close_unsure`, which threw away the first verdict's needs and families;
 //!    now the first verdict stands with them.
 //!
-//! The asking class (`clarify`, from `sure.second`) and the crisis depth stay
-//! as they were; a pin each holds that. Runs the shipped script of the cell
-//! (`support/assemble_cell.rs`); the decider and the second judge are
-//! fixtures, no model is called, no assertion reads a clock.
+//! GH #1718 (wave w4, strand zweitrichter): the second judge is taken out of
+//! talky (R-W4-1: no second model on a turn). The three points are rewritten
+//! onto the contract without it (alt -> neu in the strand's report): 1. a
+//! crisis note still pulls the turn onto its class, and an unsure verdict
+//! without a note is stamped at once (was: sharpened); 2. the first verdict
+//! stands at `sure.path` and nowhere else (was: a second word replaced it at
+//! `sure.second_change`); 3. a sure first verdict keeps its needs and
+//! families, an unsure one falls back without them (was: a failing judge kept
+//! them); the asking class stands on the first verdict at its bar (was: only
+//! on the second judge's word at `sure.second`).
+//!
+//! Runs the shipped script of the cell (`support/assemble_cell.rs`); the
+//! decider is a fixture, no model is called, no assertion reads a clock.
 
 // harness_fold: #[path = "support/assemble_cell.rs"]
 #[allow(unused_imports)]
 use crate::assemble_cell; // harness_fold: mod assemble_cell;
 
-use assemble_cell::{config_of, lane, now_ms, run_cell, talky_view_of};
+use assemble_cell::{config_of, lane, now_ms, run_cell};
 use serde_json::{Value, json};
 
 const ROUTE: &str = "templates/talky/route/config.json";
-const JUDGE: &str = "judge_two";
 const ASKING: &str = "clarify";
 const TEXT: &str = "Please put the drive to my mother in the calendar for two o'clock.";
 
@@ -53,14 +61,11 @@ fn risk_choice() -> Value {
     }})
 }
 
-/// The composition of 0.72 in short: the path bar 0.9841, the asking class at
-/// 0.9, the class sharpened by a second judge; `more` on top.
+/// The composition of 0.72 in short, without its second judge (GH #1718):
+/// the path bar 0.9841, the asking class offered; `more` on top.
 fn knobs(more: &[Knob]) -> Vec<Knob> {
     let mut all = vec![
-        ("sure", json!({"path": 0.9841, "move": 0.95, "second": 0.9})),
-        ("sharpen", json!(["path"])),
-        ("second_judge", json!(JUDGE)),
-        ("second_wait_ms", json!(5000)),
+        ("sure", json!({"path": 0.9841, "move": 0.95})),
         (ASKING, json!("1")),
     ];
     all.extend(more.iter().cloned());
@@ -107,52 +112,6 @@ fn stamp_of(out: &[Value]) -> &Value {
     &on(out, "stamp")["stamp"]
 }
 
-fn carried(msg: &Value) -> Value {
-    let mut hop = json!({});
-    for (k, v) in msg["header"].as_object().expect("header") {
-        if k != "route" {
-            hop[k.as_str()] = v.clone();
-        }
-    }
-    hop["asked_at"] = json!(in_time());
-    hop
-}
-
-fn wall() -> Value {
-    json!({"turns": [], "topic": "", "screen": {"topics": []},
-           "now": {"iso": "2026-10-30T09:00:00+01:00", "weekday": "Friday",
-                   "timezone": "Europe/Berlin"},
-           "place": "Berlin"})
-}
-
-/// The first verdict `answers` under `over` up to the call to the second
-/// judge, then its answer: `hop` on the lane (`finish_reason`, an error) and
-/// `text` as its one message.
-fn judged(over: &[Knob], answers: Value, hop: Value, text: &str) -> Vec<Value> {
-    let asked = run_cell(ROUTE, over, decision(answers)).0;
-    let ask = on(&asked, "view_ask").clone();
-    let (messages, system) = talky_view_of(&wall());
-    let mut view = lane("in_second_view", carried(&ask), ctx(), messages);
-    view["system"] = system;
-    let called = run_cell(ROUTE, over, view).0;
-    let mut back = carried(on(&called, JUDGE));
-    for (k, v) in hop.as_object().expect("hop") {
-        back[k.as_str()] = v.clone();
-    }
-    let answer = lane(
-        "in_second",
-        back,
-        ctx(),
-        json!([{"origin": "assistant", "type": "text", "text": text}]),
-    );
-    run_cell(ROUTE, over, answer).0
-}
-
-fn second_says(over: &[Knob], answers: Value, path: &str, p: f64) -> Vec<Value> {
-    let word = json!({"path": {"choice": path, "p": p}}).to_string();
-    judged(over, answers, json!({"finish_reason": "stop"}), &word)
-}
-
 fn keeps_the_first(stamp: &Value, path: &str) {
     assert_eq!(stamp["path"], json!(path), "{stamp}");
     assert_eq!(stamp["needs"], json!(["tool"]), "the needs stay: {stamp}");
@@ -163,9 +122,11 @@ fn keeps_the_first(stamp: &Value, path: &str) {
     );
 }
 
-/// Contract point 1: a turn whose crisis note `steer` pulls onto talk anyway
-/// asks no second judge -- sure or unsure, and however the asking class
-/// stands. The note and the risk ride the stamp (the crisis depth of before).
+/// Contract point 1: a turn whose crisis note `steer` pulls onto talk asks no
+/// one else -- sure or unsure, and however the asking class stands. The note
+/// and the risk ride the stamp (the crisis depth of before). GH #1718 (was: the
+/// same unsure verdict without a note is sharpened): without a note it is
+/// stamped at once, unsure.
 #[test]
 fn gh1585_a_crisis_note_asks_no_second_judge() {
     let over = knobs(&[("choices", risk_choice())]);
@@ -185,38 +146,40 @@ fn gh1585_a_crisis_note_asks_no_second_judge() {
         assert_eq!(stamp["choices"]["risk"]["value"], json!("acute"), "{stamp}");
         let notes = stamp["turn_notes"].as_array().cloned().unwrap_or_default();
         assert!(notes.iter().any(|n| n["id"] == "route.risk"), "{stamp}");
-        assert_eq!(stamp["trail"]["sharpened"], json!(false), "{stamp}");
+        assert!(stamp["trail"].get("sharpened").is_none(), "{stamp}");
     }
-    // Without a note the same unsure verdict is sharpened as before.
     let out = run_cell(ROUTE, &over, decision(first("simple", 0.7))).0;
-    assert_eq!(routes(&out), vec!["view_ask".to_string()], "{out:?}");
-}
-
-/// Contract point 2: the second word replaces the class only at
-/// `sure.second_change` (shipped 0.9); below it the first verdict stands.
-#[test]
-fn gh1585_a_weak_second_word_leaves_the_first_class() {
-    let over = knobs(&[]);
-    let out = second_says(&over, first("talk", 0.9), "simple", 0.6);
     assert_eq!(routes(&out), vec!["stamp".to_string()], "{out:?}");
-    keeps_the_first(stamp_of(&out), "talk");
-    assert_eq!(stamp_of(&out)["p"], json!(0.9), "{out:?}");
-    let out = second_says(&over, first("talk", 0.9), "complex", 0.89);
-    keeps_the_first(stamp_of(&out), "talk");
-    // At the bar the second word stands.
-    let out = second_says(&over, first("talk", 0.9), "simple", 0.9);
-    assert_eq!(stamp_of(&out)["path"], json!("simple"), "{out:?}");
-    // A first asking class can not stand by itself: under the bar the turn
-    // falls back, keeping what the first verdict said beside the class.
-    let out = second_says(&over, first(ASKING, 0.97), "simple", 0.6);
-    keeps_the_first(stamp_of(&out), "talk");
+    assert_eq!(
+        on(&out, "stamp")["header"]["fallback"],
+        json!("unsure"),
+        "{out:?}"
+    );
 }
 
-/// Contract point 2, the set's bar: `sure` is a declared param (the door
-/// checks a set's override by its top-level name), and the set's
-/// `second_change` is the bar that is read.
+/// Contract point 2, GH #1718 (was: a second word replaces the class only at
+/// `sure.second_change`): no second word exists; the first verdict's class
+/// stands at `sure.path` and falls back under it.
 #[test]
-fn gh1585_the_sets_second_change_is_read() {
+fn gh1585_the_first_class_stands_at_its_bar() {
+    let over = knobs(&[]);
+    let out = run_cell(ROUTE, &over, decision(first("talk", 0.99))).0;
+    keeps_the_first(stamp_of(&out), "talk");
+    assert_eq!(stamp_of(&out)["p"], json!(0.99), "{out:?}");
+    let out = run_cell(ROUTE, &over, decision(first("simple", 0.9))).0;
+    assert_eq!(stamp_of(&out)["path"], json!("talk"), "{out:?}");
+    assert_eq!(
+        on(&out, "stamp")["header"]["fallback"],
+        json!("unsure"),
+        "{out:?}"
+    );
+}
+
+/// Contract point 2, the set's bar. GH #1718 (was: the set's `second_change`
+/// is read): `sure` is a declared param and names `path` and `move` only; an
+/// entry `second_change` a set still writes changes nothing.
+#[test]
+fn gh1585_the_sets_second_change_changes_nothing() {
     let route = config_of(ROUTE);
     assert!(
         route["params"].get("sure").is_some(),
@@ -226,52 +189,43 @@ fn gh1585_the_sets_second_change_is_read() {
     let said = route["contract"]["settings"]["sure"]["description"]
         .as_str()
         .unwrap_or("");
-    assert!(said.contains("second_change"), "{said}");
+    assert!(!said.contains("second_change"), "{said}");
     let low = knobs(&[(
         "sure",
         json!({"path": 0.9841, "move": 0.95, "second": 0.9, "second_change": 0.5}),
     )]);
-    let out = second_says(&low, first("talk", 0.9), "simple", 0.6);
-    assert_eq!(stamp_of(&out)["path"], json!("simple"), "{out:?}");
+    let plain = run_cell(ROUTE, &knobs(&[]), decision(first("simple", 0.9))).0;
+    let out = run_cell(ROUTE, &low, decision(first("simple", 0.9))).0;
+    assert_eq!(stamp_of(&out)["path"], stamp_of(&plain)["path"], "{out:?}");
 }
 
-/// Contract point 3: a failing second judge (an error of its cell, its own
-/// timeout, an answer without JSON) leaves the first verdict WITH its needs
-/// and families.
+/// Contract point 3, GH #1718 (was: a failing second judge leaves the first
+/// verdict WITH its needs and families): a sure first verdict keeps them; an
+/// unsure one falls back without its needs, as without a judge.
 #[test]
-fn gh1585_a_failed_second_judge_keeps_the_first_verdict() {
+fn gh1585_a_sure_first_verdict_keeps_its_needs() {
     let over = knobs(&[]);
-    let error = json!({"finish_reason": "error", "error_code": "timeout"});
-    let stop = json!({"finish_reason": "stop"});
-    for (hop, text) in [(error.clone(), ""), (stop, "no json here")] {
-        let out = judged(&over, first("talk", 0.9), hop.clone(), text);
-        assert_eq!(routes(&out), vec!["stamp".to_string()], "{out:?}");
-        keeps_the_first(stamp_of(&out), "talk");
-        assert_eq!(stamp_of(&out)["p"], json!(0.9), "{hop}: {out:?}");
-    }
-    // A first asking class falls back, needs and families kept.
-    let out = judged(&over, first(ASKING, 0.97), error, "");
+    let out = run_cell(ROUTE, &over, decision(first("talk", 0.99))).0;
+    assert_eq!(routes(&out), vec!["stamp".to_string()], "{out:?}");
     keeps_the_first(stamp_of(&out), "talk");
+    let out = run_cell(ROUTE, &over, decision(first("talk", 0.9))).0;
+    assert_eq!(stamp_of(&out)["needs"], json!([]), "{out:?}");
+    assert_eq!(stamp_of(&out)["p"], json!(0.0), "{out:?}");
 }
 
-/// Contract point 4: the asking class stands only on the second judge's word
-/// at `sure.second` (0.9), as before -- `second_change` does not touch it.
+/// Contract point 4, GH #1718 (was: the asking class stands only on the second
+/// judge's word at `sure.second`): it stands on the first verdict at
+/// `sure.path`, like every class; under it the turn falls back, unsure.
 #[test]
 fn gh1585_the_asking_class_keeps_its_bar() {
     let over = knobs(&[]);
-    let out = second_says(&over, first("simple", 0.9), ASKING, 0.95);
+    let out = run_cell(ROUTE, &over, decision(first(ASKING, 0.99))).0;
     assert_eq!(stamp_of(&out)["path"], json!(ASKING), "{out:?}");
-    let out = second_says(&over, first("simple", 0.9), ASKING, 0.6);
+    let out = run_cell(ROUTE, &over, decision(first(ASKING, 0.97))).0;
     assert_ne!(stamp_of(&out)["path"], json!(ASKING), "{out:?}");
     assert_eq!(
         on(&out, "stamp")["header"]["fallback"],
         json!("unsure"),
         "{out:?}"
     );
-    let low = knobs(&[(
-        "sure",
-        json!({"path": 0.9841, "second": 0.9, "second_change": 0.1}),
-    )]);
-    let out = second_says(&low, first("simple", 0.9), ASKING, 0.6);
-    assert_ne!(stamp_of(&out)["path"], json!(ASKING), "{out:?}");
 }

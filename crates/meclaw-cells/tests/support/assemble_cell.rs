@@ -62,6 +62,36 @@ pub fn run_cell(rel: &str, over: &[(&str, Value)], doc: Value) -> (Vec<Value>, S
     (msgs, stderr)
 }
 
+/// GH #1728: the affinity gate sends the writes of an act to the store as ONE
+/// message (phase `commit`) and answers only once the store has taken them.
+/// `out` is one run of the gate `rel`; when it holds such a message, the gate
+/// runs again on the answer of a store that took every write, and the emissions
+/// of both runs come back with the writes split into one `astore` emission
+/// each -- the form a lock reads store ops in. The writes of an act leave in
+/// stages (new rows first, then the retirement of the rows they replace), so
+/// every stage is answered in turn until none is left.
+pub fn landed(rel: &str, over: &[(&str, Value)], out: Vec<Value>) -> Vec<Value> {
+    let mut out = out;
+    while let Some(i) = out.iter().position(|m| m["header"]["phase"] == "commit") {
+        let commit = out.remove(i);
+        for turn in commit["messages"].as_array().into_iter().flatten() {
+            let mut one = commit.clone();
+            one["header"]["phase"] = json!("write");
+            one["header"]["carry"] = json!("");
+            one["messages"] = json!([turn]);
+            out.push(one);
+        }
+        let answer = json!({
+            "messages": [{"origin": "tool", "type": "tool_result", "id": "w", "text": "[]"}],
+            "header": {"hop": {"operation": "bundle", "rows_affected": 1, "bundle_errors": 0},
+                       "context": {"aff_phase": "commit",
+                                   "aff_carry": commit["header"]["carry"]}}
+        });
+        out.extend(run_cell(rel, over, answer).0);
+    }
+    out
+}
+
 /// Run a shipped code cell over one message and hand back its stdout as written,
 /// for a golden that compares bytes (key order, one emission or a list) rather
 /// than parsed values (GH #1304).

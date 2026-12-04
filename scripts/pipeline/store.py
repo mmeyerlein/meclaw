@@ -57,7 +57,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-SCHEMA_VERSION = "meclaw.pipeline.store/4"
+SCHEMA_VERSION = "meclaw.pipeline.store/5"
 SCHEMA_PREFIX = "meclaw.pipeline.store/"
 BUSY_TIMEOUT_MS = 5000
 # welle-tb S3 (#1161): a write the store refuses as locked/busy is tried this
@@ -214,6 +214,13 @@ MIGRATIONS = [
     (4, ["ALTER TABLE flakes ADD COLUMN owner TEXT",
          "ALTER TABLE flakes ADD COLUMN cause TEXT",
          "ALTER TABLE flakes ADD COLUMN fixed TEXT"]),
+    # 5 (D82 zug, #1684): the merge train's queue -- a request per strand,
+    # `waiting` or `blocked` with the reason of its form, outlasting the session.
+    (5, ["""CREATE TABLE IF NOT EXISTS merge_requests (
+            id TEXT PRIMARY KEY, repo TEXT NOT NULL, strand TEXT NOT NULL, wave TEXT,
+            head TEXT, state TEXT NOT NULL, reason TEXT, text TEXT, at TEXT NOT NULL,
+            updated_at TEXT)""",
+         "CREATE INDEX IF NOT EXISTS merge_requests_open ON merge_requests (repo, state, at)"]),
 ]
 
 

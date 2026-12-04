@@ -354,6 +354,280 @@ class ChangelogMark(unittest.TestCase):
                                 "changelog-mark"))
 
 
+def git_tree(case, base, head):
+    """A throw-away repository: `base` ({path: text}) committed on master, then
+    `head` written and committed on a strand branch -- what a strand diff is."""
+    root = tree(case, base)
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
+               # d82 closefix (#1712): one head per content, not one per second
+               GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(root)] + list(args), check=True, env=env,
+                       capture_output=True, text=True)
+    git("init", "-q", "-b", "master")
+    git("add", "-A")
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    git("checkout", "-q", "-b", "s")
+    for rel, text in head.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-q", "-m", "head")
+    return root
+
+
+WRAPPED = "# Page\n\nA paragraph that is wrapped\nover two lines.\n"
+ONE_LINE = "# Page\n\nA paragraph written on one line.\n\nAnother one.\n"
+
+
+class TextWidth(unittest.TestCase):
+    """GH #1688 (Leser form K7: guide review lines of 128-160 characters, a doc
+    comment broken mid-sentence): a public text the export carries keeps its
+    width. Only ADDED lines are graded, and a page only where it is wrapped --
+    a page written one paragraph per line has no width to keep."""
+
+    def run_on(self, base, head):
+        root = git_tree(self, base, head)
+        return of(pc.run(sorted(head), repo=root), "text-width")
+
+    def test_a_wide_line_in_a_public_text_is_red(self):
+        wide = "word " * 30
+        found = self.run_on({"docs/x.md": WRAPPED}, {"docs/x.md": WRAPPED + wide + "\n"})
+        self.assertEqual(["RED"], levels(found), found)
+        self.assertIn("docs/x.md:5", found[0].message)
+        found = self.run_on({"crates/c/src/lib.rs": "fn a() {}\n"},
+                            {"crates/c/src/lib.rs": "/// " + "doc " * 30 + "\nfn a() {}\n"})
+        self.assertEqual(["RED"], levels(found), found)
+        found = self.run_on({"templates/t/README.md": WRAPPED},
+                            {"templates/t/README.md": WRAPPED + "wrapped\nagain\n"})
+        self.assertEqual([], found)
+
+    def test_a_line_wide_only_by_its_url_is_not_graded(self):
+        # D82 close (#1712, vorlauf Teil 2 M11): a URL cannot be wrapped
+        url = "https://github.com/mmeyerlein/meclaw/blob/master/docs/" + "x" * 90 + ".md"
+        self.assertEqual([], self.run_on({"docs/x.md": WRAPPED},
+                                         {"docs/x.md": WRAPPED + "See " + url + " for it.\n"}))
+        found = self.run_on({"docs/x.md": WRAPPED},
+                            {"docs/x.md": WRAPPED + "word " * 26 + url + "\n"})
+        self.assertEqual(["RED"], levels(found), found)
+
+    def test_a_page_written_one_paragraph_per_line_is_not_graded(self):
+        wide = "word " * 60
+        self.assertEqual([], self.run_on({"docs/x.md": ONE_LINE},
+                                         {"docs/x.md": ONE_LINE + "\n" + wide + "\n"}))
+
+    def test_a_wide_line_the_base_had_is_not_this_diffs(self):
+        wide = "word " * 30 + "\n"
+        self.assertEqual([], self.run_on({"docs/x.md": WRAPPED + wide},
+                                         {"docs/x.md": "# Moved\n" + WRAPPED + wide}))
+
+    def test_tables_code_and_texts_that_do_not_travel_are_not_graded(self):
+        wide = "word " * 30
+        page = WRAPPED + "| %s |\n\n```\n%s\n```\n" % (wide, wide)
+        self.assertEqual([], self.run_on({"docs/x.md": WRAPPED}, {"docs/x.md": page}))
+        self.assertEqual([], self.run_on({"plans/x.md": WRAPPED},
+                                         {"plans/x.md": WRAPPED + wide + "\n"}))
+
+    def test_the_plans_of_a_repository_without_an_export_are_not_graded(self):
+        """D82 close (#1712): a satellite has no export and keeps its wave
+        folders under `docs/plans/` -- internal reports, they never travel."""
+        wide = "word " * 30
+        path = "docs/plans/2026-01-01-w/berichte/x.md"
+        self.assertEqual([], self.run_on({path: WRAPPED}, {path: WRAPPED + wide + "\n"}))
+        found = self.run_on({"docs/x.md": WRAPPED}, {"docs/x.md": WRAPPED + wide + "\n"})
+        self.assertEqual(["RED"], levels(found), found)
+
+
+class VersionWithoutChangelog(unittest.TestCase):
+    """GH #1688 (Leser form K1: fehlerwort M2, no entry under [Unreleased]): a
+    moved crate or template version beside a diff without the CHANGELOG is a
+    note -- the merge writes the numbers, the strand writes the line."""
+
+    def test_a_moved_version_without_changelog_is_noted(self):
+        base = {"templates/t/template.json": '{"name": "t", "version": "1.0.0"}\n',
+                "crates/c/Cargo.toml": '[package]\nname = "c"\nversion = "0.1.0"\n',
+                "CHANGELOG.md": "# Changelog\n"}
+        head = {"templates/t/template.json": '{"name": "t", "version": "1.0.1"}\n',
+                "crates/c/Cargo.toml": '[package]\nname = "c"\nversion = "0.2.0"\n'}
+        root = git_tree(self, base, head)
+        found = of(pc.run(sorted(head), repo=root), "changelog-missing")
+        self.assertEqual(["NOTE", "NOTE"], levels(found), found)
+        self.assertIn("templates/t/template.json", " ".join(f.message for f in found))
+        with_log = of(pc.run(sorted(head) + ["CHANGELOG.md"], repo=root), "changelog-missing")
+        self.assertEqual([], with_log)
+
+    def test_an_unmoved_version_is_not_noted(self):
+        base = {"templates/t/template.json": '{"name": "t", "version": "1.0.0"}\n'}
+        head = {"templates/t/template.json": '{"name": "t", "version": "1.0.0", "x": 1}\n'}
+        root = git_tree(self, base, head)
+        self.assertEqual([], of(pc.run(sorted(head), repo=root), "changelog-missing"))
+
+
+class CloseCheck(unittest.TestCase):
+    """GH #1688 (Leser form K6: close-w2 M3 anchor files missing, M5 four
+    review files byte-equal twice): the wave folder at its close."""
+
+    def wave(self, files):
+        root = tree(self, dict({"plans/w-2026-01-01/README.md": "# w\n",
+                                "plans/w-2026-01-01/ledger.md": "# ledger\n"}, **files))
+        return root / "plans" / "w-2026-01-01"
+
+    def test_a_close_without_its_files_is_red(self):
+        wdir = self.wave({"plans/w-2026-01-01/straenge/a.json": "{}\n",
+                          "plans/w-2026-01-01/START-FENSTER.md": "Read `anker/leser-x.md` first.\n"})
+        (wdir / "ledger.md").unlink()
+        problems = pc.close_problems(str(wdir))
+        text = "\n".join(problems)
+        self.assertEqual(3, len(problems), text)
+        self.assertIn("ledger.md", text)
+        self.assertIn("berichte/a.md", text)
+        self.assertIn("anker/leser-x.md", text)
+        res = subprocess.run([sys.executable, str(SCRIPTS / "precheck.py"), "--close", str(wdir)],
+                             capture_output=True, text=True)
+        self.assertEqual(1, res.returncode, res.stdout + res.stderr)
+        self.assertIn("RED close:", res.stdout)
+
+    def test_a_sub_wave_takes_its_parent_wave_ledger(self):
+        # D82 close (#1712, vorlauf Teil 2 M7): d51-3, d38-1, d58-1 keep no
+        # ledger of their own; wave.py reads it as optional, the close did not
+        root = tree(self, {"plans/w-2026-01-01/README.md": "# w\n",
+                           "plans/w-2026-01-01/ledger.md": "# ledger\n",
+                           "plans/w-3-2026-01-05/README.md": "# w-3\n",
+                           "plans/x-2-2026-01-05/README.md": "# x-2\n"})
+        self.assertEqual([], pc.close_problems(str(root / "plans" / "w-3-2026-01-05")))
+        orphan = pc.close_problems(str(root / "plans" / "x-2-2026-01-05"))
+        self.assertEqual(1, len(orphan), orphan)
+        self.assertIn("ledger.md", orphan[0])
+
+    def test_a_missing_wave_folder_is_one_red_line(self):
+        # D82 close (#1712, vorlauf Teil 2 M9): it ended in a traceback
+        missing = os.path.join(tempfile.mkdtemp(), "plans", "nope-2026-01-01")
+        self.assertEqual(["%s is no wave folder" % missing], pc.close_problems(missing))
+        res = subprocess.run([sys.executable, str(SCRIPTS / "precheck.py"), "--close", missing],
+                             capture_output=True, text=True)
+        self.assertEqual(1, res.returncode, res.stdout + res.stderr)
+        self.assertIn("RED close:", res.stdout)
+        self.assertNotIn("Traceback", res.stderr)
+
+    def test_byte_equal_twins_in_the_wave_folder_are_red(self):
+        wdir = self.wave({"plans/w-2026-01-01/review-a.md": "same\n",
+                          "plans/w-2026-01-01/berichte/review-a.md": "same\n",
+                          "plans/w-2026-01-01/receipts/a/r1/summary.txt": "GATE\n",
+                          "plans/w-2026-01-01/receipts/a/r2/summary.txt": "GATE\n"})
+        problems = pc.close_problems(str(wdir))
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn("berichte/review-a.md", problems[0])
+
+    def test_the_archives_are_skipped_for_a_path_too(self):
+        # d82 closefix (#1712): `wave close` hands over a pathlib.Path; os.walk
+        # yields str tops, the archive skip never matched and every gate log of
+        # the receipts came back as a byte-equal twin
+        wdir = self.wave({"plans/w-2026-01-01/receipts/a/r1/summary.txt": "GATE\n",
+                          "plans/w-2026-01-01/receipts/a/r2/summary.txt": "GATE\n"})
+        self.assertEqual([], pc.close_problems(pathlib.Path(wdir)))
+
+    def test_a_complete_wave_is_green(self):
+        wdir = self.wave({"plans/w-2026-01-01/straenge/a.json": "{}\n",
+                          "plans/w-2026-01-01/berichte/a.md": "a\n",
+                          "plans/w-2026-01-01/anker/leser-x.md": "x\n",
+                          "plans/w-2026-01-01/START-FENSTER.md": "Read `anker/leser-x.md`.\n"})
+        self.assertEqual([], pc.close_problems(str(wdir)))
+        res = subprocess.run([sys.executable, str(SCRIPTS / "precheck.py"), "--close", str(wdir)],
+                             capture_output=True, text=True)
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+
+
+class ReportRefs(unittest.TestCase):
+    """GH #1688 review A-2 I2: `report_refs` reads only what a machine knows.
+    A hex token is a commit by its form -- the length git abbreviates to in this
+    kit, a range `a..b`, the `commits:` key -- never a content hash cut with an
+    ellipsis or bound by `=`; a path of a set repository is found there."""
+
+    def repo(self, files=None):
+        root = git_tree(self, dict({"scripts/kit.py": "x\n", "tests/t.py": "x\n"}, **(files or {})),
+                        {"scripts/head.txt": "x\n"})
+        sha = subprocess.run(["git", "-C", str(root), "rev-parse", "--short=10", "HEAD"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        return root, sha
+
+    def refs(self, root, text, siblings=(), notes=None):
+        return pc.report_refs(text, str(root), [str(root)], [], siblings=list(siblings), notes=notes)
+
+    def test_a_content_hash_is_no_commit(self):
+        root, sha = self.repo()
+        text = ("- `talky.manifest`: `close/config.json` cbe5a7a0\u2026 -> 9a1b2146\u2026\n"
+                "  `PYDEPS-SUMMARY OK lock=573de96654\u2026`, `lock=573de966546bc271f0`\n"
+                "live dd72c6d7 (call 1), `PRE-SUMMARY 6b99ec0d 40/40 GREEN`, key t1~ab12cd34\n"
+                "Head %s, the old ones 0badc0de12 and dead0bee5..%s.\n" % (sha, sha))
+        problems = self.refs(root, text)
+        self.assertEqual(["0badc0de12", "dead0bee5"],
+                         sorted(p.split()[2].rstrip(",") for p in problems), problems)
+
+    def test_a_range_names_both_sides_even_all_digits(self):
+        # d82 closefix (#1712): a head of only digits ((10/16)^10, 0.9 % of the
+        # fixture's random heads) lost the range `dead0bee5..<head>` -- the range
+        # is a commit pair by its form, each side plain hex
+        shas, _paths, _runs = pc.report_names("old ones dead0bee5..1234567890 here\n")
+        self.assertEqual(["dead0bee5", "1234567890"], shas)
+
+    def test_a_path_of_a_sibling_repo_is_not_red(self):
+        root, _sha = self.repo()
+        sib = git_tree(self, {"scripts/strand.py": "x\n"}, {"tests/kit/test_lab_inputs.py": "x\n"})
+        text = ("soul2me calls `scripts/strand.py:640`; slowest `tests/kit/test_lab_inputs.py`;"
+                " gone `scripts/no_such.py`; a ref `templates/collector@x.y.z`.\n")
+        problems = self.refs(root, text, siblings=[str(sib)])
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn("scripts/no_such.py", problems[0])
+        # a sibling this machine lacks cannot say no: a note, never red
+        notes = []
+        problems = self.refs(root, text, siblings=[str(sib), str(sib) + "-absent"], notes=notes)
+        self.assertEqual([], problems)
+        self.assertTrue(any("scripts/no_such.py" in n for n in notes), notes)
+
+    def test_a_run_of_another_wave_is_not_red(self):
+        # OR-d82.rahmen.4 (review A-2 M8): a run counts as shown when it lies in
+        # the gate archive of any wave of the repository (`plans/*/receipts/**`);
+        # nowhere -> red. The plan asks for red traces of real runs of other waves.
+        root, _sha = self.repo({"plans/wx-2026-01-01/receipts/s/20260101T000000Z-0abc1234/x.txt": "x\n",
+                                "plans/wy-2026-01-02/receipts/r/test-20260102T000000Z-0abc5678/x.txt": "x\n"})
+        own = str(root / "plans" / "wy-2026-01-02" / "receipts")
+        text = ("Red trace 20260101T000000Z-0abc1234 of wave wx, own test-20260102T000000Z-0abc5678,"
+                " a typo 20260101T000001Z-0abc1234.\n")
+        problems = pc.report_refs(text, str(root), [str(root)], [own])
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn("20260101T000001Z-0abc1234", problems[0])
+
+    def test_a_path_the_history_removed_is_not_red(self):
+        root, _sha = self.repo({"crates/c/tests/fixtures/stop.jsonl": "x\n", "crates/c/src/lib.rs": "x\n"})
+        subprocess.run(["git", "-C", str(root), "checkout", "-q", "master"], check=True)
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        subprocess.run(["git", "-C", str(root), "rm", "-q", "crates/c/tests/fixtures/stop.jsonl"],
+                       check=True, env=env)
+        subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "gone"], check=True, env=env)
+        problems = self.refs(root, "`crates/c/tests/fixtures/stop.jsonl` removed.\n")
+        self.assertEqual([], problems)
+        # a host's tree this machine lacks is judged nowhere; a local one is
+        problems = self.refs(root, "`/no-such-top/meclaw/x.json`, `%s/gone.json`.\n" % root)
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn("gone.json", problems[0])
+
+    def test_a_missing_file_right_under_a_top_folder_is_red(self):
+        # D82 close (#1712, review b2374bcb26 finding 2): of a path of two parts
+        # the host rule judged the file itself, so a missing `/tmp/x.log` was
+        # never red although /tmp lies on this machine
+        root, _sha = self.repo()
+        gone = "/tmp/meclaw-close-kern-no-such-%s.log" % os.getpid()
+        self.assertFalse(os.path.exists(gone))
+        problems = self.refs(root, "log `%s`, host `/no-such-top/x.log`.\n" % gone)
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn(gone, problems[0])
+
+
 class SinceSentence(unittest.TestCase):
     """The voice-grace finding: a since-sentence pulled forward one version."""
 

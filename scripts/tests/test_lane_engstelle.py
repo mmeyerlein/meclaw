@@ -159,13 +159,13 @@ class WordCheck(unittest.TestCase):
     def test_the_kit_scripts_pass_and_each_with_a_word_in_front_is_refused(self):
         # The eleven `bash -c $(q "$X")` places of lane_sync.sh (re-check: :572
         # :584 :659 :712 :718 :991 :1077 :1161 :1221 :1327; R<->N merge NS: the
-        # quota scope's QUOTA_MARK_SH, tv-br M10u): each one's own
+        # quota scope's QUOTA_MARK_SH, tv-br M10u; d82 platte: CLIPPY_ON_HOST): each one's own
         # script passes, and with an unlisted word in front -- the `$'..'`
         # form `q` writes for a multi-line script -- it is refused.
         text = pathlib.Path(lane.LANE_SYNC).read_text(encoding="utf-8")
         names = re.findall(r'bash -c \$\(q "\$([A-Z_]+)', text)
         self.assertEqual(sorted(["HOLD_SH"] * 3 + ["HASHES", "BROWSER_DEPS", "DIGEST", "GOLDEN_HASH",
-                                 "GOLDEN_HASH", "CHECK_ON_HOST", "INVENTORY",
+                                 "GOLDEN_HASH", "CLIPPY_ON_HOST", "INVENTORY",
                                  "QUOTA_MARK_SH"]), sorted(names))
         for name in sorted(set(names)):
             with self.subTest(place=name):
@@ -1437,15 +1437,16 @@ class KitShellClass(unittest.TestCase):
                     self.assertLessEqual(set(kit_tree.sourced(lib)), set(libs) | {own})
         self.assertIn("pipeline/kit_python.sh", kit_tree.closure("gate_legacy.sh"))
 
-    def test_the_lane_check_without_its_library_stops_before_cargo(self):
-        """lane_sync.sh's CHECK_ON_HOST in a tree without cargo-target.sh:
-        exit 2, the cargo after it never starts (it sourced the library open
-        and cwd-relative, re-check bundle N N-K4)."""
+    def test_the_lane_clippy_without_its_library_stops_before_cargo(self):
+        """lane_sync.sh's CLIPPY_ON_HOST (d82 platte) in a tree without
+        cargo-target.sh: exit 2, the cargo after it never starts (it sourced the
+        library open and cwd-relative, re-check bundle N N-K4; the verb `check`
+        and its CHECK_ON_HOST are gone, d82 OR-D82-33)."""
         text = pathlib.Path(lane.LANE_SYNC).read_text(encoding="utf-8")
-        script = re.search(r"(?m)^CHECK_ON_HOST='([^']*)'", text).group(1)
+        script = re.search(r"(?m)^CLIPPY_ON_HOST='([^']*)'", text).group(1)
         with tempfile.TemporaryDirectory() as tmp:
-            res = subprocess.run(["/bin/bash", "-p", "-c", script + " && echo CARGO-RAN"], cwd=tmp,
-                                 env={"PATH": store_isolation.MINIMAL_PATH, "HOME": tmp},
+            res = subprocess.run(["/bin/bash", "-p", "-c", script + " && echo CARGO-RAN", "clippy", tmp],
+                                 cwd=tmp, env={"PATH": store_isolation.MINIMAL_PATH, "HOME": tmp},
                                  capture_output=True, text=True, timeout=kit_time.HANG)
         self.assertEqual(2, res.returncode, res.stderr)
         self.assertNotIn("CARGO-RAN", res.stdout)

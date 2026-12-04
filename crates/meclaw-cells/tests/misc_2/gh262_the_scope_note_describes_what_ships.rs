@@ -8,6 +8,13 @@
 //! as it arrives unless the caller deliberately passes `auto_accept: false`.
 //! The behaviour is not what drifted — the description is.
 //!
+//! GH #1552 (affinity 4.0.0) narrowed R-AF-1 to the operational field form
+//! (`mx.<path>`): a proposed FACT about a person (an entry, `class`) now does
+//! wait, for the actor in the param `judge`. So a sentence that says a proposal
+//! waits is honest when it names the knob (`auto_accept`) or the one who decides
+//! (`judge`); the probe below proposes the field form, whose default is still
+//! `accepted`.
+//!
 //! # Why this can be pinned at all
 //!
 //! `not_in_scope` is prose, and prose in general cannot be held against code.
@@ -111,7 +118,7 @@ fn status_of_a_proposal(root: &std::path::Path, extra: serde_json::Value) -> Str
         "op": "propose",
         "source_ref": "episode:262",
         "entity_ref": "entity:alex",
-        "field_path": "interests",
+        "field_path": "mx.interests",
         "value": {"topic": "sailing"}
     });
     if let Some(extra) = extra.as_object() {
@@ -228,6 +235,10 @@ fn the_scope_note_names_the_status_a_proposal_actually_gets() {
 
 /// GH #262, claim 2. The status only `auto_accept: false` produces is never
 /// described without it — the exception may not be written down as the rule.
+/// Re-pinned by GH #1552 (alt: only `auto_accept` excused a sentence; neu:
+/// `judge` does too), because since 4.0.0 an entry proposal waits for the judge
+/// by contract, and a sentence describing that is the rule for entries, not the
+/// exception of the field form.
 ///
 /// This is the sentence that shipped and was false: *"a memory-born proposal
 /// lands in `proposals` with status `open` and waits for a human
@@ -258,9 +269,9 @@ fn no_shipped_sentence_describes_the_exception_as_the_default() {
                 continue;
             };
             assert!(
-                sentence.contains("auto_accept"),
+                sentence.contains("auto_accept") || sentence.contains("judge"),
                 "{label}: '{hit}' describes the lane as waiting, but the sentence \
-                 does not name the knob that makes it wait, so it reads as the \
+                 names neither the knob nor the judge that makes it wait, so it reads as the \
                  default — and the default is `{default_status}` (R-AF-1): {sentence}"
             );
         }

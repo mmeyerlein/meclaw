@@ -382,16 +382,25 @@ def coverage_cli():
 
 
 def lane_name(db, now=None):
-    """The build lane the night's coverage build goes to first: the first runner
-    that is on (state set and not `off`) and free, by name -- never the owner's
-    machine (transport `local`, class `egon`): that one is `local_lane`, where
-    `coverage build` runs under the machine's cargo lock only when no build lane
-    is on or the one that is on is not up (exit 3, `build_on_a_lane`; R-59-2,
-    d59-2 V6). Free (d54s lanekit, Nr. 59): no unexpired `lane:<x>` lease and no
-    live pass there -- 21.11. the night built on build01 beside a soul2me gate
-    and both went red. The build itself then takes the lane by lease."""
+    """The build lane the night's coverage build goes to first.
+
+    With an armed pool (`token init --lanes`, d82 vollauf #1688, OR-W3-46) only
+    a pool lane, and only while no wave runs or waits (`pool_lane`): 26.11.
+    the map built on build03, idle but outside the pool, beside a measurement.
+    Unarmed, the first runner that is on (state set and not `off`) and free,
+    by name -- never the owner's machine (transport `local`, class `egon`):
+    that one is `local_lane`, where `coverage build` runs under the machine's
+    cargo lock only when no build lane is on or the one that is on is not up
+    (exit 3, `build_on_a_lane`; R-59-2, d59-2 V6). Free (d54s lanekit, Nr. 59):
+    no unexpired `lane:<x>` lease and no live pass there -- 21.11. the night
+    built on build01 beside a soul2me gate and both went red. The build itself
+    then takes the lane by lease."""
     from . import schedule as _schedule
     at = _now(now)
+    pool = _pool(db)
+    if pool is not None:
+        lane, _why = pool_lane(db, COVERAGE_HOLDER, at, take=False)
+        return lane
     stamp = at.strftime("%Y-%m-%dT%H:%M:%SZ")
     busy = {r["lane"] for r in _schedule._live_runs(db, at.timestamp())}
     for (name,) in db.execute("SELECT name FROM runners WHERE state IS NOT NULL AND state != ''"
@@ -402,6 +411,309 @@ def lane_name(db, now=None):
             continue
         return name
     return None
+
+
+# --- the pool and the night's full pass (d82 vollauf, #1688) ----------------------
+
+# The night's lease holders: `<wave>/<strand>` of the program class (no merge, no
+# release path -- `schedule._release_class`), so a wave's waiter is ahead of it.
+NIGHT_WAVE = "nacht"
+# The coverage build's POOL holder. Its lane lease outside the pool is
+# `schedule.COVERAGE_HOLDER` ("night/coverage"), on purpose another name: the
+# pool's reconcile keeps every live row of that holder (w3 labcpu fix 2), so one
+# name kept the released pool lease until its TTL (D82 close #1712, tried).
+COVERAGE_HOLDER = NIGHT_WAVE + "/coverage"
+FULL_STRAND = "vollauf-%s"
+# The repositories of the full pass: the core here, the satellites below `~`
+# (the paths `candidate.SET_REPOS` names); `(word, path)`, path None = REPO.
+FULL_REPOS = (("meclaw", None), ("soul2me", "projeks/soul2me"), ("orga", "projeks/orga-hive"))
+TIP_BRANCHES = ("master", "main")
+# The satellites' full switch (d82 satkit #1695, `register.FULL_ENV`): every lab
+# directory, no selection, no store.
+SATELLITE_FULL_ENV = "MECLAW_SATELLITE_FULL"
+CACHE_ENV = "MECLAW_GATE_CACHE"
+# d82 L4 (delta-w3 § 5): the core's night pass runs the release gate's station set,
+# export tree included, so no station runs for the first time in a cut. It is a
+# gate pass only: no release.py, no tag, no push; its holder `nacht/vollauf-*` is
+# no release class (`schedule._release_class`), so it still yields to every wave.
+NIGHT_CORE_MODE = "release"
+# The lease of one night pass: the full suite's hours plus room (a held lease is
+# never reclaimed idle; its TTL frees it when the night dies).
+FULL_LEASE_MIN = 240
+# the outer deadline of one full pass: past its lease the gate gets SIGTERM (its
+# #1710 way stops the scope on the lane and frees the lease), SIGKILL only after
+# the grace; the night says so (D82 close #1712; before, a hung pass held the night)
+FULL_PASS_TIMEOUT_S = (FULL_LEASE_MIN + 30) * 60
+FULL_PASS_GRACE_S = 300
+# coreutils timeout: its exit when the deadline struck
+TIMEOUT_EXIT = 124
+
+
+def _pool(db):
+    """The armed pool with lanes (`schedule._load`), else None."""
+    from . import schedule as _schedule
+    try:
+        st = _schedule._load(db)
+    except Exception:  # noqa: BLE001 -- an unreadable pool is no pool; the old way stays
+        return None
+    return st if st and st.get("lanes") else None
+
+
+def pool_lane(db, holder, now=None, take=True, ttl=None):
+    """`(lane, why)`: the pool lane the night's `holder` gets -- by lease when
+    `take`, never with a queue place (`queue=False`) -- or `(None, why)`.
+    The night yields to every run of a wave: a waiter in the queue or a live
+    pass on any lane, and it takes no lane another holder has. Unarmed:
+    `(None, "no armed pool")`."""
+    from . import schedule as _schedule
+    st = _pool(db)
+    if st is None:
+        return None, "no armed pool"
+    at = _now(now)
+    waiting = [w["strand"] for w in st.get("waiting") or [] if w.get("strand") != holder]
+    if waiting:
+        return None, "yields to the wave: %s waits for a lane" % ", ".join(waiting)
+    live = _schedule._live_runs(db, at.timestamp())
+    if live:
+        return None, "yields to the wave: run %s of %s on lane %s" % (
+            live[0]["run"], live[0]["key"], live[0]["lane"])
+    mine = [h for h in st.get("holders") or [] if h.get("strand") == holder and h.get("lane")]
+    if mine:
+        return mine[0]["lane"], ""
+    held = {h.get("lane") for h in st.get("holders") or []}
+    if not any(n not in held for n in st["lanes"]):
+        return None, "no free pool lane (%s held)" % " ".join(st["lanes"])
+    if not take:
+        return next(n for n in st["lanes"] if n not in held), ""
+    res = _schedule.lease_take(db, holder, ttl=ttl, queue=False, now=at.timestamp())
+    if res.code != 0 or not res.lane:
+        return None, "no pool lane by lease (exit %s): %s" % (
+            res.code, ((res.err or res.out or "").strip().splitlines() or [""])[-1])
+    return res.lane, ""
+
+
+def pool_release(db, holder):
+    """Give the night's lease back; a refusal is a line, the TTL frees it."""
+    from . import schedule as _schedule
+    try:
+        res = _schedule.lease_release(db, holder)
+    except Exception as exc:  # noqa: BLE001 -- the lease's TTL frees it
+        return "lease of %s not released: %s" % (holder, exc)
+    return "" if res.code == 0 else "lease of %s not released (exit %s), its TTL frees it" % (
+        holder, res.code)
+
+
+def full_repos(home=None):
+    """`[(word, path)]` of `FULL_REPOS`: the core's tree, the satellites below home."""
+    base = pathlib.Path(home or pwd.getpwuid(os.getuid()).pw_dir)
+    return [(w, str(REPO) if p is None else str(base / p)) for w, p in FULL_REPOS]
+
+
+def _git_out(runner, path, *args):
+    try:
+        res = runner(["git", "-C", path, *args], capture_output=True, text=True,
+                     check=False, timeout=30)
+    except Exception:  # noqa: BLE001 -- an unreadable tree plans nothing
+        return None
+    out = (res.stdout or "").strip()
+    return out if res.returncode == 0 and out else None
+
+
+def repo_tip(runner, path):
+    """`(branch, sha, head)`: master, else main, of the tree `path` and its HEAD."""
+    for branch in TIP_BRANCHES:
+        sha = _git_out(runner, path, "rev-parse", "--verify", "-q", "refs/heads/%s" % branch)
+        if sha:
+            return branch, sha, _git_out(runner, path, "rev-parse", "HEAD")
+    return None, None, None
+
+
+def last_green_full(db, repo):
+    """The rev of the newest GREEN full pass of `repo`: a `pass_planned` in
+    mode release or integration with the cache off and `full_pass` set
+    (`gate --full --cache off`) whose `pass_ended` is GREEN; else None."""
+    green = {r[0] for r in db.execute(
+        "SELECT run FROM journal WHERE event='pass_ended'"
+        " AND json_extract(data, '$.verdict') = 'GREEN'")}
+    for run, data in db.execute("SELECT run, data FROM journal WHERE event='pass_planned'"
+                                " ORDER BY seq DESC"):
+        d = json.loads(data or "{}")
+        if (d.get("repo") or "meclaw") != repo or run not in green:
+            continue
+        # D82 close (#1712): a `strand.sh gate --full` (strand mode) plans the
+        # strand's selection -- only the night's own modes run the full suite
+        if d.get("cache") == "off" and d.get("full_pass") \
+                and d.get("mode") in (NIGHT_CORE_MODE, "integration"):
+            return d.get("rev")
+    return None
+
+
+def full_pass_argv(word, path, lane=None):
+    """`(argv, env)` of the night's full pass of `word` at `path`: `--full` (no
+    narrowing, no equality rule), `--cache off` (nothing from the stations cache).
+    The core plans the release gate's stations (`NIGHT_CORE_MODE`), a satellite an
+    integration with its full switch (every lab directory)."""
+    mode = NIGHT_CORE_MODE if word == "meclaw" else "integration"
+    argv = _python(REPO / "scripts" / "pipeline.py", "gate", mode, "--full",
+                   "--cache", "off", "--repo", path, "--wave", NIGHT_WAVE,
+                   "--strand", FULL_STRAND % word, "--any-lane")
+    if lane:
+        argv += ["--host", lane]
+    env = {CACHE_ENV: "off"}
+    if word != "meclaw":
+        env[SATELLITE_FULL_ENV] = "1"
+    return argv, env
+
+
+def plan_full_passes(db, runner, repos=None):
+    """`(plans, lines)`: one full pass per repository whose master or main moved
+    since its last GREEN full pass (`last_green_full`); a tree not checked out
+    on that tip is not planned from (the gate plans the tree). `plans` rows:
+    `{repo, path, branch, rev, since, argv, env, holder}`."""
+    from . import schedule as _schedule
+    plans, lines = [], []
+    for word, path in (full_repos() if repos is None else repos):
+        branch, sha, head = repo_tip(runner, path)
+        if not sha:
+            lines.append("full pass %s: no master or main at %s" % (word, path))
+            continue
+        since = last_green_full(db, word)
+        if since == sha:
+            lines.append("full pass %s: not moved since GREEN full pass %s" % (word, sha[:9]))
+            continue
+        if head != sha:
+            lines.append("full pass %s: tree %s not on %s %s" % (word, path, branch, sha[:9]))
+            continue
+        argv, env = full_pass_argv(word, path)
+        holder = _schedule.repo_key(word, "%s/%s" % (NIGHT_WAVE, FULL_STRAND % word))
+        plans.append({"repo": word, "path": path, "branch": branch, "rev": sha,
+                      "since": since, "argv": argv, "env": env, "holder": holder})
+    return plans, lines
+
+
+def run_full_passes(db, runner, repos=None):
+    """Run the planned full passes, each on a pool lane the night takes by lease
+    (`pool_lane`) and gives back after; a night that has to yield runs none.
+    Unarmed, the gate's own admission books the lane. The report lines."""
+    plans, lines = plan_full_passes(db, runner, repos)
+    armed = _pool(db) is not None
+    for p in plans:
+        argv = list(p["argv"])
+        if armed:
+            lane, why = pool_lane(db, p["holder"], ttl=FULL_LEASE_MIN)
+            if lane is None:
+                lines.append("full pass %s %s: skipped, %s" % (p["repo"], p["rev"][:9], why))
+                continue
+            argv += ["--host", lane]
+        env = dict(os.environ, **p["env"])
+        seq = _journal_seq(db)
+        # D82 close review (Minor): `run(timeout=)` alone sent SIGKILL -- the
+        # driver's SIGTERM way never ran, the pass on the lane went on
+        argv = ["timeout", "--signal=TERM", "--kill-after=%d" % FULL_PASS_GRACE_S,
+                str(FULL_PASS_TIMEOUT_S)] + argv
+        try:
+            res = runner(argv, capture_output=True, text=True, check=False, env=env,
+                         timeout=FULL_PASS_TIMEOUT_S + FULL_PASS_GRACE_S + 60)
+            rc = res.returncode
+            if rc == TIMEOUT_EXIT:
+                rc = "timed out after %d min" % (FULL_PASS_TIMEOUT_S // 60)
+        except subprocess.TimeoutExpired:
+            rc = "timed out after %d min" % (FULL_PASS_TIMEOUT_S // 60)
+        except Exception as exc:  # noqa: BLE001 -- a broken start is said, never swallowed
+            rc = "not started: %s" % exc
+        verdict = {0: "GREEN", 1: "RED", 2: "ABORTED", 3: "queued"}.get(
+            rc, rc if isinstance(rc, str) and rc.startswith("timed out") else "exit %s" % rc)
+        run = _full_pass_run(db, seq, p["repo"])
+        line = "full pass %s %s (%s): %s" % (p["repo"], p["rev"][:9], p["branch"], verdict)
+        line += " (run %s)" % run if run else ""
+        if armed:
+            line += " on lane %s" % argv[argv.index("--host") + 1]
+            note = pool_release(db, p["holder"])
+            line += "; %s" % note if note else ""
+        note = mark_wave(db, p["repo"], verdict, p["rev"], run=run)
+        lines.append(line + ("; %s" % note if note else ""))
+    return lines
+
+
+def _full_pass_run(db, seq, repo):
+    """The run id of the full pass of `repo` the gate planned after journal row
+    `seq` (D82 close #1712: `capture_output` hid it, the mark said run=None)."""
+    for run, data in db.execute("SELECT run, data FROM journal WHERE event='pass_planned'"
+                                " AND seq > ? ORDER BY seq DESC", (seq or 0,)):
+        if (json.loads(data or "{}").get("repo") or "meclaw") == repo:
+            return run
+    return None
+
+
+# The `why` of the mark a red night full pass sets on the open wave (OR-d82.rahmen.3).
+NIGHT_MARK = "night full pass"
+
+
+def _night_marks_only(db, wave):
+    """Are the marks of `wave` since its last integration clear all the night's
+    (and at least one)? A mark the wave set itself is never the night's to clear."""
+    from . import full_pass
+    found = False
+    for event, data in db.execute(
+            "SELECT event, data FROM journal WHERE event IN (?, ?) ORDER BY seq DESC",
+            (full_pass.MARKED, full_pass.CLEARED)):
+        data = json.loads(data or "{}")
+        if full_pass.wave_key(data.get("wave")) != wave:
+            continue
+        if event == full_pass.CLEARED:
+            if data.get("scope") == full_pass.INTEGRATION:
+                break
+            continue
+        if not str(data.get("why") or "").startswith(NIGHT_MARK):
+            return False
+        found = True
+    return found
+
+
+def mark_wave(db, repo, verdict, rev, run=None):
+    """After the night's full pass of `repo`: a RED one marks every open wave
+    (`open_waves`, never the night's own) through `full_pass.mark` -- scope
+    integration, so every next pass of the wave plans full until a full suite is
+    GREEN; a GREEN one clears the night's mark of each (`full_pass.clear`, a new
+    journal row). A satellite's night pass sets and clears no mark
+    (`gate._full_pass_after`); its next pass reads the mark of its wave
+    (`gate._satellite_mark`, d82 vollauf).
+    The note for the report line, or ""."""
+    from . import full_pass
+    if verdict not in ("RED", "GREEN"):
+        return ""
+    if repo != "meclaw":
+        return "no wave mark: a satellite pass sets none" if verdict == "RED" else ""
+    waves, why = open_waves()
+    if not waves:
+        return ("no open wave to mark%s" % (" (%s)" % why if why else "")) if verdict == "RED" else ""
+    if verdict == "RED":
+        for wave in waves:
+            full_pass.mark(db, wave, "%s RED on %s %s" % (NIGHT_MARK, repo, rev[:9]), run,
+                           full_pass.INTEGRATION)
+        return "marks wave(s) %s: their next pass plans full" % ", ".join(waves)
+    cleared = [w for w in waves if _night_marks_only(db, w)]
+    for wave in cleared:
+        full_pass.clear(db, wave, run, full_pass.INTEGRATION)
+    return ("clears the night's full-pass mark of wave(s) %s" % ", ".join(cleared)) if cleared else ""
+
+
+# The table of the open waves (OR-d82.rahmen.3): section Live of the tree the
+# night runs in; `wave.live_running` is its one reader.
+LIVE_README = REPO / "plans" / "README.md"
+
+
+def open_waves():
+    """`(waves, why)`: the short names of every wave section Live names as
+    running, the night's own never; `why` says why there are none to read."""
+    from . import full_pass
+    from . import wave as _wave
+    try:
+        dirs = _wave.live_running(pathlib.Path(LIVE_README).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [], "plans/README.md: %s" % exc
+    keys = [full_pass.wave_key(d) for d in dirs]
+    return list(dict.fromkeys(k for k in keys if k and k != NIGHT_WAVE)), ""
 
 
 def local_lane(hosts=None):
@@ -493,15 +805,19 @@ def coverage_due(db, runner):
 # --- report ---------------------------------------------------------------------
 
 def wave_of(db):
-    """`wave` of the newest workpackage doc when it is a plain directory name."""
-    row = db.execute("SELECT doc FROM items WHERE type='workpackage'"
-                     " ORDER BY created_at DESC, rowid DESC LIMIT 1").fetchone()
-    try:
-        wave = json.loads(row[0]).get("wave") if row and row[0] else None
-    except (ValueError, AttributeError):
-        wave = None
-    if isinstance(wave, str) and WAVE_RE.match(wave) and ".." not in wave:
-        return wave
+    """`wave` of the newest workpackage doc when it is a plain directory name;
+    the night's own passes (`NIGHT_WAVE`, d82 vollauf #1688) are no wave."""
+    for (doc,) in db.execute("SELECT doc FROM items WHERE type='workpackage'"
+                             " ORDER BY created_at DESC, rowid DESC"):
+        try:
+            wave = json.loads(doc).get("wave") if doc else None
+        except (ValueError, AttributeError):
+            wave = None
+        if wave == NIGHT_WAVE:
+            continue
+        if isinstance(wave, str) and WAVE_RE.match(wave) and ".." not in wave:
+            return wave
+        return None
     return None
 
 
@@ -532,7 +848,8 @@ def _fmt(value):
     return str(value)
 
 
-def render(day, since, ended, lost, classes, findings, proposals, lane, cache, coverage, wave):
+def render(day, since, ended, lost, classes, findings, proposals, lane, cache, coverage, wave,
+           fulls=()):
     days = {}
     for r in ended:
         d = _local_day(r["at"])
@@ -596,7 +913,7 @@ def render(day, since, ended, lost, classes, findings, proposals, lane, cache, c
         out.append(f"- ... {len(proposals) - PROPOSAL_ROWS} more proposals")
     if not proposals:
         out.append("- none")
-    out += ["", f"coverage: {coverage}"]
+    out += ["", f"coverage: {coverage}"] + list(fulls)
     if len(out) > MAX_LINES:
         out = out[:MAX_LINES - 1] + ["(truncated)"]
     return out
@@ -621,8 +938,10 @@ def annotate(day, path, runs, findings):
         return "failed"
 
 
-def report(db, now=None, out_root=None, runner=subprocess.run, date=None):
-    """Write the night report of `date` (default yesterday, local); its path or None."""
+def report(db, now=None, out_root=None, runner=subprocess.run, date=None, repos=None):
+    """Write the night report of `date` (default yesterday, local); its path or None.
+    After the map, the full passes of the moved repositories (`run_full_passes`,
+    `repos` default `full_repos`); each one is a line of the report."""
     now_dt = _now(now)
     day = (_date.fromisoformat(date) if isinstance(date, str)
            else date or (now_dt.astimezone() - timedelta(days=1)).date())
@@ -640,7 +959,8 @@ def report(db, now=None, out_root=None, runner=subprocess.run, date=None):
     due, why = coverage_due(db, runner)
     # GH #1461: a due map is carried first; only a diff that selects tests books a lane
     coverage, not_carried = carry_coverage(db) if due else ("not due (%s)" % why, None)
-    if coverage is None and coverage_cli() and (lane_name(db) or local_lane()):
+    if coverage is None and coverage_cli() and (_pool(db) is not None or lane_name(db)
+                                                or local_lane()):
         coverage = build_on_a_lane(db, coverage_cli(), runner)
     elif coverage is None:
         # OR-W1-P-22: no free lane is one line, never a finding
@@ -654,10 +974,19 @@ def report(db, now=None, out_root=None, runner=subprocess.run, date=None):
     lane, cache = _station_stats(db, [r["run"] for r in ended])
     target = pathlib.Path(out_root) if out_root else report_dir(db)
     wave = wave_of(db)
-    lines = render(day, since, ended, lost, classes, findings, proposals, lane, cache,
-                   coverage, wave)
     target.mkdir(parents=True, exist_ok=True)
     path = target / f"{day.isoformat()}.md"
+    # D82 close (#1712): the report stands before the full passes (hours) and
+    # is written again with their lines -- a dead unit still leaves one
+    path.write_text("\n".join(render(day, since, ended, lost, classes, findings, proposals,
+                                     lane, cache, coverage, wave,
+                                     ["full passes: running after this report"])) + "\n")
+    try:
+        fulls = run_full_passes(db, runner, repos)
+    except Exception as exc:  # noqa: BLE001 -- a broken full pass never stops the report
+        fulls = ["full pass: failed: %s" % exc]
+    lines = render(day, since, ended, lost, classes, findings, proposals, lane, cache,
+                   coverage, wave, fulls)
     path.write_text("\n".join(lines) + "\n")
     counts = {c: sum(1 for v in classes.values() if v == c) for c in CLASSES}
     counts["foreign"] += len(lost)
@@ -701,7 +1030,25 @@ def build_on_a_lane(db, cli, runner):
     """The night's build (d59-2 V6, #1487): on a free build lane, else on the
     local lane; a build lane that is not up (exit 3) hands over to the local
     lane in the same night -- the store may still call a lane on after its
-    machine was switched off, and then nobody built. One line, both places."""
+    machine was switched off, and then nobody built. One line, both places.
+    With an armed pool the build holds its own pool lease (`COVERAGE_HOLDER`)
+    for the build and gives it back after; a night that has to yield to a run of
+    a wave builds nowhere, not even on the local lane (d82 vollauf #1688), and
+    neither does one whose pool lane answers exit 3 under the lease."""
+    if _pool(db) is not None:
+        lane, why = pool_lane(db, COVERAGE_HOLDER, ttl=FULL_LEASE_MIN)
+        if lane is None:
+            return "skipped, %s" % why
+        try:
+            rc, line = _build(db, cli, lane, runner)
+        finally:
+            note = pool_release(db, COVERAGE_HOLDER)
+        line += "; %s" % note if note else ""
+        if rc == 3:
+            # The pool lane is busy, leased or down: no lane outside the pool,
+            # not the local one either -- no map tonight (review A-2 I1).
+            line += "; no map tonight (the pool lane is the only one)"
+        return line
     lane, local = lane_name(db), local_lane()
     if not lane:
         return build_coverage(db, cli, local, runner, local=True)

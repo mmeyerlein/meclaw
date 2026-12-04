@@ -1,4 +1,4 @@
-# `builder@1.35.3`
+# `builder@2.0.0`
 
 The intake that turns a structural wish into a **manifest** — an ordered list of
 mutation declarations, ready to be submitted by whoever asked for it.
@@ -52,7 +52,7 @@ address them.
 | Cell | Type | What it does |
 |---|---|---|
 | `classify` | `code` | Reads the tool arguments and decides the CLASS: a named recipe whose parameters are complete, or everything else. Calls no model. |
-| `recipes` | `code` | The fast lane. Renders one of six predefined recipes straight into a manifest, deterministically — including the whole transit edge set of a composition level, the wiring an app declares, and a `simple-agent@2` in one block. |
+| `recipes` | `code` | The fast lane. Renders one of six predefined recipes straight into a manifest, deterministically — including the whole transit edge set of a composition level, the wiring an app declares, and a `simple-agent@3` in one block. |
 | `builder-librarian` | `ref builder-librarian` | Retrieval over the corpus. Referenced, never copied (ADR-0011). |
 | `brief` | `code` | Assembles the authoring prompt: the retrieved sections become instructions, the request stays a user turn. It emits twice — the prompt to the composer, and the same question and the same instruction tree into the round table, because round 1 onwards is briefed by the loop and not by this cell. |
 | `compose` | `llm` | The model call of the design lane — asked once per round, not once per build. |
@@ -295,8 +295,8 @@ repairs, and a refusal a human cannot read is one they cannot answer.
 ## A level is a recipe
 
 Growing a child into a composition level was, until `1.2.0`, a paragraph a model
-rewrote from scratch on every build: an organisation gets **26** transit edges, a
-member **26**, an assistant **41**, a channel **5**, a screen **2**, an app
+rewrote from scratch on every build: an organisation gets **29** transit edges, a
+member **29**, an assistant **41**, a channel **5**, a screen **2**, an app
 **2** — and they are the same edges every time, with the child's name
 substituted in. `examples/organism` writes all six out by hand, which is what
 made them measurable.
@@ -305,8 +305,10 @@ A container level — an org, a member — costs the doors `in_turn`, `in_recall
 `in_brief`, `in_propose`, `in_build_result`, `in_export`, `in_conversations`, `mutation_committed` and, since
 [#926](https://github.com/mmeyerlein/meclaw/issues/926), `in_stats`, and the exits
 `answer`, `bundle`, `ack`, `reject`, `error`, `write`, `turn_write`, `build`,
-`close_report`, `export_done`, `dump`, `stats`, `stamp`, `opened`, `closed`, `inner_silent` and
-`conversations` (`in_conversations` and the last five exits since GH #1314: lanes both contracts declare and each
+`close_report`, `export_done`, `dump`, `stats`, `stamp`, `opened`, `closed`, `inner_silent`,
+`conversations`, `entry_proposed`, `entry_changed` and `entries_result` (`in_conversations` and the five exits
+from `stamp` to
+`conversations` since GH #1314, the three entry lanes since GH #1552: lanes both contracts declare and each
 parent carries on up to the shell). The two levels share one renderer
 because they share one contract, lane for lane, one storey apart. `in_import` is
 the lane both accept and neither wires: an import addresses the level's own
@@ -1163,14 +1165,15 @@ no plain CEL literal gets none. The submission gate holds the push edge to exact
 ## A simple-agent is one block
 
 The recipe `simple_agent` ([#1310](https://github.com/mmeyerlein/meclaw/issues/1310)) grows one
-`simple-agent@2` beside the `./access`, `./affinity` and `./llm-registry` of the level `scope`,
+`simple-agent@3` beside the `./access`, `./affinity` and `./llm-registry` of the level `scope`,
 in ONE declaration at that level: the node, every contract edge between the agent and the three
 (credential ask and sealed answer per consumer, brief, proposals with the enrolment's subscriber,
 identity pack and its ack, the commit receipt into the agent, the registry's push, refusal and
 announcement), the grants in `./access/store` (`seed_rows`, the shape of the assistant's) and the
 override params. Required: `scope`, `name`, `model` (the brain's start value, `ctx.model`) and
 `credential` (`cred_ref`, `subject`, `expires_at`). Optional: `strong` (the second brain's start
-value, also the door's `strong`), `agent_id` (default `name`; an id in the `door` or `enrol` overrides counts as well, two different ones are refused on `agent_id`), `identity`, `charter`, `disclose`
+value, also the door's `strong`), `agent_id` (default `name`; an id in the `door` or `enrol` overrides counts as well,
+two different ones are refused on `agent_id`), `identity_entries`, `charter`, `disclose`
 (to `./enrol`), `start_memories` (to the door), `tools_enabled` (to `./tool_gate`, the families
 `bash`, `file`, `edit`, `web`, `weather`; anything else is `app_declaration_invalid`), `app_id` and
 `referer` (`x_title`/`http_referer` on every llm cell of the agent: both brains, the curator summarizer and
@@ -1183,6 +1186,15 @@ The consumers are the credential table's row `simple-agent`, held to the templat
 drift lock as every other row. The block renders no runner mode per tool family: the own
 families are built-in cell types without a runner. The three neighbours stand at fixed names,
 like the container of a level. Worked through in `examples/simple-agent-colony`.
+
+**The identity is entries** ([#1713](https://github.com/mmeyerlein/meclaw/issues/1713), affinity 4). `identity_entries` is a
+list of `{class, value}`: a `name` part `{part: first|middle|last|nickname, text}` or a `core` sentence `{text}`, which
+the enrolment writes into the agent's own entry as the agent itself. The recipe hands the list to `./enrol` verbatim and
+names the
+release in the manifest: the wish's `disclose`, else `entry:name` and `entry:core` to the agent itself. `charter` and
+`disclose` travel only with `identity_entries`. A wish that still says `identity` (an AIeOS document) is
+`app_declaration_invalid` on the field `identity`, and an entry of another class on the field `identity_entries`:
+affinity 4 keeps no document, and an agent grown without the identity its wish named would be a silent loss.
 
 **One level deeper** ([#1312](https://github.com/mmeyerlein/meclaw/issues/1312)). A template that holds
 `simple-agent@2` under a ref (`figure@2` keeps it at `./simple-agent`) carries the agent's lanes on its

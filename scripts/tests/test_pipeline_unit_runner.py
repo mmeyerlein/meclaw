@@ -5,6 +5,7 @@ directory and runs the runner as a subprocess -- the way a satellite station
 calls it (`{python} {pipeline}/unit_runner.py --root {root} ...`).
 """
 
+import datetime
 import json
 import os
 import pathlib
@@ -21,6 +22,8 @@ SCRIPTS = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 
 from pipeline import events  # noqa: E402
+from pipeline import store  # noqa: E402
+from pipeline import unit_runner  # noqa: E402
 from pipeline import register  # noqa: E402
 
 RUNNER = str(SCRIPTS / "pipeline" / "unit_runner.py")
@@ -732,6 +735,647 @@ class RegisterSelect(unittest.TestCase):
         for path in (REGISTER_PY, pathlib.Path(RUNNER)):
             self.assertFalse("--pair" in path.read_text(encoding="utf-8"), path.name)
 
+
+# --- the station file's switches for a lab station (d82 satkit, #1695) ------------
+
+LAB_TREE = dict(TREE, **{
+    "tests/lab_x/_setup.py": "import os\n",
+    "tests/lab_x/test_x.py": TEST.format(head="import _setup\nfrom tests.support import helper"),
+    "tests/lab_y/test_y.py": TEST.format(
+        head="import os, sys\nsys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', "
+             "'scripts'))\nimport a"),
+})
+
+
+def _lab_station(by="dir", **extra):
+    shape = (["--by", "dir", "--top", "unit", "--include", "tests/lab_*"] if by == "dir" else
+             ["--by", "module", "--include", "tests/lab_*/test_*.py"])
+    st = _station(name="lab", inputs=["scripts/**", "tests/**"], cmds=[{"argv": [
+        "env", "SOUL2ME_LAB_SLOTS={slots}", "{python}", "{pipeline}/unit_runner.py",
+        "--root", "{root}"] + shape + ["--workers", "{workers}", "--slots", "{slots}",
+                                       "--slot-env", "SOUL2ME_LAB_SLOT"], "cwd": "{root}"}],
+        parallel={"by": by, "workers": 2, "slot_env": "SOUL2ME_LAB_SLOT"}, select="imports")
+    st.update(extra)
+    return st
+
+
+class LabSelect(unittest.TestCase):
+    """d82 satkit (#1695): the station file asks for the selection by imports for
+    any unit-runner station -- a lab per directory or module too -- and for the
+    reuse per unit with the repository's key command; the plan names both in one
+    line, and a station whose selection reaches no unit does not run."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = self._tmp.name
+        for rel, text in LAB_TREE.items():
+            write(self.root, rel, text)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def plan(self, st, mode, files):
+        _write_register(self.root, st)
+        return register.build_plan(self.root, mode, None, files=files, slots=["0", "1"])
+
+    def listed(self, cmd):
+        proc = subprocess.run(cmd["argv"] + ["--list"], cwd=cmd["cwd"], capture_output=True,
+                              text=True, timeout=4 * kit_time.HANG)
+        return [l.split(" ", 1)[1] for l in proc.stdout.splitlines() if l.startswith("UNIT ")]
+
+    def test_a_lab_station_selects_its_directories(self):
+        plan = self.plan(_lab_station(), "strand", ["tests/support/helper.py"])
+        lab = plan["stations"][0]
+        self.assertTrue(lab["run"], plan)
+        self.assertEqual(["tests/lab_x"], self.listed(lab["cmds"][0]))
+        self.assertIn("lab: select imports -- selected 1 of 2 dirs", " ".join(plan["notes"]))
+        # per module as well
+        plan = self.plan(_lab_station(by="module"), "strand", ["scripts/a.py"])
+        self.assertEqual(["tests/lab_y/test_y.py"], self.listed(plan["stations"][0]["cmds"][0]))
+        self.assertIn("lab: select imports -- selected 1 of 2 files", " ".join(plan["notes"]))
+
+    def test_a_station_without_a_reached_unit_does_not_run(self):
+        plan = self.plan(_lab_station(), "strand", ["scripts/run.sh"])
+        lab = plan["stations"][0]
+        self.assertIs(False, lab["run"], plan)
+        self.assertIn("select: no unit reached -- selected 0 of 2 dirs",
+                      " ".join(plan["plan_reason"]["lab"]))
+        self.assertIn("lab: not run -- selected 0 of 2 dirs", " ".join(plan["notes"]))
+        self.assertEqual([], plan["critical_path"])
+        self.assertNotIn("lab_slots", plan)
+        # the full pass asks no selection: every unit runs
+        plan = self.plan(_lab_station(), "release", ["scripts/run.sh"])
+        self.assertTrue(plan["stations"][0]["run"], plan)
+        self.assertEqual(["tests/lab_x", "tests/lab_y"], self.listed(plan["stations"][0]["cmds"][0]))
+
+    def test_a_station_with_another_cmd_runs_without_a_reached_unit(self):
+        # only a station whose every cmd is the runner drops out: another cmd
+        # (a preparation, a check of its own) still runs
+        st = _lab_station()
+        st["cmds"] = st["cmds"] + [{"argv": ["{python}", "-c", "1"], "cwd": "{root}"}]
+        plan = self.plan(st, "strand", ["scripts/run.sh"])
+        self.assertIsNot(False, plan["stations"][0].get("run"), plan)
+        self.assertNotIn("lab: not run", " ".join(plan["notes"]))
+
+    def test_the_station_file_names_select_and_reuse(self):
+        key = ["{python}", "{root}/scripts/unit_key.py", "lab"]
+        plan = self.plan(_lab_station(reuse={"key": key}), "strand", ["tests/support/helper.py"])
+        argv = plan["stations"][0]["cmds"][0]["argv"]
+        given = [a for a in argv if a.startswith("--reuse-key=")]
+        self.assertEqual(1, len(given), argv)
+        # the store keeps the units of each station apart: the runner learns its name
+        self.assertIn("--station=lab", argv)
+        self.assertEqual([sys.executable, os.path.join(os.path.abspath(self.root),
+                                                       "scripts/unit_key.py"), "lab"],
+                         json.loads(given[0].split("=", 1)[1]))
+        self.assertIn("reuse per unit, key: {python} {root}/scripts/unit_key.py lab",
+                      " ".join(plan["notes"]))
+        # the runner reads the switch: a key command that is no argv is a usage error
+        cmd = plan["stations"][0]["cmds"][0]
+        self.assertEqual(["tests/lab_x"], self.listed(cmd))
+        bad = [a for a in cmd["argv"] if not a.startswith("--reuse-key=")] + ["--reuse-key=x"]
+        proc = subprocess.run(bad + ["--list"], cwd=cmd["cwd"], capture_output=True, text=True,
+                              timeout=4 * kit_time.HANG)
+        self.assertEqual(2, proc.returncode, proc.stdout + proc.stderr)
+        # the register refuses a reuse it cannot hand on
+        for wrong in ({"key": "x"}, {"key": []}, {"key": ["{python}"], "age": 7}, {"cmd": ["x"]}):
+            _write_register(self.root, _lab_station(reuse=wrong))
+            with self.assertRaisesRegex(register.RegisterError, "reuse"):
+                register.load_register(self.root)
+        _write_register(self.root, _station(reuse={"key": ["x"]},
+                                            cmds=[{"argv": ["{python}", "-c", "1"]}]))
+        with self.assertRaisesRegex(register.RegisterError, "reuse"):
+            register.load_register(self.root)
+
+    def test_a_select_all_glob_reaches_every_unit(self):
+        st = _lab_station(select_all_on=["tests/support/**", "sets/**"])
+        plan = self.plan(st, "strand", ["tests/support/helper.py"])
+        lab = plan["stations"][0]
+        self.assertTrue(lab["run"], plan)
+        self.assertEqual(["tests/lab_x", "tests/lab_y"], self.listed(lab["cmds"][0]))
+        self.assertIn("lab: select imports -- selected 2 of 2 dirs: select_all_on:tests/support/**: "
+                      "tests/support/helper.py", " ".join(plan["notes"]))
+        # a path outside the station's inputs that hits the glob starts the station too
+        plan = self.plan(st, "strand", ["sets/0.78.json"])
+        self.assertEqual(["tests/lab_x", "tests/lab_y"], self.listed(plan["stations"][0]["cmds"][0]))
+        self.assertIn("select_all_on:sets/**: sets/0.78.json", " ".join(plan["plan_reason"]["lab"]))
+        # the rule lives in _select_args too: a row with changed paths that hit a glob
+        row = dict(st, changed=["tests/support/helper.py"], reason=["glob:tests/**: x"])
+        argv = register._select_args(row, st["cmds"][0]["argv"])
+        self.assertIn("--select-all=select_all_on:tests/support/**: tests/support/helper.py", argv)
+        self.assertFalse([a for a in argv if a.startswith("--changed=")], argv)
+        # a path no glob hits selects as before
+        plan = self.plan(st, "strand", ["scripts/a.py"])
+        self.assertEqual(["tests/lab_y"], self.listed(plan["stations"][0]["cmds"][0]))
+        # the register refuses a glob list it cannot read, and one without a selection
+        for wrong in ("sets/**", [""], [1]):
+            _write_register(self.root, _lab_station(select_all_on=wrong))
+            with self.assertRaisesRegex(register.RegisterError, "select_all_on"):
+                register.load_register(self.root)
+        plain = _lab_station(select_all_on=["sets/**"])
+        del plain["select"]
+        _write_register(self.root, plain)
+        with self.assertRaisesRegex(register.RegisterError, "select_all_on"):
+            register.load_register(self.root)
+
+
+# --- by_module_in: the heaviest directories run by module (d82 satkit, #1695) ---------
+
+MOD_TREE = dict(LAB_TREE, **{
+    "tests/lab_x/test_x2.py": TEST.format(head="import _setup"),
+})
+
+ARGV_KEY = '''import json, os, sys
+with open(os.path.join(os.path.dirname(__file__), "keyargs.log"), "a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + chr(10))
+for unit in sys.argv[1:]:
+    print(unit, "k")
+'''
+
+
+class ByModuleIn(unittest.TestCase):
+    """d82 satkit (#1695): `parallel.by_module_in` names directories of
+    a `by: dir` station that run by module; the register hands each as
+    `--by-module-in=<dir>`, the other directories stay units by directory. A
+    module unit is `<dir>/<module>.py`: selected, keyed and reused by itself."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = self._tmp.name
+        for rel, text in MOD_TREE.items():
+            write(self.root, rel, text)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def runner(self, *args, env=None):
+        try:
+            return subprocess.run(
+                [sys.executable, RUNNER, "--root", self.root, "--by", "dir", "--top", "unit",
+                 "--include", "tests/lab_*"] + list(args),
+                capture_output=True, text=True, timeout=4 * kit_time.HANG,
+                env=dict(os.environ, **(env or {})))
+        except subprocess.TimeoutExpired as exc:
+            raise kit_time.Hang("HANG: unit_runner %s" % " ".join(args)) from exc
+
+    @staticmethod
+    def units(res):
+        return [l.split(" ", 1)[1] for l in res.stdout.splitlines() if l.startswith("UNIT ")]
+
+    def test_a_dir_named_by_module_in_runs_by_module(self):
+        res = self.runner("--list", "--by-module-in", "tests/lab_x")
+        self.assertEqual(["tests/lab_x/test_x.py", "tests/lab_x/test_x2.py", "tests/lab_y"],
+                         self.units(res), res.stdout + res.stderr)
+        # each module runs alone, from its own directory as the dir unit did
+        res = self.runner("--by-module-in", "tests/lab_x", "--workers", "2")
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        lines = [l.split(" -- ")[0] for l in strip_secs(res.stdout.splitlines())]
+        for unit in ("tests/lab_x/test_x.py", "tests/lab_x/test_x2.py", "tests/lab_y"):
+            self.assertIn("UNIT %s Ns GREEN tests=1 fail=0" % unit, lines)
+        # without the switch the directory stays one unit
+        self.assertEqual(["tests/lab_x", "tests/lab_y"], self.units(self.runner("--list")))
+        # the module form of a dir station over files (top root) splits the same way
+        res = subprocess.run(
+            [sys.executable, RUNNER, "--root", self.root, "--by", "dir", "--include",
+             "tests/*/test_*.py", "--by-module-in", "tests/kit", "--list"],
+            capture_output=True, text=True, timeout=4 * kit_time.HANG)
+        self.assertEqual(["tests/kit/test_a.py", "tests/kit/test_b.py", "tests/kit/test_c.py",
+                          "tests/kit/test_guard.py", "tests/lab_x", "tests/lab_y"],
+                         self.units(res), res.stdout + res.stderr)
+        # only a dir station splits its dirs
+        res = subprocess.run(
+            [sys.executable, RUNNER, "--root", self.root, "--by", "file", "--include",
+             "tests/*/test_*.py", "--by-module-in", "tests/kit", "--list"],
+            capture_output=True, text=True, timeout=4 * kit_time.HANG)
+        self.assertEqual(2, res.returncode, res.stdout + res.stderr)
+        # the register hands the switch on and refuses one it cannot read
+        st = _lab_station(parallel={"by": "dir", "workers": 2, "slot_env": "SOUL2ME_LAB_SLOT",
+                                    "by_module_in": ["tests/lab_x"]})
+        _write_register(self.root, st)
+        plan = register.build_plan(self.root, "release", None, files=["scripts/a.py"],
+                                   slots=["0", "1"])
+        argv = plan["stations"][0]["cmds"][0]["argv"]
+        self.assertIn("--by-module-in=tests/lab_x", argv)
+        proc = subprocess.run(argv + ["--list"], cwd=self.root, capture_output=True, text=True,
+                              timeout=4 * kit_time.HANG)
+        self.assertEqual(["tests/lab_x/test_x.py", "tests/lab_x/test_x2.py", "tests/lab_y"],
+                         self.units(proc), proc.stdout + proc.stderr)
+        for par in ({"by": "dir", "by_module_in": "tests/lab_x"},
+                    {"by": "dir", "by_module_in": [""]},
+                    {"by": "module", "by_module_in": ["tests/lab_x"]}):
+            _write_register(self.root, _lab_station(parallel=par))
+            with self.assertRaisesRegex(register.RegisterError, "by_module_in"):
+                register.load_register(self.root)
+
+    def test_a_dir_with_test_subpackages_is_refused_by_module(self):
+        # discover on the directory ran the tests of its subpackages; the
+        # modules directly in it would not -- the runner refuses, never drops them
+        write(self.root, "tests/lab_x/sub/__init__.py", "")
+        write(self.root, "tests/lab_x/sub/test_s.py", TEST.format(head=""))
+        res = self.runner("--list", "--by-module-in", "tests/lab_x")
+        self.assertEqual(2, res.returncode, res.stdout + res.stderr)
+        self.assertIn("tests/lab_x/sub", res.stderr)
+        self.assertIn("subpackage", res.stderr)
+        with self.assertRaisesRegex(ValueError, "subpackage"):
+            unit_runner.units(self.root, "dir", ["tests/lab_*"], top="unit",
+                              by_module_in=["tests/lab_x"])
+        # without the switch the directory stays one unit, its subpackage with it
+        self.assertEqual(["tests/lab_x", "tests/lab_y"], self.units(self.runner("--list")))
+
+    def test_a_module_unit_is_selected_and_reused_by_itself(self):
+        # the support package reaches test_x only, not its neighbour test_x2
+        res = self.runner("--list", "--by-module-in", "tests/lab_x", "--select", "imports",
+                          "--changed=tests/support/helper.py")
+        self.assertEqual(["tests/lab_x/test_x.py"], self.units(res), res.stdout + res.stderr)
+        self.assertIn("selected 1 of 3 units", res.stdout)
+        # a helper of the directory reaches its modules, as it reached the directory
+        res = self.runner("--list", "--by-module-in", "tests/lab_x", "--select", "imports",
+                          "--changed=tests/lab_x/_setup.py")
+        self.assertEqual(["tests/lab_x/test_x.py", "tests/lab_x/test_x2.py"], self.units(res))
+        # the key command gets the module units as <dir>/<module>.py; equal keys serve
+        write(self.root, "scripts/argv_key.py", ARGV_KEY)
+        key = "--reuse-key=" + json.dumps([sys.executable,
+                                           os.path.join(self.root, "scripts/argv_key.py")])
+        env = {"MECLAW_PIPELINE_DB": os.path.join(self.root, "state", "pipeline.db")}
+        for _ in range(2):
+            res = self.runner("--by-module-in", "tests/lab_x", "--station", "lab", key, env=env)
+            self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        with open(os.path.join(self.root, "scripts", "keyargs.log"), encoding="utf-8") as fh:
+            self.assertEqual(["tests/lab_x/test_x.py", "tests/lab_x/test_x2.py", "tests/lab_y"],
+                             json.loads(fh.readline()))
+        lines = [l.split(" -- ")[0] for l in strip_secs(res.stdout.splitlines())]
+        self.assertIn("UNIT tests/lab_x/test_x.py Ns CACHED tests=1 fail=0", lines)
+        self.assertIn("UNIT tests/lab_x/test_x2.py Ns CACHED tests=1 fail=0", lines)
+        self.assertEqual({"ran": 0, "cached": 3}, {k: v for k, v in
+                         unit_runner.reuse_counts(res.stdout).items() if k != "saved_s"})
+
+
+KEY_SCRIPT = '''import hashlib, sys
+for unit in sys.argv[1:]:
+    with open(unit, "rb") as fh:
+        print(unit, hashlib.sha256(fh.read()).hexdigest())
+'''
+
+# a unit that leaves a mark each time it runs: a CACHED unit leaves none
+MARK = "open(os.path.join(os.path.dirname(__file__), 'ran.log'), 'a').write(__name__ + chr(10))"
+
+
+class ReuseBase(Runner):
+    """d82 satkit (#1695): the runner asks the kit's store before each
+    unit (its own table `unit_reuse`, created here, never by cache.py): an equal
+    key, GREEN, at most seven days old -- the unit is CACHED and does not run.
+    Only GREEN is stored; `--full` asks no store; the station's numbers stand in
+    one `UNIT-REUSE` line and in the jsonl."""
+
+    def setUp(self):
+        super().setUp()
+        self.db = os.path.join(self.root, "state", "pipeline.db")
+        write(self.root, "scripts/unit_key.py", KEY_SCRIPT)
+        case(self.root, "tests/test_a.py", MARK)
+        case(self.root, "tests/test_b.py", MARK)
+
+    def reuse(self, *extra):
+        key = json.dumps([sys.executable, os.path.join(self.root, "scripts/unit_key.py")])
+        return self.run_runner("--by", "file", "--include", "tests/test_*.py",
+                               "--station", "lab", "--run-id", "r-%d" % len(self.marks()),
+                               "--reuse-key=" + key, *extra,
+                               env={"MECLAW_PIPELINE_DB": self.db})
+
+    def marks(self):
+        path = os.path.join(self.root, "tests", "ran.log")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().split()
+
+    def rows(self):
+        db = unit_runner.reuse_open(self.db)
+        try:
+            return [dict(r) for r in db.execute(
+                "SELECT station, unit, verdict FROM unit_reuse ORDER BY unit")]
+        finally:
+            db.close()
+
+
+class Reuse(ReuseBase):
+    """The runner's own side of the reuse per unit (a run by hand)."""
+
+    def test_a_unit_with_an_equal_key_is_served_from_the_store(self):
+        res = self.reuse()
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(["tests.test_a", "tests.test_b"], sorted(self.marks()))
+        res = self.reuse()
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(2, len(self.marks()), "a CACHED unit ran")
+        lines = [l.split(" -- ")[0] for l in strip_secs(res.stdout.splitlines())]
+        self.assertIn("UNIT tests/test_a.py Ns CACHED tests=1 fail=0", lines)
+        self.assertIn("UNIT tests/test_b.py Ns CACHED tests=1 fail=0", lines)
+        self.assertIn("UNIT-SUMMARY 2/2 Ns GREEN", lines)
+        # another key (the repository's command says so) runs the unit again
+        case(self.root, "tests/test_b.py", MARK, "pass")
+        res = self.reuse()
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(["tests.test_a", "tests.test_b", "tests.test_b"], sorted(self.marks()))
+        # a key command that fails serves nothing: every unit runs (fail-safe)
+        res = self.run_runner("--by", "file", "--include", "tests/test_*.py", "--station", "lab",
+                              "--reuse-key=" + json.dumps([sys.executable, "-c", "raise SystemExit(3)"]),
+                              env={"MECLAW_PIPELINE_DB": self.db})
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(5, len(self.marks()))
+        self.assertIn("reuse: key command failed", res.stdout)
+
+    def test_only_green_units_are_stored(self):
+        case(self.root, "tests/test_b.py", MARK + "; self.assertEqual(1, 2)")
+        for _ in range(2):
+            res = self.reuse()
+            self.assertEqual(1, res.returncode, res.stdout + res.stderr)
+        # the RED unit ran both times, the GREEN one once
+        self.assertEqual(["tests.test_a", "tests.test_b", "tests.test_b"], sorted(self.marks()))
+        self.assertEqual([{"station": "lab", "unit": "tests/test_a.py", "verdict": "GREEN"}],
+                         self.rows())
+        db = unit_runner.reuse_open(self.db)
+        try:
+            with self.assertRaisesRegex(ValueError, "only .*GREEN.* are stored"):
+                unit_runner.reuse_record(db, "meclaw", "lab", {"tests/test_b.py": "k"},
+                                         [{"unit": "tests/test_b.py", "verdict": "GREEN",
+                                           "secs": 1.0, "tests": 1}], "r", verdicts=("RED",))
+        finally:
+            db.close()
+
+    def test_full_asks_no_store(self):
+        self.assertEqual(0, self.reuse().returncode)
+        res = self.reuse("--full")
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(4, len(self.marks()), "--full served a unit from the store")
+        self.assertNotIn("CACHED", res.stdout)
+        self.assertIn("UNIT-REUSE ran=2 cached=0 saved=0.0s -- full: the store is not asked",
+                      res.stdout)
+
+    def test_the_receipt_counts_ran_cached_and_saved_seconds(self):
+        jsonl = os.path.join(self.root, "out.jsonl")
+        self.assertEqual(0, self.reuse().returncode)
+        first = {r["unit"]: r["secs"] for r in self._stored()}
+        case(self.root, "tests/test_b.py", MARK, "pass")
+        res = self.reuse("--jsonl", jsonl)
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        counts = unit_runner.reuse_counts(res.stdout)
+        self.assertEqual({"ran": 1, "cached": 1, "saved_s": round(first["tests/test_a.py"], 1)},
+                         counts)
+        with open(jsonl, encoding="utf-8") as fh:
+            rows = [json.loads(l)["data"] for l in fh]
+        cached = [r for r in rows if r["verdict"] == "CACHED"]
+        self.assertEqual(["tests/test_a.py"], [r["part"] for r in cached])
+        self.assertEqual(first["tests/test_a.py"], cached[0]["saved_s"])
+        for r in rows:
+            events.validate("test_result", "note", r)
+        self.assertIsNone(unit_runner.reuse_counts("UNIT-SUMMARY 1/1 0.1s GREEN"))
+
+    def test_a_green_unit_of_another_repo_is_not_served(self):
+        # the store is the machine's, shared by every repository: a GREEN unit
+        # serves only the repository it ran in (as the kit's cache, cache.lookup)
+        self.assertEqual(0, self.reuse().returncode)
+        db = unit_runner.reuse_open(self.db)
+        try:
+            rows = [dict(r) for r in db.execute("SELECT * FROM unit_reuse ORDER BY unit")]
+            # a tree without a register is the core's
+            self.assertEqual({"meclaw"}, {r["repo"] for r in rows})
+            keys = {r["unit"]: r["key"] for r in rows}
+            with store.tx(db):
+                db.execute("UPDATE unit_reuse SET repo='soul2me'")
+            self.assertEqual({}, unit_runner.reuse_lookup(db, "meclaw", "lab", keys))
+            self.assertEqual(sorted(keys),
+                             sorted(unit_runner.reuse_lookup(db, "soul2me", "lab", keys)))
+            for fn in (lambda: unit_runner.reuse_lookup(db, "", "lab", keys),
+                       lambda: unit_runner.reuse_record(db, None, "lab", keys, [], "r")):
+                with self.assertRaisesRegex(ValueError, "repo"):
+                    fn()
+        finally:
+            db.close()
+        res = self.reuse()
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(4, len(self.marks()), "a GREEN unit of another repository was served")
+        # --reuse-repo names the repository of a run by hand
+        res = self.reuse("--reuse-repo", "soul2me")
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(4, len(self.marks()), "the repository's own GREEN unit ran")
+
+    def _stored(self):
+        db = unit_runner.reuse_open(self.db)
+        try:
+            return [dict(r) for r in db.execute("SELECT unit, secs FROM unit_reuse")]
+        finally:
+            db.close()
+
+    def test_an_entry_older_than_seven_days_is_not_served(self):
+        now = store.now()
+        at = store.parse_at(now)
+        stamp = lambda d: (at - d).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+        db = unit_runner.reuse_open(self.db)
+        try:
+            green = lambda u: {"unit": u, "verdict": "GREEN", "secs": 2.0, "tests": 1}  # noqa: E731
+            unit_runner.reuse_record(db, "meclaw", "lab", {"tests/test_a.py": "ka"}, [green("tests/test_a.py")],
+                                     "old", at=stamp(datetime.timedelta(days=7, seconds=1)))
+            unit_runner.reuse_record(db, "meclaw", "lab", {"tests/test_b.py": "kb"}, [green("tests/test_b.py")],
+                                     "young", at=stamp(datetime.timedelta(days=7)))
+            # an entry stamped after now (another machine's clock) is never served
+            unit_runner.reuse_record(db, "meclaw", "lab", {"tests/test_c.py": "kc"},
+                                     [green("tests/test_c.py")], "ahead",
+                                     at=stamp(-datetime.timedelta(seconds=1)))
+            keys = {"tests/test_a.py": "ka", "tests/test_b.py": "kb", "tests/test_c.py": "kc"}
+            self.assertEqual(["tests/test_b.py"],
+                             sorted(unit_runner.reuse_lookup(db, "meclaw", "lab", keys, now)))
+            # another station, another key: no hit
+            self.assertEqual({}, unit_runner.reuse_lookup(db, "meclaw", "unit", keys, now))
+            self.assertEqual({}, unit_runner.reuse_lookup(db, "meclaw", "lab",
+                                                          {"tests/test_b.py": "x"}, now))
+            # the runner itself takes its time from the store: the old entry runs
+            real = {"tests/test_a.py": None, "tests/test_b.py": None}
+            proc = subprocess.run([sys.executable, os.path.join(self.root, "scripts/unit_key.py"),
+                                   *real], cwd=self.root, capture_output=True, text=True,
+                                  timeout=kit_time.HANG)
+            real = dict(l.split(" ", 1) for l in proc.stdout.splitlines())
+            unit_runner.reuse_record(db, "meclaw", "lab", real, [green("tests/test_a.py")], "old",
+                                     at=stamp(datetime.timedelta(days=8)))
+            unit_runner.reuse_record(db, "meclaw", "lab", real, [green("tests/test_b.py")], "young",
+                                     at=stamp(datetime.timedelta(days=6)))
+        finally:
+            db.close()
+        res = self.reuse()
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(["tests.test_a"], self.marks())
+
+
+class CoordinatorReuse(ReuseBase):
+    """d82 satkit (#1695): the store is the coordinator's, not the
+    lane's. The register asks the repository's key command in the tree of the
+    run and the kit's store at plan time and hands the runner the units with an
+    equal GREEN key (`--reuse-hits`); the runner touches no store of its lane,
+    and after the run the coordinator stores the GREEN units from the station log."""
+
+    def setUp(self):
+        super().setUp()
+        self.coord = os.path.join(self.root, "state", "coordinator.db")
+        _write_register(self.root, _station(
+            name="unit", inputs=["tests/**"], parallel=None,
+            cmds=[{"argv": ["{python}", "{pipeline}/unit_runner.py", "--root", "{root}",
+                            "--by", "file", "--include", "tests/test_*.py"], "cwd": "{root}"}],
+            reuse={"key": ["{python}", "{root}/scripts/unit_key.py"]}))
+
+    def lane_run(self, lane, run, full=False):
+        plan = register.build_plan(self.root, "strand", None, files=["tests/test_a.py"],
+                                   reuse_store=self.coord, full=full)
+        argv = plan["stations"][0]["cmds"][0]["argv"] + ["--run-id", run]
+        proc = subprocess.run(argv, cwd=self.root, capture_output=True, text=True,
+                              timeout=4 * kit_time.HANG,
+                              env=dict(os.environ, MECLAW_PIPELINE_DB=os.path.join(
+                                  self.root, "state", "lane-%s.db" % lane)))
+        return plan, proc
+
+    def coordinator_rows(self):
+        db = unit_runner.reuse_open(self.coord)
+        try:
+            return [dict(r) for r in db.execute(
+                "SELECT station, unit, verdict, run FROM unit_reuse ORDER BY unit")]
+        finally:
+            db.close()
+
+    def test_a_second_run_on_another_lane_is_served_from_the_store(self):
+        plan, res = self.lane_run("a", "r1")
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(["tests.test_a", "tests.test_b"], sorted(self.marks()))
+        self.assertIn("unit: reuse per unit, key: {python} {root}/scripts/unit_key.py -- "
+                      "0 of 2 units from the store", " ".join(plan["notes"]))
+        # the lane's own store is never asked nor written
+        self.assertFalse(os.path.exists(os.path.join(self.root, "state", "lane-a.db")))
+        # the coordinator stores the GREEN units from the station log that comes back
+        self.assertEqual(2, register.reuse_after(plan["stations"][0], res.stdout, "r1",
+                                                 store_path=self.coord))
+        self.assertEqual(["r1", "r1"], [r["run"] for r in self.coordinator_rows()])
+        # a second run on another lane: served from the coordinator's store
+        plan, res = self.lane_run("b", "r2")
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(2, len(self.marks()), "a unit of the store ran again")
+        self.assertIn("UNIT-REUSE ran=0 cached=2", res.stdout)
+        self.assertIn("2 of 2 units from the store", " ".join(plan["notes"]))
+        self.assertEqual(0, register.reuse_after(plan["stations"][0], res.stdout, "r2",
+                                                 store_path=self.coord))
+        # the lane checks the key itself: a unit whose tree differs on the lane runs
+        plan, _ = self.lane_run("c", "r3-plan")
+        case(self.root, "tests/test_b.py", MARK, "pass")
+        argv = plan["stations"][0]["cmds"][0]["argv"]
+        res = subprocess.run(argv, cwd=self.root, capture_output=True, text=True,
+                             timeout=4 * kit_time.HANG)
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(["tests.test_a", "tests.test_b", "tests.test_b"], sorted(self.marks()))
+        # only GREEN comes back into the store; a RED unit never does
+        case(self.root, "tests/test_b.py", MARK + "; self.assertEqual(1, 2)")
+        plan, res = self.lane_run("d", "r4")
+        self.assertEqual(1, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(0, register.reuse_after(plan["stations"][0], res.stdout, "r4",
+                                                 store_path=self.coord))
+        self.assertEqual(["r1", "r1"], [r["run"] for r in self.coordinator_rows()])
+
+    def test_full_plans_ask_no_store(self):
+        plan, res = self.lane_run("a", "r1")
+        register.reuse_after(plan["stations"][0], res.stdout, "r1", store_path=self.coord)
+        plan, res = self.lane_run("b", "r2", full=True)
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertIn("--full", plan["stations"][0]["cmds"][0]["argv"])
+        self.assertEqual(4, len(self.marks()), "the full pass served a unit from the store")
+        self.assertIn("reuse per unit, key: {python} {root}/scripts/unit_key.py -- full: "
+                      "the store is not asked", " ".join(plan["notes"]))
+        # its GREEN goes into the store all the same
+        self.assertEqual(2, register.reuse_after(plan["stations"][0], res.stdout, "r2",
+                                                 store_path=self.coord))
+
+    def test_the_night_switch_asks_no_store(self):
+        # the plan way -- MECLAW_SATELLITE_FULL=1 in the planner's
+        # environment is the night's full pass: no store, every unit runs.
+        plan, res = self.lane_run("a", "r1")
+        register.reuse_after(plan["stations"][0], res.stdout, "r1", store_path=self.coord)
+        plan = register.build_plan(self.root, "strand", None, files=["tests/test_a.py"],
+                                   reuse_store=self.coord,
+                                   environ={"MECLAW_SATELLITE_FULL": "1"})
+        argv = plan["stations"][0]["cmds"][0]["argv"]
+        self.assertIn("--full", argv)
+        self.assertIn("--reuse-hits={}", argv)
+        self.assertIn("full: the store is not asked", " ".join(plan["notes"]))
+        res = subprocess.run(argv + ["--run-id", "r2"], cwd=self.root, capture_output=True,
+                             text=True, timeout=4 * kit_time.HANG)
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(4, len(self.marks()), "the night's pass served a unit from the store")
+
+    def plan_notes(self, mode="strand", **kw):
+        plan = register.build_plan(self.root, mode, None, files=["tests/test_a.py"],
+                                   reuse_store=self.coord, **kw)
+        return plan["stations"][0]["cmds"][0]["argv"], " ".join(plan["notes"])
+
+    def test_the_coordinator_keeps_repositories_apart(self):
+        plan, res = self.lane_run("a", "r1")
+        self.assertIn("--reuse-repo=coding", plan["stations"][0]["cmds"][0]["argv"])
+        self.assertEqual(2, register.reuse_after(plan["stations"][0], res.stdout, "r1",
+                                                 store_path=self.coord))
+        db = unit_runner.reuse_open(self.coord)
+        try:
+            self.assertEqual({"coding"}, {r["repo"] for r in db.execute(
+                "SELECT repo FROM unit_reuse")})
+        finally:
+            db.close()
+        # a station log without its repository is never stored (fail closed)
+        bare = dict(plan["stations"][0], cmds=[
+            dict(c, argv=[a for a in c["argv"] if not a.startswith("--reuse-repo=")])
+            for c in plan["stations"][0]["cmds"]])
+        self.assertEqual(0, register.reuse_after(bare, res.stdout, "r1b", store_path=self.coord))
+        # the same tree and keys under another register word: no unit from the store
+        path = os.path.join(self.root, "pipeline", "stations.json")
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        doc["repo"] = "soul2me"
+        write(self.root, "pipeline/stations.json", json.dumps(doc) + "\n")
+        argv, notes = self.plan_notes()
+        self.assertIn("--reuse-repo=soul2me", argv)
+        self.assertIn("0 of 2 units from the store", notes)
+
+    def test_release_and_ci_ask_no_store(self):
+        # release and ci select nothing (every station, every unit) -- and serve
+        # nothing from the store: a release proves its own run
+        plan, res = self.lane_run("a", "r1")
+        register.reuse_after(plan["stations"][0], res.stdout, "r1", store_path=self.coord)
+        self.assertIn("2 of 2 units from the store", self.plan_notes()[1])
+        for mode in ("release", "ci"):
+            argv, notes = self.plan_notes(mode)
+            self.assertIn("--full", argv)
+            self.assertIn("--reuse-hits={}", argv)
+            self.assertIn("%s: the store is not asked" % mode, notes)
+            res = subprocess.run(argv + ["--run-id", "r-" + mode], cwd=self.root,
+                                 capture_output=True, text=True, timeout=4 * kit_time.HANG)
+            self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assertEqual(6, len(self.marks()), "a release or ci pass served a unit from the store")
+
+    def test_the_runner_line_names_why_the_store_is_not_asked(self):
+        # D82 close (#1712): the runner said "full" for release, ci and cache off
+        for mode in ("release", "ci"):
+            argv, _notes = self.plan_notes(mode)
+            res = subprocess.run(argv + ["--run-id", "w-" + mode], cwd=self.root,
+                                 capture_output=True, text=True, timeout=4 * kit_time.HANG)
+            self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+            self.assertIn("-- %s: the store is not asked" % mode, res.stdout)
+
+    def test_cache_off_asks_no_store(self):
+        # `gate --cache off` reaches the satellite's planner as `cache=` (gate.parse
+        # reads MECLAW_GATE_CACHE; the planner reads no cache variable itself)
+        plan, res = self.lane_run("a", "r1")
+        register.reuse_after(plan["stations"][0], res.stdout, "r1", store_path=self.coord)
+        for kw in ({"cache": "off", "environ": {}},
+                   {"cache": " off ", "environ": {"MECLAW_GATE_CACHE": "on"}}):
+            argv, notes = self.plan_notes(**kw)
+            self.assertIn("--full", argv, kw)
+            self.assertIn("--reuse-hits={}", argv, kw)
+            self.assertIn("cache off: the store is not asked", notes, kw)
+        # on (or unset) still serves
+        for kw in ({"cache": "on", "environ": {}}, {"environ": {}},
+                   {"environ": {"MECLAW_GATE_CACHE": "off"}}):
+            self.assertIn("2 of 2 units from the store", self.plan_notes(**kw)[1], kw)
 
 
 if __name__ == "__main__":

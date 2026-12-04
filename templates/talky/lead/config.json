@@ -1,7 +1,7 @@
 {
   "cell": {
     "type": "ref",
-    "template": "lead@3.0.0"
+    "template": "lead@3.1.0"
   },
   "override_params": {
     "lead": {

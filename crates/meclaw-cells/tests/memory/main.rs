@@ -13,6 +13,7 @@ pub mod gh1323_a_correction_closes_one_axis;
 pub mod gh1664_a_recalled_episode_hands_its_reference_on;
 pub mod gh1664_an_episode_names_its_row_on_the_wall;
 pub mod gh1664_the_close_holds_the_episodes_against_the_wall;
+pub mod gh1727_a_dream_pass_reaches_the_store;
 pub mod gh948_a_subject_query_obeys_the_round;
 pub mod gh948_a_taken_alias_is_not_rebound;
 pub mod gh948_an_alias_from_outside_canonicalizes_facts;

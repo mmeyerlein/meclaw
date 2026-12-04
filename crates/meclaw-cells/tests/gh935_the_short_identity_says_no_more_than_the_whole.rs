@@ -2,27 +2,32 @@
 //!
 //! `affinity/brief` serves a fifth person slot, `identity_short`: names and kind
 //! in one line, capped at `identity_short_max` characters. It is cut from the
-//! `identity` document the SAME request already built under the disclosure rows
-//! of the SAME round, and from nothing else, so it can never name what the full
-//! slot of that round would not.
+//! `identity` slot the SAME request already built under the disclosure rows of
+//! the SAME round, and from nothing else, so it can never name what the full
+//! slot of that round would not. Since GH #1553 the names are entries of class
+//! `name`, each readable by the rounds its `audience_set` covers (R-AF-3) once
+//! `entry:name` is released.
 //!
 //! What is pinned here, through the SHIPPED `brief` script over stdin, one phase
 //! per run, with the store's answers handed back the way the hive's internal
 //! `./store -> ./brief` edge hands them back (the driver of
 //! `gh864_a_brief_carries_each_persona_once.rs`):
 //!
-//! (a) a round that was released the first name only finds neither the last
+//! (a) a round that may read the first name only finds neither the last
 //!     name, the middle name nor the nickname in `identity_short` (nor in
 //!     `identity`), and every word of the short line stands in the full slot of
 //!     the same answer;
-//! (b) no released name, no `identity_short` slot -- a bare kind names nobody;
+//! (b) no released name, no `identity_short` slot -- a bare kind names nobody,
+//!     even while another slot (`peer`) is served;
 //! (c) the cap `identity_short_max` (default 400) cuts at a word boundary;
 //! (d) a request for `["identity"]` alone is answered byte for byte as before
 //!     the short slot existed: `fixtures/gh935_brief_identity_3_6_2.json` is the
 //!     answer the `affinity@3.6.2` brief script produced for this very request
 //!     (script_inline as of commit e3f9f0e2c, sha256 prefix cfd94758adf7a39c),
 //!     generated once by running that script under python3 with the same
-//!     store answers this driver hands back;
+//!     store answers this driver hands back -- minus exactly the `motivations`
+//!     field that left with the AIeOS document (OR-D51-6), which the test
+//!     takes out of the golden before comparing;
 //! (e) `brain` together with `identity_short` is refused whole as
 //!     `slots_conflict`, like `brain` together with `identity` (GH #488).
 
@@ -85,10 +90,12 @@ fn store_reply(asked: &Value, rows: Value) -> Value {
     })
 }
 
-/// One entity, trust `known`, and the field paths released to everyone.
+/// One entity, trust `known`, the field paths released to everyone, and the
+/// entries of the person (GH #1553: names are entries of class `name`).
 struct Store {
     entity: Value,
     released: Vec<&'static str>,
+    entries: Vec<Value>,
 }
 
 impl Store {
@@ -118,25 +125,56 @@ impl Store {
                     })
                     .collect(),
             ),
+            // The brief filters by subject, class, status and round itself.
+            ("select", "entries") => Value::Array(self.entries.clone()),
             ("traverse", _) => json!([]),
             other => panic!("the brief asked the store for something unexpected: {other:?} {op}"),
         }
     }
 }
 
-/// Jonas Peter Berg, called Jo: four name parts, so a released part and a
-/// withheld one can be told apart.
+/// One `name` entry of Jonas, valid, said in `round` (R-AF-3: the round asking
+/// reads it only when it is a subset of `round`).
+fn name(part: &str, text: &str, round: &[&str]) -> Value {
+    json!({
+        "id": format!("name-{part}"), "entity_ref": SUBJECT, "class": "name",
+        "value": json!({"part": part, "text": text}).to_string(),
+        "origin": "said", "status": "valid",
+        "audience_set": json!(round).to_string(),
+        "release": "companion", "purpose": json!(["conduct"]).to_string(),
+        "supersedes": "", "superseded_by": "",
+        "valid_from": "", "valid_until": "", "expires_at": "",
+        "recorded_at": format!("2026-09-25T00:00:0{}Z", ["first", "middle", "last", "nickname"]
+            .iter().position(|p| *p == part).unwrap_or(0)),
+    })
+}
+
+/// Jonas Peter Berg, called Jo: four name parts, each an entry said in the
+/// round asking, so a released part and a withheld one can be told apart.
 fn jonas(released: &[&'static str]) -> Store {
-    let aieos = json!({
-        "identity": {"names": {"first": "Jonas", "middle": "Peter", "last": "Berg",
-                               "nickname": "Jo"}},
-        "motivations": {"core_drive": "keep the choir singing"},
-        "interests": {"hobbies": ["choir"]}
-    });
+    jonas_named(released, &[ASKER, SUBJECT])
+}
+
+/// Jonas with the first name said in the round asking and the other three
+/// parts said in a smaller round (the asker alone) -- the round asking may read
+/// the first name only, whatever the release of the class says.
+fn jonas_first_only(released: &[&'static str]) -> Store {
+    let mut store = jonas_named(released, &[ASKER]);
+    store.entries[0] = name("first", "Jonas", &[ASKER, SUBJECT]);
+    store
+}
+
+fn jonas_named(released: &[&'static str], round: &[&str]) -> Store {
     Store {
         entity: json!({"entity_id": SUBJECT, "kind": "person", "display_name": "Jonas Berg",
-                       "status": "active", "aieos": aieos.to_string(), "mx": "{}"}),
+                       "status": "active", "mx": "{}"}),
         released: released.to_vec(),
+        entries: vec![
+            name("first", "Jonas", round),
+            name("middle", "Peter", round),
+            name("last", "Berg", round),
+            name("nickname", "Jo", round),
+        ],
     }
 }
 
@@ -208,7 +246,7 @@ fn a_name_the_round_was_not_given_is_not_in_the_short_line() {
     }
     let ans = brief(
         json!(["identity", "identity_short"]),
-        &jonas(&["aieos.identity.names.first", "aieos.motivations"]),
+        &jonas_first_only(&["entry:name", "entry:core"]),
         &[],
     );
     assert_eq!(short_of(&ans), "Jonas (person)", "{ans}");
@@ -239,26 +277,33 @@ fn without_a_released_name_there_is_no_short_slot() {
     if !shipped() {
         return;
     }
-    let ans = brief(
-        json!(["identity", "identity_short"]),
-        &jonas(&["aieos.motivations"]),
-        &[],
-    );
+    // GH #1553: a person's identity is its names and kind; without a released
+    // name there is nothing of it to serve. What WAS released (the person's
+    // meclaw address, `mx.peer`) is served in its slot, and no short line.
+    let mut store = jonas(&["entry:core", "mx.peer"]);
+    store.entity["mx"] = json!(json!({"peer": {"node": "/peers/jonas"}}).to_string());
+    let ans = brief(json!(["peer", "identity_short"]), &store, &[]);
     assert!(
-        ans["system"]["identity"].is_object(),
-        "the full slot carries what was released: {ans}"
+        ans["system"]["peer"].is_object(),
+        "the slot of what was released is served: {ans}"
     );
     assert!(
         ans["system"].get("identity_short").is_none()
             && tool_pack(&ans).get("identity_short").is_none(),
         "a bare kind names nobody -- no `identity_short` slot: {ans}"
     );
-    // Asked for alone, there is nothing to serve: the brief refuses.
-    let alone = brief(
-        json!(["identity_short"]),
-        &jonas(&["aieos.motivations"]),
+    let full = brief(
+        json!(["identity", "identity_short"]),
+        &jonas(&["entry:core"]),
         &[],
     );
+    assert!(
+        full.get("system")
+            .is_none_or(|s| s.get("identity_short").is_none()),
+        "no name, no short line beside the full slot either: {full}"
+    );
+    // Asked for alone, there is nothing to serve: the brief refuses.
+    let alone = brief(json!(["identity_short"]), &jonas(&["entry:core"]), &[]);
     assert!(
         alone
             .get("system")
@@ -314,14 +359,28 @@ fn an_identity_request_is_answered_byte_for_byte_as_before() {
     }
     let ans = brief(
         json!(["identity"]),
-        &jonas(&["aieos.identity.names", "aieos.motivations"]),
+        &jonas(&["entry:name", "entry:core"]),
         &[],
     );
-    let before: Value = serde_json::from_str(IDENTITY_3_6_2).expect("fixture JSON");
+    let mut before: Value = serde_json::from_str(IDENTITY_3_6_2).expect("fixture JSON");
+    // GH #1553 (OR-D51-6): `motivations` left with the AIeOS document and has no
+    // successor. The 3.6.2 answer minus exactly that field -- its key in the
+    // slot, its line in the rendering and its member in the tool result's pack
+    // -- is the answer now; every other byte is as before.
+    let gone_pack = r#""motivations": {"core_drive": "keep the choir singing"}, "#;
+    let gone_line = "\nmotivations.core_drive: keep the choir singing";
+    let tool = before["messages"][0]["text"].as_str().unwrap().to_string();
+    assert!(tool.contains(gone_pack), "{tool}");
+    before["messages"][0]["text"] = json!(tool.replacen(gone_pack, "", 1));
+    let slot = before["system"]["identity"].as_object_mut().unwrap();
+    assert!(slot.remove("motivations").is_some());
+    let text = slot["text"].as_str().unwrap().to_string();
+    assert!(text.contains(gone_line), "{text}");
+    slot["text"] = json!(text.replacen(gone_line, "", 1));
     assert_eq!(
         ans["messages"][0]["text"].as_str(),
         before["messages"][0]["text"].as_str(),
-        "the tool result of an `[\"identity\"]` request is the 3.6.2 text, byte for byte"
+        "the tool result of an `[\"identity\"]` request is the 3.6.2 text without the gone field, byte for byte"
     );
     assert_eq!(
         ans, before,

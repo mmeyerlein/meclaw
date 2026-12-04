@@ -210,91 +210,21 @@ fn leaves_over_the_wire_budget_fall_oldest_first_and_are_counted() {
     );
 }
 
-/// A view of the second judge's own ask (`in_second_view`, D54g): the request
-/// and the first verdict ride on the hop, `family` is the target's family.
-fn second_view(family: Value, budget: Option<u64>) -> Value {
+/// GH #1718 (was: GH #1657 fix round 1, review B I2 -- the second judge's call
+/// carries the target's family folded into one leaf `section`, marked
+/// `$replace`): the second judge is gone, so the decider is the one reader of
+/// the folded section (the pins above). A view that arrives on the old lane
+/// `in_second_view` is no lane of the route any more: nothing leaves.
+#[test]
+fn the_old_second_view_lane_opens_nothing() {
     let later = (now_ms() + 3_600_000).to_string();
-    let first = json!({"path": {"choice": "simple", "p": 0.7}}).to_string();
     let mut doc = lane(
         "in_second_view",
-        json!({"state": TEXT, "first": first, "asked_at": later, "second_at": later}),
-        json!({"turn_id": "c-1", "channel": "tg:1", "audience_set": "[\"m-1\"]"}),
+        json!({"state": TEXT, "first": "{}", "asked_at": later, "second_at": later}),
+        json!({"turn_id": "c-1"}),
         json!([]),
     );
-    doc["system"] = json!({
-        "frame": {"text": "now: 2026-11-26T09:00:00+01:00\nweekday: Thursday\ntimezone: Europe/Berlin\nplace: Berlin"},
-        "decide": family
-    });
-    if let Some(b) = budget {
-        doc["budget_tokens"] = json!(b);
-    }
-    doc
-}
-
-/// The family the second judge's call carries for the target `decide`.
-fn second_family(doc: Value) -> Value {
-    let knobs = [
-        ("second_judge", json!("judge_two")),
-        ("sharpen", json!(["path"])),
-    ];
-    let out = run_cell(ROUTE, &knobs, doc).0;
-    out.into_iter()
-        .find(|m| m["header"]["route"] == "judge_two")
-        .unwrap_or_else(|| panic!("no call to the second judge"))["system"]["decide"]
-        .clone()
-}
-
-/// GH #1657 (fix round 1 of the bundle, review B I2): the second judge's
-/// window is a model's lasting system tree. The section of the deciders goes
-/// there folded -- the two named leaves in the form of before (`{text}`, no
-/// `at`), every other leaf in ONE leaf `section` with the lines, the order and
-/// the budget of the first decider's block -- and the family is marked
-/// `$replace`, so a contribution that ended (`until`, gone from the view)
-/// falls out of the judge's tree too: the next view's family is all it holds.
-#[test]
-fn the_second_judge_reads_the_section_folded_and_replaced() {
-    let mut family = with_others();
-    family["presenter"]["at"] = json!("2026-11-26T06:00:00Z");
-    let got = second_family(second_view(family.clone(), None));
-    assert_eq!(
-        got["$replace"],
-        json!(true),
-        "the family holds this view only: {got}"
-    );
-    assert_eq!(
-        got["presenter"],
-        json!({"text": named()["presenter"]["text"]}),
-        "a named leaf keeps its form, without `at`: {got}"
-    );
-    assert_eq!(got["affinity"], named()["affinity"], "{got}");
-    assert_eq!(
-        got["section"]["text"],
-        json!(format!(
-            "{BLOCK}\n- prewarm: the morning news are ready\n- weather: rain from noon\n- timer: the tea timer rings at 09:10"
-        )),
-        "every other leaf in one, oldest first: {got}"
-    );
-    let mut keys: Vec<&String> = got.as_object().expect("a family").keys().collect();
-    keys.sort();
-    assert_eq!(
-        keys,
-        ["$replace", "affinity", "presenter", "section"],
-        "no raw contribution stands in the judge's tree: {got}"
-    );
-
-    // The budget of the first decider's block: no room, nothing shown, counted.
-    let cut = second_family(second_view(family.clone(), Some(1)));
-    let text = cut["section"]["text"].as_str().expect("the section");
-    assert!(!text.contains("- timer:"), "{cut}");
-    assert!(
-        text.contains("...[cut: 0 of 3 contributions shown, 0 of "),
-        "{cut}"
-    );
-
-    // The contributions ended (`until`): the next view has the named leaves
-    // alone, and the `$replace` takes the section out of the judge's tree.
-    let ended = second_family(second_view(named(), None));
-    assert_eq!(ended["$replace"], json!(true), "{ended}");
-    assert!(ended.get("section").is_none(), "{ended}");
-    assert!(ended.get("timer").is_none(), "{ended}");
+    doc["system"] = json!({"decide": with_others()});
+    let out = run_cell(ROUTE, &[("judge_context", json!("1"))], doc).0;
+    assert!(out.is_empty(), "the old lane opens nothing: {out:?}");
 }

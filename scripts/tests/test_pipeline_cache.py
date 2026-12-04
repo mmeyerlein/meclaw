@@ -9,7 +9,9 @@ JSON: no cargo runs here.
 """
 
 import ast
+import contextlib
 import datetime
+import io
 import json
 import os
 import pathlib
@@ -18,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
@@ -498,11 +501,14 @@ class CacheTable(unittest.TestCase):
                          {k: v["key"] for k, v in b.items()})
 
     def test_cache_narrowed_part_never_serves_whole_part(self):
-        """Review Z-I gap C-A: a part run under a narrowed filter
-        (`binary_id(=X) & test(/^m::/)`) is GREEN only for module m. The
-        resolved nextest filter and the narrowing state (on/off, map rev)
-        are in the key, so a later unnarrowed request of the same part
-        (merge gate, integration) misses the cache."""
+        """Review Z-I gap C-A, on the part's own filter (d82 huelle, GH #1685):
+        a part run under a module cut (`binary_id(=X) & test(/^m::/)`) is
+        GREEN only for module m. The cut is the part's own filter and is in
+        its key, so a later whole request of the same part (merge gate,
+        integration) misses the cache. The station filter and the narrowing
+        state are not in the key: a part the narrowed station runs whole has
+        the key of the same part in an unnarrowed station (was: any narrowing
+        state or another map rev moved the key)."""
         root = fixture_tree(self)
         part = "meclaw-cells::gh5_reads_doc"
         whole = tests_station([part])
@@ -515,8 +521,8 @@ class CacheTable(unittest.TestCase):
         k_whole = self.keys(root, simple_plan([whole]))[("tests", part)]["key"]
         k_narrow = self.keys(root, simple_plan([narrowed]))[("tests", part)]["key"]
         self.assertNotEqual(k_whole, k_narrow)
-        self.assertNotEqual(k_whole, self.keys(root, simple_plan([same_filter_on]))[("tests", part)]["key"])
-        self.assertNotEqual(k_narrow, self.keys(root, simple_plan([other_map]))[("tests", part)]["key"])
+        self.assertEqual(k_whole, self.keys(root, simple_plan([same_filter_on]))[("tests", part)]["key"])
+        self.assertEqual(k_narrow, self.keys(root, simple_plan([other_map]))[("tests", part)]["key"])
         self.assertEqual(k_whole, self.keys(root, simple_plan([dict(whole)]))[("tests", part)]["key"])
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -531,28 +537,366 @@ class CacheTable(unittest.TestCase):
                            "lane-b", now)
         self.assertEqual([h["part"] for h in hit], [part])
 
-    def test_narrowed_merge_cache_key_differs_from_unnarrowed(self):
-        """V12 (welle-tb S1 part B, GH #1159): a narrowed and an unnarrowed
-        merge never share a key -- also when the narrowed merge replaced no
-        rdeps and so planned the very filter of the unnarrowed one. The
-        narrowing state of a narrowed merge (`narrow.state`) is `on` whenever
-        the merge was narrowed with a map; an unnarrowed merge carries none."""
+    def test_a_parts_key_ignores_the_station_filter(self):
+        """d82 huelle (GH #1685): the key of a part holds its own filter, not the
+        filter of the station. A part the station runs whole has one key under
+        every filter that runs it whole -- its own binary term, the rdeps of its
+        crate, the floor `all()` minus other binaries, a union with other
+        binaries or with another binary's module cut. A module cut of the part is
+        its own filter, whatever the other terms are. A filter the key cannot
+        read per part (a test predicate bound to no binary) keys the whole
+        station filter: never a hit it cannot prove."""
+        root = fixture_tree(self)
+        part, other = "meclaw-cells::gh5_reads_doc", "meclaw-other::other_t"
+
+        def key(filt):
+            st = tests_station([part, other])
+            st["nextest"] = {"profile": "default", "filter": filt}
+            return self.keys(root, simple_plan([st]))[("tests", part)]["key"]
+
+        whole = key("binary_id(=%s)" % part)
+        for filt in ("rdeps(meclaw-cells)",
+                     "all()",
+                     "all() - (binary_id(=%s))" % other,
+                     "binary_id(=%s) + binary_id(=%s)" % (other, part),
+                     "(binary_id(=%s)) + (binary_id(=%s) & test(/^m::/))" % (part, other),
+                     "rdeps(meclaw-cells) + (binary_id(=%s) & test(/^m::/))" % other):
+            self.assertEqual(whole, key(filt), filt)
+        cut = key("(binary_id(=%s) & test(/^m::/))" % part)
+        self.assertNotEqual(whole, cut)
+        self.assertEqual(cut, key("binary_id(=%s) + (binary_id(=%s) & test(/^m::/))" % (other, part)))
+        self.assertEqual(cut, key("(binary_id(=%s) & test(/^m::/)) + (binary_id(=%s) & test(/^n::/))"
+                                  % (part, other)))
+        self.assertNotEqual(cut, key("(binary_id(=%s) & test(/^n::/))" % part))
+        minus = key("all() - ((binary_id(=%s) & test(/^m::/)))" % part)
+        self.assertNotEqual(whole, minus)
+        self.assertNotEqual(cut, minus)
+        loose = key("(binary_id(=%s)) - test(/webkit/)" % part)
+        self.assertNotEqual(whole, loose)
+        self.assertNotEqual(loose, key("(binary_id(=%s) + binary_id(=%s)) - test(/webkit/)"
+                                       % (part, other)))
+
+    def test_a_parts_key_ignores_the_map_stand(self):
+        """d82 huelle (GH #1685): the narrowing state and the rev of the coverage
+        map are no input of a part's key. A new night map or a narrowed plan
+        that ran the part with the same own filter keeps its key; only the
+        part's own filter tells a narrowed run from a whole one."""
         root = fixture_tree(self)
         part = "meclaw-cells::gh5_reads_doc"
-        unnarrowed = tests_station([part])
-        unnarrowed["nextest"] = {"profile": "default", "filter": "binary_id(=%s)" % part}
+        st = tests_station([part])
+        st["nextest"] = {"profile": "default", "filter": "binary_id(=%s)" % part}
         term = "stage:merge narrowed parent=0123456789 strand-run=tr-000000000001"
-        same_filter = dict(unnarrowed, select={"narrow": narrow.state(True, "f004e6c36", term)})
-        cut = dict(unnarrowed, nextest={"profile": "default",
-                                        "filter": "(binary_id(=%s) & test(/^m::/))" % part},
-                   select={"narrow": narrow.state(True, "f004e6c36", term)})
-        off = dict(unnarrowed, select={"narrow": narrow.state(False, "", None)})
-        k_off = self.keys(root, simple_plan([unnarrowed]))[("tests", part)]["key"]
-        self.assertEqual(k_off, self.keys(root, simple_plan([off]))[("tests", part)]["key"])
-        for narrowed in (same_filter, cut):
-            self.assertTrue(narrowed["select"]["narrow"]["on"])
-            k = self.keys(root, simple_plan([narrowed]))[("tests", part)]["key"]
-            self.assertNotEqual(k_off, k)
+        k_off = self.keys(root, simple_plan([st]))[("tests", part)]["key"]
+        for state in (narrow.state(False, "", None),
+                      narrow.state(True, "f004e6c36", term),
+                      narrow.state(True, "aaaaaaaaa", term),
+                      {"on": True, "map": "bbbbbbbbb"}):
+            k = self.keys(root, simple_plan([dict(st, select={"narrow": state})]))[("tests", part)]["key"]
+            self.assertEqual(k_off, k, state)
+
+    def _manifests(self, root, ws="0.90.3", own="0.90.3", serde="1.0.210", serde_req="1.0"):
+        """A workspace manifest, a lock and a crate manifest with an inter-crate
+        pin: `ws` the workspace version, `own` the members' lock versions and
+        pins, `serde` a registry crate's locked version."""
+        files = {
+            "Cargo.toml": ('[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n\n'
+                           '[workspace.package]\nversion = "%s"\nedition = "2021"\n\n'
+                           '[workspace.dependencies]\nserde = "%s"\n'
+                           'meclaw-core = { path = "crates/meclaw-core", version = "%s" }\n'
+                           % (ws, serde_req, own)),
+            "Cargo.lock": ('# generated\nversion = 3\n\n'
+                           '[[package]]\nname = "meclaw-cells"\nversion = "%s"\n'
+                           'dependencies = ["meclaw-core", "meclaw-testing"]\n\n'
+                           '[[package]]\nname = "meclaw-core"\nversion = "%s"\n'
+                           'dependencies = ["serde"]\n\n'
+                           '[[package]]\nname = "serde"\nversion = "%s"\n'
+                           'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                           'checksum = "%s"\n' % (own, own, serde, "0" * 64)),
+            "crates/meclaw-cells/Cargo.toml": (
+                '[package]\nname = "meclaw-cells"\nversion.workspace = true\n'
+                'edition = "2021"\n\n[dependencies]\n'
+                'meclaw-core = { path = "../meclaw-core", version = "%s" }\n'
+                'serde = { workspace = true }\n\n[dev-dependencies]\n'
+                'meclaw-testing = { path = "../meclaw-testing", version = "%s" }\n' % (own, own)),
+        }
+        for rel, text in files.items():
+            pathlib.Path(root, rel).write_text(text, encoding="utf-8")
+
+    def _part_key(self, root, part):
+        st = tests_station([part])
+        st["nextest"] = {"profile": "default", "filter": "binary_id(=%s)" % part}
+        return self.keys(root, simple_plan([st]))[("tests", part)]["key"]
+
+    def test_a_version_line_moves_no_key(self):
+        """d82 huelle (GH #1685): manifests enter a part's key version-line
+        neutral, by the rule the narrowing has (`narrow._strip_versions`, V2-A3):
+        the merge point's cut writes the workspace version, the members'
+        versions in Cargo.lock and the inter-crate pins -- no part's key moves.
+        A release run after a green merge gate takes its parts from the cache."""
+        root = fixture_tree(self)
+        part = "meclaw-cells::gh5_reads_doc"
+        self._manifests(root)
+        _git(root, "commit", "-qam", "manifests")
+        before = self._part_key(root, part)
+        self._manifests(root, ws="0.91.0", own="0.91.0")
+        self.assertEqual(before, self._part_key(root, part))
+        _git(root, "commit", "-qam", "cut 0.91.0")
+        self.assertEqual(before, self._part_key(root, part))
+        self._manifests(root, ws="0.91.0", own="0.90.3")
+        self.assertEqual(before, self._part_key(root, part))
+
+    def test_a_foreign_crate_bump_moves_the_key(self):
+        """d82 huelle (GH #1685): only the bump's own values are neutral -- a
+        registry crate locked at another version, or a requirement on it that
+        moved, changes what the part builds against and moves its key."""
+        root = fixture_tree(self)
+        part = "meclaw-cells::gh5_reads_doc"
+        self._manifests(root)
+        _git(root, "commit", "-qam", "manifests")
+        before = self._part_key(root, part)
+        self._manifests(root, serde="1.0.211")
+        locked = self._part_key(root, part)
+        self.assertNotEqual(before, locked)
+        self._manifests(root, serde_req="1.1")
+        self.assertNotEqual(before, self._part_key(root, part))
+        self._manifests(root, ws="0.91.0", own="0.91.0", serde="1.0.211")
+        self.assertEqual(locked, self._part_key(root, part))
+
+    def test_a_tree_station_reads_the_merge_points_writes_neutral(self):
+        """d82 huelle mergeplan (GH #1685): a station keying the whole tree that
+        checks no version reads the merge point's writes neutral
+        (`cache.NEUTRAL_TREE`, `narrow.merge_point_neutral`) -- a raised
+        template version, its pins and the CHANGELOG line move no key of it.
+        The catalogue checks exactly those versions and keeps the raw tree; a
+        hand line moves every key."""
+        root = fixture_tree(self)
+        plan = simple_plan([plain_station("claims", ["python3", "scripts/check_claims.py"]),
+                            plain_station("catalogue", ["python3", "scripts/check_catalogue.py"])])
+
+        def write(voice, line="the cell"):
+            for rel, text in {
+                    "templates/voice/template.json": json.dumps(
+                        {"name": "voice", "version": voice}, indent=2) + "\n",
+                    "docs/voice.md": "# `voice@%s`\n\n%s\n" % (voice, line)}.items():
+                path = pathlib.Path(root) / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "voice %s" % voice)
+            return {k[0]: v["key"] for k, v in self.keys(root, plan).items()}
+
+        self.assertIn("claims", cache.NEUTRAL_TREE)
+        self.assertNotIn("catalogue", cache.NEUTRAL_TREE)
+        before = write("2.10.1")
+        after = write("2.10.2")
+        self.assertEqual(before["claims"], after["claims"])
+        self.assertNotEqual(before["catalogue"], after["catalogue"])
+        hand = write("2.10.2", line="another cell")
+        self.assertNotEqual(after["claims"], hand["claims"])
+
+    def test_a_narrowed_green_serves_an_equal_part(self):
+        """d82 huelle (GH #1685), replaces V12 (welle-tb S1 part B, GH #1159,
+        `test_narrowed_merge_cache_key_differs_from_unnarrowed`): V12 kept a
+        narrowed and an unnarrowed merge apart by the narrowing state, because
+        the key held the station filter and a narrowed result was GREEN only for
+        what that filter ran. Now each part keys its own filter: a part is run
+        either whole or under exactly its module cut, and only that is in the
+        key. So a narrowed strand's GREEN of a part it ran whole serves the
+        unnarrowed merge's request of that part, while its GREEN of a cut part
+        never serves a whole request of it (C-A stays, per part)."""
+        root = fixture_tree(self)
+        part, other = "meclaw-cells::gh5_reads_doc", "meclaw-other::other_t"
+        term = "stage:strand narrowed parent=0123456789 strand-run=tr-000000000001"
+        strand = tests_station([part, other])
+        strand["nextest"] = {"profile": "default",
+                             "filter": "binary_id(=%s) + (binary_id(=%s) & test(/^m::/))" % (part, other)}
+        strand["select"] = {"narrow": narrow.state(True, "f004e6c36", term)}
+        merge = tests_station([part, other])
+        merge["nextest"] = {"profile": "default", "filter": "all()"}
+        merge["select"] = {"narrow": narrow.state(False, "", None)}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = store.open(pathlib.Path(tmp.name) / "pipeline.db")
+        self.addCleanup(db.close)
+        cache.record(db, "run-000000000001", "lane-a", self.keys(root, simple_plan([strand])),
+                     [{"station": "tests", "part": part, "verdict": "GREEN"},
+                      {"station": "tests", "part": other, "verdict": "GREEN"}])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        hit = cache.lookup(db, self.keys(root, simple_plan([merge], mode="merge")), "meclaw",
+                           "merge", "lane-b", now)
+        self.assertEqual([h["part"] for h in hit], [part])
+
+    def _write(self, root, files):
+        for rel, text in files.items():
+            path = pathlib.Path(root, rel)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+
+    def _entry(self, root, part, parts=None):
+        st = tests_station(parts or [part])
+        st["nextest"] = {"profile": "default", "filter": "binary_id(=%s)" % part}
+        return self.keys(root, simple_plan([st])).get(("tests", part))
+
+    def test_a_path_word_in_a_comment_is_no_input(self):
+        """d82 huelle (GH #1685): a path word in a comment of a crate source or a
+        test file -- line, doc, block, nested block -- is no input of a part's
+        hull; a path word in code stays one, also in a string that holds `//`.
+        Before, a doc comment naming the template folder pulled it into 258 of
+        262 parts (anker/leser-treffer.md, Breitmacher L)."""
+        root = fixture_tree(self)
+        part = "meclaw-cells::gh5_reads_doc"
+        self._write(root, {
+            "crates/meclaw-cells/src/recall.rs": (
+                "//! Reads docs/other.md and templates/display/template.json.\n"
+                "/// See templates/display/csp.json\n"
+                "pub fn recall() -> &'static str {\n"
+                "    /* outer /* nested docs/other.md */ still templates/README.md */\n"
+                "    let _c = '\"'; // a char quote, then docs/other.md\n"
+                "    \"http://host/templates/memory-hive/template.json\"\n"
+                "}\n"),
+            "crates/meclaw-cells/tests/gh5_reads_doc.rs": (
+                "// docs/other.md is no input of this test\n"
+                "#[test]\nfn doc() {\n    let _t = \"../../docs/guide.md\";\n"
+                "    let _b = \"target/debug/meclaw\";\n}\n"),
+        })
+        _git(root, "add", "-A")
+        _git(root, "commit", "-qm", "comments")
+        entry = self._entry(root, part)
+        inputs = set(entry["inputs"])
+        for unit in ("file:docs/other.md", "file:templates/display/template.json",
+                     "file:templates/README.md", "dir:templates", "dir:templates/display"):
+            self.assertNotIn(unit, inputs)
+        self.assertIn("file:templates/memory-hive/template.json", inputs)
+        self.assertIn("file:docs/guide.md", inputs)
+        before = entry["key"]
+        self._write(root, {"docs/other.md": "# Other, changed\n",
+                           "templates/display/template.json": '{"name": "display2"}\n',
+                           "templates/README.md": "# Templates, changed\n"})
+        self.assertEqual(before, self._entry(root, part)["key"])
+        self._write(root, {"templates/memory-hive/template.json": '{"name": "mh2"}\n'})
+        self.assertNotEqual(before, self._entry(root, part)["key"])
+
+    def _git_reader(self, root):
+        """A flat test and a harness member that start `git`; a third file
+        names `git` only in a comment."""
+        self._write(root, {
+            "crates/meclaw-cells/tests/gh7_reads_git.rs": (
+                "#[test]\nfn tree() {\n    let _o = std::process::Command::new(\"git\")\n"
+                "        .args([\"ls-files\"]).output();\n}\n"),
+            "crates/meclaw-cells/tests/road/main.rs": "mod gh8_walks;\n",
+            "crates/meclaw-cells/tests/road/gh8_walks.rs": (
+                "#[test]\nfn walk() {\n    let _o = Command::new(\n        \"git\").output();\n}\n"),
+            "crates/meclaw-other/tests/quiet_t.rs": (
+                "// Command::new(\"git\") would read the tree; this test does not\n"
+                "#[test]\nfn t() {}\n"),
+        })
+        _git(root, "add", "-A")
+        _git(root, "commit", "-qm", "git readers")
+
+    def test_a_tree_reader_is_never_cached(self):
+        """d82 huelle (GH #1685): a part one of whose test files is on the list
+        of tree readers (`cache.READERS["tree"]`) gets no key -- never CACHED,
+        never stored, like a NEVER station; a flat test and a whole harness
+        binary alike. Every other part of the same station keeps its key."""
+        root = fixture_tree(self)
+        self._git_reader(root)
+        flat, harness = "meclaw-cells::gh7_reads_git", "meclaw-cells::road"
+        plain = "meclaw-cells::gh5_reads_doc"
+        listed = frozenset({"crates/meclaw-cells/tests/gh7_reads_git.rs",
+                            "crates/meclaw-cells/tests/road/gh8_walks.rs"})
+        parts = [flat, harness, plain]
+        self.assertIsNotNone(self._entry(root, flat, parts))     # off the list: keyed
+        with mock.patch.dict(cache.READERS, {"tree": listed}):
+            st = tests_station(parts)
+            st["nextest"] = {"profile": "default", "filter": "all()"}
+            keys = self.keys(root, simple_plan([st]))
+            self.assertNotIn(("tests", flat), keys)
+            self.assertNotIn(("tests", harness), keys)
+            self.assertIn(("tests", plain), keys)
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            db = store.open(pathlib.Path(tmp.name) / "pipeline.db")
+            self.addCleanup(db.close)
+            cache.record(db, "run-000000000001", "lane-a", keys,
+                         [{"station": "tests", "part": p, "verdict": "GREEN"} for p in parts])
+            now = datetime.datetime.now(datetime.timezone.utc)
+            hit = cache.lookup(db, self.keys(root, simple_plan([st])), "meclaw", "strand",
+                               "lane-a", now)
+        self.assertEqual([h["part"] for h in hit], [plain])
+
+    def test_a_git_reader_off_the_list_is_red(self):
+        """d82 huelle (GH #1685): the check of the list (`cache.reader_gaps`,
+        CLI `check-readers`): a test file under crates/*/tests/ that starts
+        `git` and is not on the list is red, so is a listed file the tree no
+        longer has or that starts no `git`; `git` in a comment starts
+        nothing. The list of the real tree passes."""
+        root = fixture_tree(self)
+        self._git_reader(root)
+        flat = "crates/meclaw-cells/tests/gh7_reads_git.rs"
+        member = "crates/meclaw-cells/tests/road/gh8_walks.rs"
+        with mock.patch.dict(cache.READERS, {"tree": frozenset(), "version": frozenset()}):
+            self.assertEqual([(k, p) for k, p, _ in cache.reader_gaps(root)],
+                             [("tree", flat), ("tree", member)])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cache.main(["check-readers", "--root", root]), 1)
+            self.assertIn(flat, out.getvalue())
+        with mock.patch.dict(cache.READERS, {"tree": frozenset({flat, member}),
+                                             "version": frozenset()}):
+            self.assertEqual(cache.reader_gaps(root), [])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cache.main(["check-readers", "--root", root]), 0)
+        gone = "crates/meclaw-cells/tests/gone.rs"
+        quiet = "crates/meclaw-other/tests/quiet_t.rs"
+        with mock.patch.dict(cache.READERS, {"tree": frozenset({flat, member, gone, quiet}),
+                                             "version": frozenset()}):
+            self.assertEqual(sorted(p for _, p, _ in cache.reader_gaps(root)), [gone, quiet])
+        self.assertEqual(cache.reader_gaps(str(SCRIPTS.parent)), [])
+
+    def test_a_version_reader_runs_in_every_release(self):
+        """d82 huelle (GH #1685): a part one of whose test files reads the
+        version (`cache.READERS["version"]`: `CARGO_PKG_VERSION` or a Cargo
+        manifest in its code) gets no key in a release -- the manifests enter a
+        part's key version-line neutral, so a GREEN from before the cut would
+        answer a test that checks the version. In every other mode it keeps its
+        key; a fresh GREEN of the same lane is no hit for it in a release, while
+        the other parts of the station are. `check-readers` holds the list to
+        its sign; the real list names the CLI's version test."""
+        root = fixture_tree(self)
+        reader = "crates/meclaw-cells/tests/gh9_reads_version.rs"
+        self._write(root, {
+            reader: ("#[test]\nfn v() {\n"
+                     "    assert!(!env!(\"CARGO_PKG_VERSION\").is_empty());\n}\n"),
+            "crates/meclaw-other/tests/quiet_v.rs": (
+                "// env!(\"CARGO_PKG_VERSION\") and Cargo.toml in a comment read nothing\n"
+                "#[test]\nfn t() {}\n"),
+        })
+        _git(root, "add", "-A")
+        _git(root, "commit", "-qm", "version reader")
+        part, plain = "meclaw-cells::gh9_reads_version", "meclaw-cells::gh5_reads_doc"
+        st = tests_station([part, plain])
+        st["nextest"] = {"profile": "default", "filter": "all()"}
+        with mock.patch.dict(cache.READERS, {"tree": frozenset(),
+                                             "version": frozenset({reader})}):
+            self.assertEqual(cache.reader_gaps(root), [])
+            for mode in ("strand", "merge", "integration"):
+                self.assertIn(("tests", part), self.keys(root, simple_plan([st], mode=mode)), mode)
+            released = self.keys(root, simple_plan([st], mode="release"))
+            self.assertNotIn(("tests", part), released)
+            self.assertIn(("tests", plain), released)
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            db = store.open(pathlib.Path(tmp.name) / "pipeline.db")
+            self.addCleanup(db.close)
+            cache.record(db, "run-000000000005", "lane-a", self.keys(root, simple_plan([st])),
+                         [{"station": "tests", "part": p, "verdict": "GREEN"} for p in (part, plain)])
+            now = datetime.datetime.now(datetime.timezone.utc)
+            hit = cache.lookup(db, released, "meclaw", "release", "lane-a", now)
+            self.assertEqual([h["part"] for h in hit], [plain])
+        with mock.patch.dict(cache.READERS, {"tree": frozenset(), "version": frozenset()}):
+            self.assertEqual([(k, p) for k, p, _ in cache.reader_gaps(root)],
+                             [("version", reader)])
+        self.assertIn("crates/meclaw/tests/misc/cli.rs", cache.READERS["version"])
 
     def test_export_tree_kit_is_cachable_on_the_whole_tree_apart_from_the_tree_tests(self):
         """RT1 (OR-RT.rt1.1): the kit half reads the export tree's kit, which the
@@ -702,6 +1046,32 @@ class CacheStore(unittest.TestCase):
         self.assertEqual(found("strand", "lane-a"), ["k-clippy", "k-tests-x", "k-tests-y"])
         self.assertEqual(found("integration", "lane-c"),
                          ["k-clippy", "k-tests-x", "k-tests-y"])
+
+    def test_the_plan_line_counts_cached_seconds(self):
+        """d82 huelle (GH #1685): a stored GREEN part keeps the seconds it ran,
+        a hit hands them back, and the plan line names the hits in parts (of
+        the parts the plan runs) and in test seconds. An entry stored without
+        seconds counts as a part with none."""
+        keys = self.keys()
+        cache.record(self.db, "run-000000000004", "lane-a", keys, [
+            {"station": "tests", "part": "a::x", "verdict": "GREEN", "secs": 41.6},
+            {"station": "tests", "part": "a::y", "verdict": "GREEN", "secs": 7},
+            {"station": "clippy", "part": "", "verdict": "GREEN", "secs": 90},
+        ])
+        known = cache.lookup(self.db, keys, "meclaw", "strand", "lane-b", store.now())
+        self.assertEqual({k["part"]: k.get("secs") for k in known if k["part"]},
+                         {"a::x": 41.6, "a::y": 7})
+        doc = {"stations": [{"name": "tests", "parts": ["a::x", "a::y", "a::z"]},
+                            {"name": "slow-tests", "parts": ["a::w"], "run": False},
+                            {"name": "clippy"}]}
+        self.assertEqual(cache.plan_hits(doc, known), "parts=2/3 cached_s=49")
+        self.db.execute(
+            "INSERT OR REPLACE INTO cache VALUES (?, 'tests', 'a::y', 'GREEN', ?, 'lane-a', ?, ?)",
+            ("k-tests-y", "run-000000000003", store.now(),
+             json.dumps({"repo": "meclaw", "inputs": []})))
+        known = cache.lookup(self.db, keys, "meclaw", "strand", "lane-b", store.now())
+        self.assertEqual(cache.plan_hits(doc, known), "parts=2/3 cached_s=42")
+        self.assertEqual(cache.plan_hits(doc, []), "parts=0/3 cached_s=0")
 
     def test_gate_receipt_stations_are_never_cached(self):
         """GH #1543: the export audit proves R11/R12/R14/R17 only with a GREEN

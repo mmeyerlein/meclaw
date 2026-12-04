@@ -19,6 +19,7 @@ pub mod gh_d54g_kprofil_window_handover_voice;
 pub mod gh_d54g_kprofil_window_history_kind;
 pub mod gh_d54g_kprofil_window_transcript_voice;
 pub mod gh_d54g_listennote_a_heard_turn_writes_its_note;
+pub mod gh_d54g_listennote_takt_every_heard_turn;
 pub mod gh_d54s_cancel_a_call_that_fails_after_the_cancel_does_not_escalate;
 pub mod gh_d54s_cancel_a_superseded_delegation_gets_no_further_round;
 pub mod gh_d58_live_a_delegation_parks_under_the_live_handle_or_the_session;

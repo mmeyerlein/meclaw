@@ -5,6 +5,7 @@ fakes with the attributes of `lane.Lane`, plans are hand-written dicts with
 `needs`/`after`/`timeout_min` (the shape of `plan.build_plan`).
 """
 import dataclasses
+import io
 import json
 import os
 import re
@@ -19,7 +20,7 @@ import unittest
 import unittest.mock
 from typing import Optional
 
-from scripts.pipeline import events, plan as plan_mod, schedule, store
+from scripts.pipeline import events, lane as lane_mod, plan as plan_mod, ports, schedule, store
 from scripts.tests import kit_time, store_isolation
 
 T0 = 1_800_000_000
@@ -92,10 +93,17 @@ class ScheduleCase(unittest.TestCase):
         # nothing lives there, so a forced release has nothing to end (GH #1228)
         self.addCleanup(setattr, schedule, "_lane_tree_kill", getattr(schedule, "_lane_tree_kill", None))
         schedule._lane_tree_kill = lambda ln, pids: []
+        # ... and none in any run tree below it (d82 force #1680: --force probes them)
+        self.addCleanup(setattr, schedule, "_ws_probe", schedule._ws_probe)
+        schedule._ws_probe = lambda ln, ws: []
         # K14: the fresh browser measure of an admission refusal never reaches a lane
         # here (a FakeLane's host does not exist): no answer, unless a test says one
         self.addCleanup(setattr, schedule, "_browser_remeasure", schedule._browser_remeasure)
         schedule._browser_remeasure = lambda ln: None
+        # d82 lease L4: the disk probe of a release admission never reaches a lane
+        # here either: no answer (None), unless a test says the free G
+        self.addCleanup(setattr, schedule, "_disk_probe", getattr(schedule, "_disk_probe", None))
+        schedule._disk_probe = lambda ln: None
         self.addCleanup(schedule._FRESH_BROWSERS.clear)
         schedule._FRESH_BROWSERS.clear()
 
@@ -991,6 +999,9 @@ class TestStaleButBusy(TestLeaseKitFinds):
             return self.answer
         self.addCleanup(setattr, schedule, "_lane_tree_probe", schedule._lane_tree_probe)
         schedule._lane_tree_probe = probe
+        # d82 force (#1680): the hand run of kit find (k) built in the build path
+        # `tree/` -- the one tree under the root a forced release of the lease ends
+        schedule._ws_probe = lambda ln, ws: self.answer if ws.endswith("/tree") else []
 
     def idle_lease(self):
         self.arm("north")
@@ -1460,6 +1471,7 @@ class TestReleaseEndsTheLaneRun(ScheduleCase):
         schedule._lane_tree_probe = None
         self.addCleanup(setattr, schedule, "_lane_tree_kill", schedule._lane_tree_kill)
         schedule._lane_tree_kill = None
+        schedule._ws_probe = None
         root = os.path.join(self._tmp.name, "lane-root")
         self.tree = os.path.join(root, "tree")
         os.makedirs(self.tree)
@@ -1631,13 +1643,85 @@ class TestMergeGateHolder(TestLeaseKitFindsWave):
         self.assertIsInstance(queued, schedule.Queued)
         self.assertEqual([], self.queue(), "an anonymous waiter can never take its offer")
 
-    def test_a_merge_gate_refused_leaves_no_waiter(self):
-        # The merge does not come back for an offer: no queue place, held or not.
+    def test_a_merge_without_wait_takes_a_place(self):
+        # d82 lease (#1680): was "a_merge_gate_refused_leaves_no_waiter" -- the merge
+        # gate without --wait took no place (kit find (h): it never came back for an
+        # offer) and the merge ended ABORTED at a full lane. Now it takes a place of
+        # class merge, ahead of the strands (K14); the place is its candidate tree's
+        # and goes with it, so an ended merge leaves no waiter behind.
         self.arm("north")
         self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="north", now=T0).code)
-        queued = self.admit(cargo_plan(), strand="welle-x/b", lane_pref="north", queue=False)
+        self.assertEqual(3, schedule.lease_take(self.db, "welle-x/c", now=T0).code)
+        cand = os.path.join(self._tmp.name, "merge-b")
+        os.mkdir(cand)
+        queued = self.admit(cargo_plan(), strand="welle-x/b", queue=False, merge=True,
+                            release_tree=cand, minutes=1)
         self.assertIsInstance(queued, schedule.Queued)
+        self.assertFalse(queued.final, queued)
+        st = schedule._load(self.db)
+        self.assertEqual(["welle-x/b", "welle-x/c"], [w["strand"] for w in st["waiting"]],
+                         "the merge waits ahead of the strand")
+        self.assertTrue(st["waiting"][0].get("merge"))
+        self.assertEqual(cand, st["waiting"][0].get("tree"))
+
+    def test_a_merge_prestage_waits_for_its_lane(self):
+        # d82 lease (#1680), W3 OR-W3-150: the merge point's golden generator
+        # leased its lane with `lease_take(queue=False)` and the merge was refused
+        # (golden_failed) at a full pool, although the merge gate right behind it
+        # waits for its admission. The prestage waits like the gate: a place of
+        # class merge, ahead of the strands (K14), until a lane is free.
+        self.arm("north")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="north", now=T0).code)
+        self.assertEqual(3, schedule.lease_take(self.db, "welle-x/c", now=T0).code)
+        path = os.path.join(self._tmp.name, "pipeline.db")
+        seen = []
+
+        def queued(res):
+            st = schedule._load(self.db)
+            seen.append([(w["strand"], bool(w.get("merge"))) for w in st["waiting"]])
+            self.assertEqual(0, schedule.lease_release(self.db, "welle-x/x", now=T0 + 60).code)
+            schedule._wake(path)
+        res = schedule.lease_take_waiting(self.db, "welle-x/b", pid=os.getpid(), now=T0 + 60,
+                                          secs=300, on_queued=queued)
+        self.assertEqual((0, "north"), (res.code, res.lane), res.err)
+        self.assertEqual([[("welle-x/b", True), ("welle-x/c", False)]], seen,
+                         "the prestage waits ahead of the strand")
+        st = schedule._load(self.db)
+        self.assertEqual(["welle-x/b"], [h["strand"] for h in st["holders"]])
+        self.assertEqual(["welle-x/c"], [w["strand"] for w in st["waiting"]])
+
+    def test_a_merge_prestage_that_stops_waiting_leaves_its_place(self):
+        # The place belongs to the waiting merge process alone: a wait that ends
+        # without a lane (an error, a signal, the limit) gives it up at once.
+        self.arm("north")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="north", now=T0).code)
+
+        class Stop(Exception):
+            pass
+
+        def queued(res):
+            self.assertEqual(["welle-x/b"], [w["strand"] for w in schedule._load(self.db)["waiting"]])
+            raise Stop("queued")
+        with self.assertRaisesRegex(Stop, "^queued$"):
+            schedule.lease_take_waiting(self.db, "welle-x/b", pid=os.getpid(), now=T0 + 60,
+                                        secs=300, on_queued=queued)
         self.assertEqual([], self.queue())
+
+    def test_a_merge_prestage_keeps_a_place_its_strand_had(self):
+        # The strand's own `take --wait` place is not the prestage's to drop.
+        self.arm("north")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="north", now=T0).code)
+        self.assertEqual(3, schedule.lease_take(self.db, "welle-x/b", lane="north", now=T0).code)
+
+        class Stop(Exception):
+            pass
+
+        def queued(res):
+            raise Stop("queued")
+        with self.assertRaisesRegex(Stop, "^queued$"):
+            schedule.lease_take_waiting(self.db, "welle-x/b", lane="north", pid=os.getpid(),
+                                        now=T0 + 60, secs=300, on_queued=queued)
+        self.assertEqual([("welle-x/b", "north")], self.queue())
 
     def test_a_merge_gate_without_a_queue_place_keeps_a_place_it_had(self):
         # The strand's own `take --wait` place is not the gate's to drop.
@@ -1880,6 +1964,76 @@ class TestMergeGoesFirst(TestLeaseKitFindsWave):
                           "welle-x/s2"], [h for h, _ in self.queue()],
                          "after the reset the merge and the release lead the program again")
 
+    def candidate_waits(self, r12, n, minutes=0):
+        """A candidate lane lease (`candidate_key`, GH #1389) queues like `candidate_take`."""
+        key = schedule.candidate_key("welle-x", r12, n)
+        self.assertEqual(3, schedule.lease_take(self.db, key, lane="north",
+                                                now=T0 + 60 * minutes).code)
+        return key
+
+    def test_the_queue_orders_merge_release_candidate_program(self):
+        # d82 vorrang (#1681, OR-W3-52): the candidate stood as a program strand at
+        # the back of the queue (54 min in W3) while the chain, the orga gate and
+        # the set gate hang on it. Four classes: merge, release, candidate,
+        # program -- FIFO within each; the class is stored and `who` names it.
+        self.arm("north")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="north", now=T0).code)
+        rt = self.release_tree("rel-3c")
+        self.strands_wait("welle-x/s1", tree=rt)
+        cand = self.candidate_waits("abcdef012345", 1, minutes=1)
+        self.strands_wait("welle-x/rel-3c", minutes=2, tree=rt)
+        self.merge_waits("welle-x/m", minutes=3)
+        self.assertEqual(["welle-x/m", "welle-x/rel-3c", cand, "welle-x/s1"],
+                         [h for h, _ in self.queue()])
+        self.assertEqual({"welle-x/m": "merge", "welle-x/rel-3c": "release", cand: "candidate"},
+                         {r["holder"]: r["class"] for r in self.db.execute(
+                             "SELECT holder, class FROM lease_classes")})
+        out = schedule.lease_who(self.db, now=T0 + 240).out
+        self.assertRegex(out, r"#3 %s  for lane north  waiting \d+ min.*  class candidate\n"
+                         % re.escape(cand))
+        self.assertRegex(out, r"#4 welle-x/s1  for lane north  waiting \d+ min.*  class program\n")
+        self.free_north("welle-x/x", 4)
+        self.assertEqual(["welle-x/m"], self.offered())
+        adm = self.admit(cargo_plan(), strand="welle-x/m", lane_pref="north", minutes=4, merge=True)
+        self.assertEqual("north", getattr(adm, "lane", None), adm)
+        self.free_north(adm, 5)
+        self.assertEqual(["welle-x/rel-3c"], self.offered())
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/rel-3c", lane="north", tree=rt,
+                                                now=T0 + 300).code)
+        self.free_north("welle-x/rel-3c", 6)
+        self.assertEqual([cand], self.offered(), "the candidate before the program")
+
+    def test_a_candidate_streak_is_capped(self):
+        # d82 vorrang (#1681): the candidate class has its own cap against
+        # starving the program, like the merges'. Candidate grants in a row while a
+        # program strand waits count; after `CANDIDATE_STREAK_MAX` of them the
+        # oldest program strand goes first once; a program grant ends the streak.
+        self.arm("north")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="north", now=T0).code)
+        self.strands_wait("welle-x/s1")
+        holder, minute = "welle-x/x", 1
+        for i in range(schedule.CANDIDATE_STREAK_MAX):
+            cand = self.candidate_waits("abcdef01234%d" % i, 1, minutes=minute)
+            self.free_north(holder, minute + 1)
+            self.assertEqual([cand], self.offered())
+            self.assertEqual(0, schedule.lease_take(self.db, cand, lane="north",
+                                                    now=T0 + 60 * (minute + 1)).code)
+            holder, minute = cand, minute + 2
+        self.assertEqual(schedule.CANDIDATE_STREAK_MAX,
+                         schedule._load(self.db)["candidate_streak"])
+        nxt = self.candidate_waits("fedcba987654", 1, minutes=minute)
+        self.assertEqual(["welle-x/s1", nxt], [h for h, _ in self.queue()],
+                         "after the cap the program strand leads")
+        self.free_north(holder, minute + 1)
+        self.assertEqual(["welle-x/s1"], self.offered())
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/s1", lane="north",
+                                                now=T0 + 60 * (minute + 1)).code)
+        self.assertEqual(0, schedule._load(self.db)["candidate_streak"],
+                         "a program strand served ends the streak")
+        self.strands_wait("welle-x/s2", minutes=minute + 2)
+        self.assertEqual([nxt, "welle-x/s2"], [h for h, _ in self.queue()],
+                         "after the reset the candidate leads the program again")
+
     def test_a_release_gate_waits_ahead_of_the_program(self):
         # Re-check Kette I1 (b): the release class on the admission path. A
         # `gate release` (its mode) and the gate of a declared release strand
@@ -2077,20 +2231,298 @@ class TestMergeGoesFirst(TestLeaseKitFindsWave):
             self.assertTrue(schedule._release_class("welle-x-2/rel-3c", second))
 
 
+class TestLaneChoice(ScheduleCase):
+    """d82 vorrang (#1681, OR-W3-52): which free lane a pass takes. W3: merge gates
+    ran on 12 vCPU with 25 min of tests while the wide lane stood free for 15 min.
+    The width is the lane table's thread count, never a lane name (lane names here
+    run against their widths on purpose)."""
+
+    def pool(self, **threads):
+        lanes_file = os.path.join(self._tmp.name, "lanes")
+        with open(lanes_file, "w") as fh:
+            fh.write("".join("%s builder@%s.example.invalid\n" % (n, n) for n in threads))
+        schedule.sync_runners(self.db, [FakeLane(n, threads=t) for n, t in threads.items()],
+                              states={n: "idle" for n in threads})
+        self.assertEqual(0, schedule.lease_init(self.db, lanes=",".join(threads),
+                                                lanes_file=lanes_file, now=T0).code)
+
+    def queue(self):
+        return [(r["holder"], r["want"] or "") for r in self.db.execute(
+            "SELECT holder, want FROM lease_entries WHERE resource IS NULL ORDER BY seq")]
+
+    def test_a_merge_takes_the_widest_free_lane(self):
+        self.pool(build04=12, build02=16, build01=24)
+        merge = self.admit(cargo_plan(), strand="welle-x/m", merge=True, queue=False)
+        self.assertEqual("build01", getattr(merge, "lane", None), merge)
+        rel = self.admit(cargo_plan(), strand="welle-x/rel-1", mode="release")
+        self.assertEqual("build02", getattr(rel, "lane", None), rel)
+
+    def test_a_strand_returns_to_its_warm_lane(self):
+        self.pool(build04=12, build02=16, build01=24)
+        first = self.admit(cargo_plan(), strand="welle-x/a", lane_pref="build01")
+        self.assertEqual("build01", first.lane)
+        self.finish(first, {"build": "GREEN", "tests": "GREEN"})
+        self.warm("build04")
+        self.warm("build01")
+        again = self.admit(cargo_plan(), strand="welle-x/a", minutes=70)
+        self.assertEqual("build01", getattr(again, "lane", None), again)
+        # another strand on another base while build01 is busy: the narrowest
+        # warm lane (build04, 12 threads), not the cold build02
+        sib = self.admit(cargo_plan(base="c" * 40), strand="welle-x/b", minutes=70)
+        self.assertEqual("build04", getattr(sib, "lane", None), sib)
+        self.finish(again, {"build": "GREEN", "tests": "GREEN"})
+        self.finish(sib, {"build": "GREEN", "tests": "GREEN"})
+        # a third strand on the base welle-x/a built last on build01: build01,
+        # although build04 is narrower and warm (its last build had another base)
+        same_base = self.admit(cargo_plan(), strand="welle-x/c", minutes=140)
+        self.assertEqual("build01", getattr(same_base, "lane", None), same_base)
+        other = self.admit(cargo_plan(base="d" * 40), strand="welle-x/d", minutes=140)
+        self.assertEqual("build04", getattr(other, "lane", None),
+                         "no lane built this strand or base: the narrowest warm one")
+
+    def test_a_guest_prefers_a_lane_without_cargo(self):
+        self.pool(build01=24, build02=24)
+        cargo = self.admit(cargo_plan(), strand="welle-x/a")
+        self.assertEqual("build01", cargo.lane)
+        guest = self.admit(light_plan(), strand="welle-x/kit", tree_name="soul2me")
+        self.assertEqual(("build02", False), (getattr(guest, "lane", None),
+                                              getattr(guest, "lease_taken", None)), guest)
+
+    def test_no_pass_waits_for_a_named_lane(self):
+        self.pool(build01=12, build04=24)
+        wide = self.admit(cargo_plan(), strand="welle-x/rel-1", mode="release")
+        self.assertEqual("build04", getattr(wide, "lane", None), wide)
+        narrow = self.admit(cargo_plan(), strand="welle-x/rel-2", mode="release")
+        self.assertEqual("build01", getattr(narrow, "lane", None),
+                         "the widest lane is busy: the release takes the next free one")
+        waits = self.admit(cargo_plan(), strand="welle-x/s")
+        self.assertIsInstance(waits, schedule.Queued)
+        self.assertEqual([("welle-x/s", "")], self.queue(), "the place names no lane")
+        self.finish(narrow, {"build": "GREEN", "tests": "GREEN"})
+        got = self.admit(cargo_plan(), strand="welle-x/s", minutes=61)
+        self.assertEqual("build01", getattr(got, "lane", None), got)
+
+    def test_a_dry_admission_books_nothing(self):
+        self.pool(build01=12, build04=24)
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="build04", now=T0).code)
+        before = list(self.db.iterdump())
+        yes = schedule.admit_dry(self.db, klass="merge", cpu=8, repo="meclaw", now=T0)
+        self.assertEqual((True, "build01", "merge", 8), (yes["admit"], yes["lane"], yes["class"],
+                                                         yes["cpu"]), yes)
+        self.assertEqual(before, list(self.db.iterdump()), "the question booked something")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/y", lane="build01", now=T0).code)
+        before = list(self.db.iterdump())
+        env = {"MECLAW_PIPELINE_DB": os.path.join(self._tmp.name, "pipeline.db"),
+               "MECLAW_LANES_FILE": os.path.join(self._tmp.name, "lanes"),
+               "MECLAW_STRAND_TOKENS": os.path.join(self._tmp.name, "tok")}
+        code, out, err = schedule.run_lanes(["dry", "--class", "candidate", "--cpu", "8",
+                                             "--slots", "4,5"], env=env, cwd=self._tmp.name)
+        self.assertEqual(3, code, err)
+        no = json.loads(out)
+        self.assertEqual((False, None, "candidate", ["4", "5"]),
+                         (no["admit"], no["lane"], no["class"], no["slots"]), no)
+        self.assertEqual({("build01", "welle-x/y"), ("build04", "welle-x/x")},
+                         {(h["lane"], h["holder"]) for h in no["held_by"]})
+        self.assertEqual(before, list(self.db.iterdump()), "the question booked something")
+
+
+class TestReleaseDiskFloor(ScheduleCase):
+    """d82 lease L4 (Halt 1 of the cut 30.11.): the release gate went red on build04
+    with 54.8 G free below the 60 G floor -- after the gate, not before it. A
+    release pass and the dry release question now probe the free disk of their
+    lanes (the kit's `lanes status` line) before the admission and refuse a lane
+    below the floor the gate's hygiene gets (`DEFAULT_BUDGET["reserve_g"]`)."""
+
+    pool = TestLaneChoice.pool
+
+    def disk(self, **free):
+        probed = []
+
+        def probe(ln):
+            probed.append(ln.name)
+            return free.get(ln.name)
+        schedule._disk_probe = probe
+        return probed
+
+    def booked(self):
+        return {t: self.db.execute("SELECT COUNT(*) FROM %s" % t).fetchone()[0]
+                for t in ("items", "task_runs", "lease_entries")}
+
+    def test_a_release_refuses_a_lane_below_the_disk_floor_before_admission(self):
+        self.pool(build04=24)
+        probed = self.disk(build04=54.8)
+        before = self.booked()
+        no = self.admit(cargo_plan(), strand="welle-x/rel", mode="release")
+        self.assertIsInstance(no, schedule.Queued, no)
+        self.assertTrue(no.final, "no round frees the disk: the refusal ends a wait at once")
+        self.assertIn("lane build04: disk free 54.8 G < floor 60 G", no.reason)
+        self.assertEqual(["build04"], probed, "the release probed its lane")
+        self.assertEqual(before, self.booked(), "a refused release booked something")
+        dry = schedule.admit_dry(self.db, klass="release", cpu=8, repo="meclaw", now=T0)
+        self.assertEqual(False, dry["admit"], dry)
+        self.assertIn("lane build04: disk free 54.8 G < floor 60 G", dry["reason"])
+        # Gegenprobe: at the floor the lane is admitted, the dry question says yes
+        self.disk(build04=60.0)
+        self.assertEqual(True, schedule.admit_dry(self.db, klass="release", cpu=8,
+                                                  repo="meclaw", now=T0)["admit"])
+        yes = self.admit(cargo_plan(), strand="welle-x/rel", mode="release")
+        self.assertEqual("build04", getattr(yes, "lane", None), yes)
+
+    def test_a_lane_below_the_floor_hands_the_release_to_a_second_free_lane(self):
+        # review Nachzug I1: the refusal is per lane -- the next free lane takes the pass
+        self.pool(build04=24, build02=16)
+        self.disk(build04=54.8, build02=200.0)
+        rel = self.admit(cargo_plan(), strand="welle-x/rel", mode="release")
+        self.assertEqual("build02", getattr(rel, "lane", None), rel)
+
+    def test_a_release_leaves_its_held_lane_below_the_floor(self):
+        # review Nachzug I1: a release that holds a lease (its repeat after a red
+        # release gate, build04 on 30.11.) waited for that lane alone and ended
+        # final while another was free -- no one waits for a certain lane.
+        self.pool(build04=24, build02=16)
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/rel", lane="build04",
+                                                now=T0).code)
+        self.disk(build04=54.8, build02=200.0)
+        rel = self.admit(cargo_plan(), strand="welle-x/rel", mode="release")
+        self.assertEqual("build02", getattr(rel, "lane", None), rel)
+        self.assertEqual("build04", next(h for h in schedule._load(self.db)["holders"]
+                                         if h["strand"] == "welle-x/rel")["lane"],
+                         "the release runs beside its lease, the lease stays")
+
+    def test_a_holder_below_the_floor_is_never_told_to_name_another_lane(self):
+        # review Nachzug I1: `--host` names another lane -- the holder of a lease
+        # gets "holds lane X, not Y -- release it first" for it; its way out is
+        # another free lane (it waits for one) or the freed disk.
+        self.pool(build04=24, build02=16)
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/rel", lane="build04",
+                                                now=T0).code)
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/other", lane="build02",
+                                                now=T0).code)
+        self.disk(build04=54.8, build02=200.0)
+        no = self.admit(cargo_plan(), strand="welle-x/rel", mode="release")
+        self.assertIsInstance(no, schedule.Queued, no)
+        self.assertIn("lane build04: disk free 54.8 G < floor 60 G", no.reason)
+        self.assertNotIn("--host", no.reason)
+        self.assertFalse(no.final, "a lease's end frees another lane: the wait goes on")
+
+    def test_a_holder_that_names_its_lane_below_the_floor_is_told_to_drop_the_host(self):
+        # D82 close (#1712, delta Nachzug m1): with `--host <held lane>` the lane
+        # is the only one -- the refusal is final, waiting frees nothing; the
+        # line names the way out (free the lane, or no --host) instead.
+        self.pool(build04=24, build02=16)
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/rel", lane="build04",
+                                                now=T0).code)
+        self.disk(build04=54.8, build02=200.0)
+        no = self.admit(cargo_plan(), strand="welle-x/rel", mode="release", lane_pref="build04")
+        self.assertIsInstance(no, schedule.Queued, no)
+        self.assertTrue(no.final, no)
+        self.assertIn("free the lane or drop --host", no.reason)
+        self.assertNotIn("wait for another", no.reason)
+
+    def disk_answer(self, out, status_free="60"):
+        """The real probe (`_lane_free_g`) against a fake lane module: its remote
+        command answers `out` (argv); `status` is the full `lanes status` line
+        whose `free` df -BG rounded up. Returns the scripts it was asked."""
+        asked = []
+
+        class Fake:
+            LaneError = lane_mod.LaneError
+
+            @staticmethod
+            def _remote_argv(ln, script, long=False, env=None):
+                asked.append(script)
+                return list(out)
+
+            @staticmethod
+            def status(ln):
+                asked.append("status")
+                return "reachable  fs ext4  free %sG  bare 1  deps 0G" % status_free
+        schedule._disk_probe = None
+        self.addCleanup(setattr, schedule, "_lane_override", schedule._lane_override)
+        schedule._lane_override = Fake
+        return asked
+
+    def test_a_release_probes_only_its_candidate_lanes(self):
+        # review Nachzug M2: the probe asked every lane that was up -- an egon lane
+        # (a release never runs there) and a lane leased to another strand too
+        lanes_file = os.path.join(self._tmp.name, "lanes")
+        with open(lanes_file, "w") as fh:
+            fh.write("".join("%s builder@%s.example.invalid\n" % (n, n)
+                             for n in ("build04", "build02", "build01")))
+        schedule.sync_runners(self.db, [FakeLane("build04", threads=24),
+                                        FakeLane("build02", threads=16),
+                                        FakeLane("build01", threads=12),
+                                        FakeLane("mm", ssh="local", transport="local", cls="egon")],
+                              states={n: "idle" for n in ("build04", "build02", "build01", "mm")})
+        self.assertEqual(0, schedule.lease_init(self.db, lanes="build04,build02,build01",
+                                                lanes_file=lanes_file, now=T0).code)
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/other", lane="build01",
+                                                now=T0).code)
+        probed = self.disk(build04=54.8, build02=200.0, build01=200.0, mm=200.0)
+        rel = self.admit(cargo_plan(), strand="welle-x/rel", mode="release")
+        self.assertEqual("build02", getattr(rel, "lane", None), rel)
+        self.assertEqual(["build02", "build04"], sorted(probed),
+                         "the release probed lanes it never takes")
+        del probed[:]
+        schedule.admit_dry(self.db, klass="release", cpu=8, repo="meclaw", now=T0)
+        self.assertEqual(len(probed), len(set(probed)), "a lane probed twice in one round")
+        self.assertNotIn("mm", probed)
+        self.assertNotIn("build01", probed)
+
+    def test_the_disk_probe_asks_df_alone(self):
+        # review Nachzug M2: the probe ran the full `lanes status` (inventory with du,
+        # find, git, sccache) and a second ssh for the fingerprint -- the floor needs df
+        asked = self.disk_answer(["printf", "204800M\n"])
+        ln = lane_mod.Lane(name="build04", ssh="builder@build04.example.invalid",
+                           root="/srv/lane")
+        self.assertEqual(200.0, schedule._lane_free_g(ln))
+        self.assertEqual(1, len(asked), asked)
+        self.assertRegex(asked[0], r"^df -BM --output=avail '?/srv/lane'? ")
+
+    def test_a_hung_disk_probe_gives_no_verdict(self):
+        # review Nachzug M2 (AGENTS rule 12): the probe is I/O with its own bound; a
+        # lane that does not answer within it gives no verdict, like no answer
+        # D82 close (#1712, delta Nachzug m2): `exec` -- the timeout's kill ends
+        # the sleep itself, no orphan holds the pipe for 30 s
+        self.disk_answer(["sh", "-c", "exec sleep 30"])
+        self.addCleanup(setattr, schedule, "RELEASE_DISK_TIMEOUT_S",
+                        getattr(schedule, "RELEASE_DISK_TIMEOUT_S", None))
+        schedule.RELEASE_DISK_TIMEOUT_S = 0.2
+        ln = lane_mod.Lane(name="build04", ssh="builder@build04.example.invalid")
+        self.assertIsNone(schedule._lane_free_g(ln))
+
+    def test_a_lane_just_below_the_floor_is_refused(self):
+        # review Nachzug M3: df -BG rounds up -- 59.1 G free read as 60 and passed
+        self.pool(build04=24)
+        self.disk_answer(["printf", "60518M\n"], status_free="60")
+        no = self.admit(cargo_plan(), strand="welle-x/rel", mode="release")
+        self.assertIsInstance(no, schedule.Queued, no)
+        self.assertIn("lane build04: disk free 59.1 G < floor 60 G", no.reason)
+
+    def test_only_a_release_probes_the_disk(self):
+        self.pool(build04=24)
+        probed = self.disk(build04=54.8)
+        got = self.admit(cargo_plan(), strand="welle-x/a")
+        self.assertEqual("build04", getattr(got, "lane", None), got)
+        self.assertEqual([], probed, "a strand pass leaves the floor to the lane's hygiene")
+
+
 class TestLeaseLiveRunClass(ScheduleCase):
     """Re-check fix5 M1, the class: a lease that carries a live run (its `run`,
-    or any run on its lane) is never taken over, freed or reclaimed -- except
-    with `--force`. Each pin is one site that wrote, freed or took a lease."""
+    or a cargo run in the build path `tree/` of its lane -- d82 lease #1680: was
+    "any run on its lane", a guest bound it) is never taken over, freed or
+    reclaimed -- except with `--force`. Each pin is one site that wrote, freed
+    or took a lease."""
 
     arm = TestLeaseKitFinds.arm
 
     def member(self, key="welle-x/b"):
         return next(h for h in schedule._load(self.db)["holders"] if h["strand"] == key)
 
-    def own_run(self, key="welle-x/b", lane="south", tree=""):
+    def own_run(self, key="welle-x/b", lane="south", tree="", plan=None):
         self.arm("north", "south")
         self.assertEqual(0, schedule.lease_take(self.db, key, lane=lane, tree=tree, now=T0).code)
-        own = self.admit(light_plan(), strand=key, lane_pref=lane, queue=False)
+        own = self.admit(plan or light_plan(), strand=key, lane_pref=lane, queue=False)
         self.assertEqual(lane, getattr(own, "lane", None), own)
         self.assertEqual(own.run, self.member(key)["run"])
         return own
@@ -2113,9 +2545,13 @@ class TestLeaseLiveRunClass(ScheduleCase):
         self.assertIsInstance(second, schedule.Queued, second)
         self.assertEqual(own.run, self.member()["run"])
 
-    def test_release_refuses_a_lease_whose_lane_carries_a_live_run(self):
+    def test_release_refuses_a_lease_whose_build_path_carries_a_live_run(self):
         # `lease_release` looked at the `run` pointer only, `_prune` at run OR lane.
-        own = self.own_run()
+        # d82 lease (#1680): was "...whose_lane_carries_a_live_run" with a light run
+        # in wt/ -- any run of the lane bound the lease, so a guest held it for good.
+        # The rule stays for the build path: a cargo run in tree/ binds without its pointer.
+        own = self.own_run(plan=cargo_plan())
+        self.assertEqual("tree", own.tree)
         st = schedule._load(self.db)
         next(h for h in st["holders"] if h["strand"] == "welle-x/b")["run"] = None
         schedule._save(self.db, st, schedule._Ctx(self.db, T0, None))
@@ -2378,6 +2814,9 @@ class TestAdmitWaitingEnds(ScheduleCase):
                 self.lanes("north", cores=cores)
                 cap = schedule.colony_capacity(cores, None)
                 self.assertEqual(max(cores, widest), cap)
+                # d82 buchung (#1682): the admission books at most the slots the
+                # executor starts (`admission_capacity`, ports.SLOT_COUNT)
+                cap = min(cap, ports.SLOT_COUNT)
                 q = self.wait(secs=0.05, plan=make_plan(station("e2e", colony=cap + 1)))
                 self.assertIsInstance(q, schedule.Queued, q)
                 self.assertTrue(q.final, q.reason)
@@ -2683,6 +3122,121 @@ class TestColonyAdmission(ScheduleCase):
         self.assertEqual("north", self.sat_admit(sat).lane)
 
 
+class TestBookingSideBySide(ScheduleCase):
+    """d82 buchung (#1682), Auftrag 1: a pass books what its stations hold side by
+    side (as the executor starts them), at most the lane -- and never more colonies
+    than the executor can start."""
+
+    def demand_of(self, adm):
+        return json.loads(self.wp(adm)["doc"])["demand"]
+
+    def test_a_plans_demand_is_what_runs_side_by_side(self):
+        # leser-testlast § 1: a soul2me gate booked its widest station (8) and ran
+        # up to 18 threads; three stations after build run beside each other.
+        self.lanes("north", threads=24)
+        sat = make_plan(station("precheck", cpu=1),
+                        station("build", cpu=8, cargo=1, after=["precheck"]),
+                        station("unit", cpu=6, after=["build"]),
+                        station("lab", cpu=4, after=["build"]),
+                        station("docs", cpu=2, after=["precheck"]))
+        adm = self.admit(sat)
+        self.assertEqual("north", adm.lane, adm)
+        self.assertEqual(12, self.demand_of(adm)["cpu"], "unit + lab + docs run side by side")
+        late = self.admit(light_plan(cpu=13), strand="welle-x/b")
+        self.assertIsInstance(late, schedule.Queued, late)
+        self.assertIn("cpu 12+13 > 24", late.reason)
+        # an `after` chain stays one at a time; a diamond holds its widest cut
+        chain = [station("a", cpu=6), station("b", cpu=6, after=["a"]),
+                 station("c", cpu=6, after=["b"])]
+        self.assertEqual(6, schedule._booking(chain, {"cpu": 24})["cpu"])
+        diamond = [station("a", cpu=5), station("b", cpu=5), station("c", cpu=5, after=["a", "b"]),
+                   station("d", cpu=5, after=["a"])]
+        self.assertEqual(10, schedule._booking(diamond, {"cpu": 24})["cpu"])
+        # never more than the lane: the executor serialises the rest
+        wide = [station(n, cpu=8) for n in ("x", "y", "z")]
+        self.assertEqual(12, schedule._booking(wide, {"cpu": 12})["cpu"])
+        alone = [station("a", cpu=4), dict(station("b", cpu=6), alone=True), station("c", cpu=4)]
+        self.assertEqual(8, schedule._booking(alone, {"cpu": 24})["cpu"], "alone runs beside none")
+
+    def test_admission_never_books_more_colonies_than_can_start(self):
+        # build04 (cores=12): admitted for 12 colonies, the executor starts at most
+        # ports.SLOT_COUNT (8, executor `_fits`).
+        schedule.sync_runners(self.db, [FakeLane("north", threads=24, cores=12)],
+                              states={"north": "idle"})
+        self.assertEqual(12, json.loads(self.runner("north")["capacity"])["colony"])
+        first = self.admit(make_plan(*[station(n, colony=4) for n in ("a", "b", "c")]))
+        self.assertEqual("north", first.lane, first)
+        self.assertEqual(ports.SLOT_COUNT, self.demand_of(first)["colony"])
+        second = self.admit(make_plan(station("d", colony=4)), strand="welle-x/b")
+        self.assertIsInstance(second, schedule.Queued, second)
+        self.assertIn("colony %d+4 > %d" % (ports.SLOT_COUNT, ports.SLOT_COUNT), second.reason)
+        never = self.admit(make_plan(station("e", colony=ports.SLOT_COUNT + 1)), strand="welle-x/c")
+        self.assertIsInstance(never, schedule.Queued, never)
+        self.assertIn("can never take the pass: needs colony %d > %d"
+                      % (ports.SLOT_COUNT + 1, ports.SLOT_COUNT), never.reason)
+
+    def test_a_colony_count_above_the_lane_is_capped_to_the_lane(self):
+        # d82 satkit: the register narrows a fixed count to its coordinator's lane
+        # and keeps the original in `colony_booked`; on a smaller chosen lane the
+        # admission narrows again instead of saying "never".
+        self.lanes("north", threads=8, cores=4)
+        lane = min(schedule.colony_capacity(4, None), ports.SLOT_COUNT)
+        lab = dict(station("lab", colony=lane + 2), colony_booked=lane + 3)
+        adm = self.admit(make_plan(lab))
+        self.assertEqual("north", adm.lane, adm)
+        self.assertEqual(lane, self.demand_of(adm)["colony"])
+        plain = self.admit(make_plan(station("e2e", colony=lane + 2)), strand="welle-x/b")
+        self.assertIsInstance(plain, schedule.Queued, plain)
+        self.assertIn("needs colony %d > %d" % (lane + 2, lane), plain.reason)
+
+    def executor_of(self, adm):
+        from scripts.pipeline import executor
+        return executor._Run(adm.dispatch, io.StringIO(), io.StringIO(), None)
+
+    def test_a_run_never_starts_more_than_it_booked(self):
+        # leser-betrieb: a soul2me gate booked 8 threads and its executor got the
+        # lane's rest (24) overbooked x1.5 -- up to 18 on a 12-vCPU lane. Now its
+        # executor holds its booking; only a station declared light may go past it,
+        # and only into the overbook of the run's own booking.
+        self.lanes("north", threads=24)
+        sat = make_plan(station("build", cpu=8, cargo=1),
+                        station("unit", cpu=4, after=["build"]),
+                        station("lab", cpu=4, after=["build"]),
+                        station("e2e", cpu=4, after=["unit", "lab"]))
+        adm = self.admit(sat)
+        self.assertEqual("north", adm.lane, adm)
+        self.assertEqual(8, self.demand_of(adm)["cpu"])
+        self.assertEqual(8, adm.dispatch["capacity"]["cpu"], "the dispatch holds the booking")
+        run = self.executor_of(adm)
+        heavy = {"cpu": 4.0}
+        self.assertTrue(run._fits(heavy))
+        run.used["cpu"] = 4.0
+        self.assertTrue(run._fits(heavy), "unit + lab fill the booking")
+        run.used["cpu"] = 8.0
+        self.assertFalse(run._fits({"cpu": 1.0}), "a heavy station never past the booking")
+        self.assertTrue(run._fits({"cpu": 2.0}, light=True), "a light one into the overbook")
+        self.assertFalse(run._fits({"cpu": 5.0}, light=True),
+                         "never past booking x CPU_OVERBOOK (%s)" % schedule.CPU_OVERBOOK)
+        # a light station in the overbook does not take a heavy station's room
+        run.used["cpu"], run.used_light = 6.0, 2.0
+        self.assertTrue(run._fits({"cpu": 4.0}))
+
+    def test_two_admitted_runs_fit_the_lane_together(self):
+        # leser-betrieb: a later run counted on four free threads while the first
+        # one's executor started up to its overbooked lane rest.
+        self.lanes("north", threads=24, cores=24)
+        two = lambda: make_plan(station("unit", cpu=6), station("e2e", cpu=6, colony=4))
+        first = self.admit(two())
+        second = self.admit(two(), strand="welle-x/b")
+        self.assertEqual("north", first.lane, first)
+        self.assertEqual("north", second.lane, second)
+        for k, lane in (("cpu", 24), ("colony", ports.SLOT_COUNT)):
+            got = first.dispatch["capacity"][k] + second.dispatch["capacity"][k]
+            self.assertLessEqual(got, lane, "%s: both executors together within the lane" % k)
+        heavy = sum(self.executor_of(a).cap["cpu"] for a in (first, second))
+        self.assertLessEqual(heavy, 24, "no heavy station of either run past the lane")
+
+
 class TestRounds(ScheduleCase):
     def test_schedule_reuses_workpackage_for_round_two(self):
         self.lanes("north")
@@ -2977,6 +3531,553 @@ class TestFloorPlanNeedsNoLease(ScheduleCase):
 
 
 
+class TestGuestBindsNoLease(ScheduleCase):
+    """d82 lease (#1680, OR-W3-56/-58/-71): a lease is alive through its own run
+    or through a cargo run in its build path `tree/`. A guest run (a plan without
+    cargo beyond the floor, no lease of its own: soul2me and orga gates) in its own
+    `wt/<name>` on the same lane bound the lease -- `_live_run_of` matched any run
+    of the lane, so a guest after a guest held a strand's token for good."""
+
+    arm = TestLeaseKitFinds.arm
+
+    def setUp(self):
+        super().setUp()
+        self.arm("north")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/b", lane="north", now=T0).code)
+
+    def guest(self, plan=None, strand="welle-x/g", minutes=0):
+        adm = self.admit(plan or light_plan(), strand=strand, minutes=minutes)
+        self.assertEqual("north", getattr(adm, "lane", None), adm)
+        self.assertFalse(adm.lease_taken, "a guest takes no lease")
+        return adm
+
+    def holder(self):
+        return next(h for h in schedule._load(self.db)["holders"] if h["strand"] == "welle-x/b")
+
+    def test_a_guest_run_binds_no_lease(self):
+        g = self.guest()
+        ctx = schedule._Ctx(self.db, T0 + 60, None)
+        self.assertIsNone(schedule._live_run_of(self.holder(), ctx),
+                          "guest run %s in %s binds the lease" % (g.run, g.tree))
+        own = self.admit(cargo_plan(), strand="welle-x/b", minutes=1)
+        self.assertEqual("north", getattr(own, "lane", None), own)
+        self.assertEqual(own.run, self.holder()["run"])
+
+    def test_a_lease_is_given_back_beside_a_guest(self):
+        own = self.admit(cargo_plan(), strand="welle-x/b")
+        self.assertEqual("north", getattr(own, "lane", None), own)
+        self.finish(own, {"precheck": "GREEN", "build": "GREEN", "tests": "GREEN",
+                          "export-audit": "GREEN"})
+        g = self.guest(minutes=61)
+        # the guest lives in its own tree under the lane root: the root probe sees
+        # its pid, the probe of the guest's tree says the pid is the guest's
+        schedule._lane_tree_probe = lambda ln: [4242]
+        self.addCleanup(setattr, schedule, "_ws_probe", schedule._ws_probe)
+        schedule._ws_probe = lambda ln, ws: [4242] if ws.endswith("/" + g.tree) else []
+        res = schedule.lease_release(self.db, "welle-x/b", now=T0 + 3700)
+        self.assertEqual(0, res.code, res.err)
+        self.assertIsNone(schedule._holder(schedule._load(self.db), "welle-x/b"))
+
+    def test_a_pid_outside_every_guest_tree_keeps_the_lease(self):
+        # GH #1228 stays: a pid in the lane tree that no guest owns keeps the lease
+        own = self.admit(cargo_plan(), strand="welle-x/b")
+        self.finish(own, {"precheck": "GREEN", "build": "GREEN", "tests": "GREEN",
+                          "export-audit": "GREEN"})
+        self.guest(minutes=61)
+        schedule._lane_tree_probe = lambda ln: [4242, 4343]
+        self.addCleanup(setattr, schedule, "_ws_probe", schedule._ws_probe)
+        schedule._ws_probe = lambda ln, ws: [4242]
+        res = schedule.lease_release(self.db, "welle-x/b", now=T0 + 3700)
+        self.assertEqual(3, res.code, res.err)
+        self.assertIn("4343", res.err)
+        self.assertNotIn("4242", res.err)
+
+    def test_two_cargo_runs_never_share_a_build_path(self):
+        # the rule of GH #1228 for the build path: a cargo run in tree/ binds the
+        # lease, also a floor guest's, and no second cargo pass enters tree/
+        own = self.admit(cargo_plan(), strand="welle-x/b")
+        self.assertEqual("north", getattr(own, "lane", None), own)
+        self.assertEqual(3, schedule.lease_release(self.db, "welle-x/b", now=T0 + 60).code)
+        floor = self.admit(TestFloorPlanNeedsNoLease.floor_plan(), strand="welle-x/f",
+                           minutes=1, queue=False)
+        self.assertIsInstance(floor, schedule.Queued, floor)
+        # w3 gastlane (#1697): a cargo guest never lands on a lane a foreign holder holds
+        self.assertIn("lane north is leased to welle-x/b", floor.reason)
+        self.assertFalse(floor.final, floor)
+        self.finish(own, {"precheck": "GREEN", "build": "GREEN", "tests": "GREEN",
+                          "export-audit": "GREEN"})
+        # a foreign floor guest never runs under the lease (w3 gastlane); the
+        # holder's own floor pass is the cargo run in tree/ that binds it
+        floor = self.guest(TestFloorPlanNeedsNoLease.floor_plan(), strand="welle-x/b", minutes=61)
+        self.assertEqual("tree", floor.tree)
+        busy = schedule._live_run_of(self.holder(), schedule._Ctx(self.db, T0 + 3700, None))
+        self.assertEqual(floor.run, (busy or {}).get("run"), "a cargo run in tree/ binds the lease")
+        self.assertEqual(3, schedule.lease_release(self.db, "welle-x/b", now=T0 + 3700).code)
+        second = self.admit(cargo_plan(base="other"), strand="welle-x/b", minutes=62, queue=False)
+        self.assertIsInstance(second, schedule.Queued, second)
+
+
+class TestForceEndsOnlyItsOwn(ScheduleCase):
+    """d82 force (#1680, OR-W3-11/-15/-17/-18/-20/-26): `release --force` probed and
+    ended everything under the lane root -- the trees and slots of foreign guests
+    too. It ends only the tree of the lease's own run and the lease's build path
+    `tree/`; a foreign live run is never a target, also not under the same root.
+    Real processes in real trees of a local lane (no fake probe)."""
+
+    def setUp(self):
+        super().setUp()
+        schedule._lane_tree_probe = None
+        schedule._lane_tree_kill = None
+        schedule._ws_probe = None
+        self.root = os.path.join(self._tmp.name, "lane-root")
+        os.makedirs(os.path.join(self.root, "tree"))
+        schedule.sync_runners(self.db, [FakeLane("north", ssh="local", transport="local",
+                                                 root=self.root, threads=24)],
+                              states={"north": "idle"})
+        lanes_file = os.path.join(self._tmp.name, "lanes")
+        with open(lanes_file, "w") as fh:
+            fh.write("north local %s\n" % self.root)
+        self.assertEqual(0, schedule.lease_init(self.db, lanes="north", lanes_file=lanes_file,
+                                                now=T0).code)
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/a", lane="north", now=T0).code)
+
+    def proc(self, tree):
+        """A real process that lives in `tree` (relative to the lane root) until it is ended."""
+        cwd = os.path.join(self.root, tree)
+        os.makedirs(cwd, exist_ok=True)
+        run = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                               cwd=cwd, stdin=subprocess.PIPE)
+
+        def end():
+            if run.poll() is None:
+                run.kill()
+            run.stdin.close()
+            run.wait()
+        self.addCleanup(end)
+        return run
+
+    def held(self):
+        return {r["holder"] for r in self.db.execute(
+            "SELECT holder FROM lease_entries WHERE resource IS NOT NULL")}
+
+    def test_force_never_ends_a_guest_under_the_lane_root(self):
+        guest = self.admit(light_plan(), strand="welle-x/g")
+        self.assertEqual("north", getattr(guest, "lane", None), guest)
+        self.assertNotEqual("tree", guest.tree)
+        # w3 gastlane (#1697): a floor (cargo) guest never lands on the lane a
+        # foreign holder holds, so no foreign run lives in the lease's tree/
+        floor = self.admit(TestFloorPlanNeedsNoLease.floor_plan(), strand="welle-x/f", queue=False)
+        self.assertIsInstance(floor, schedule.Queued, floor)
+        self.assertIn("lane north is leased to welle-x/a", floor.reason)
+        in_wt = self.proc(guest.tree)
+        res = schedule.lease_release(self.db, "welle-x/a", now=T0 + 60, force=True)
+        self.assertEqual(0, res.code, res.err)
+        self.assertNotIn("welle-x/a", self.held())
+        self.assertIsNone(in_wt.poll(), "--force ended the guest %s in %s" % (guest.run, guest.tree))
+        self.assertNotIn("ended pid", res.err)
+
+    def test_force_ends_nothing_while_a_guest_tree_gives_no_answer(self):
+        # D82 close (#1712, lease review A M11): a guest tree without an answer
+        # left its pids in the lane tree's answer, and the probe of an own tree
+        # (cmdline/environ match) could end a foreign run -- fail-open on the kill
+        own = self.admit(light_plan(), strand="welle-x/a")
+        guest = self.admit(light_plan(), strand="welle-x/g")
+        self.assertEqual(("north", "north"), (getattr(own, "lane", None), getattr(guest, "lane", None)))
+        mine = self.proc(own.tree)
+        real = schedule._run_tree_procs
+
+        def mute_guest(db, name, tree):
+            return None if tree == guest.tree else real(db, name, tree)
+        with unittest.mock.patch.object(schedule, "_run_tree_procs", side_effect=mute_guest):
+            res = schedule.lease_release(self.db, "welle-x/a", now=T0 + 60, force=True)
+        self.assertIsNone(mine.poll(), "--force ended a pid while a guest tree gave no answer")
+        self.assertNotIn("ended pid", res.err)
+        self.assertIn("without a probe", res.err)
+
+    def test_force_ends_only_the_runs_own_tree(self):
+        own = self.admit(light_plan(), strand="welle-x/a")
+        self.assertEqual("north", getattr(own, "lane", None), own)
+        self.assertEqual(own.run, schedule._holder(schedule._load(self.db), "welle-x/a")["run"])
+        mine, build, stranger = self.proc(own.tree), self.proc("tree"), self.proc("wt/stranger")
+        res = schedule.lease_release(self.db, "welle-x/a", now=T0 + 60, force=True)
+        self.assertEqual(0, res.code, res.err)
+        kit_time.until("the forced release ends the own run's tree",
+                       lambda: mine.poll() is not None and build.poll() is not None)
+        self.assertIsNone(stranger.poll(), "--force ended a process outside the lease's trees")
+        ended = re.search(r"ended pid ([0-9, ]+) in the lane tree", res.err)
+        self.assertIsNotNone(ended, res.err)
+        self.assertEqual({mine.pid, build.pid}, {int(p) for p in ended.group(1).split(", ")})
+
+
+class TestInitForceKeepsTheLiving(ScheduleCase):
+    """d82 force (#1680): `init --force` deleted every holder and the whole queue --
+    a live run's lease and the place of a blocking waiter too. It keeps holders
+    with a live run and blocking waiters with a live process and drops only the
+    dead; `--lanes` changes only the list of lanes."""
+
+    arm = TestLeaseKitFinds.arm
+
+    def test_init_force_keeps_live_holders_and_waiters(self):
+        self.arm("north", "south")
+        lanes_file = os.path.join(self._tmp.name, "lanes")
+        with open(lanes_file, "a") as fh:
+            fh.write("west builder@west.example.invalid\n")
+        self.lanes("north", "south", "west")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/a", lane="north", now=T0).code)
+        run = self.admit(cargo_plan(), strand="welle-x/a")
+        self.assertEqual("north", getattr(run, "lane", None), run)
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/b", lane="south", now=T0).code)
+        self.assertEqual(3, schedule.lease_take(self.db, "welle-x/c", now=T0 + 10, wait=True).code)
+        self.assertEqual(3, schedule.lease_take(self.db, "welle-x/d", now=T0 + 20).code)
+        self.assertEqual(3, schedule.lease_take(self.db, "welle-x/e", now=T0 + 30, wait=True).code)
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        self.db.execute("UPDATE lease_waiters SET pid = ?, start = '' WHERE holder = 'welle-x/e'",
+                        (gone.pid,))
+        self.db.commit()
+        res = schedule.lease_init(self.db, lanes="north,south,west", lanes_file=lanes_file,
+                                  force=True, now=T0 + 60)
+        self.assertEqual(0, res.code, res.err)
+        st = schedule._load(self.db)
+        self.assertEqual(["north", "south", "west"], st["lanes"])
+        self.assertEqual([("welle-x/a", "north", run.run)],
+                         [(h["strand"], h.get("lane"), h.get("run")) for h in st["holders"]])
+        self.assertEqual(["welle-x/c"], [w["strand"] for w in st["waiting"]])
+
+
+class TestWhoNamesTheRuns(ScheduleCase):
+    """d82 lease (#1680, OR-W3-56/-58/-71): `who` printed only `h.pids` (the
+    admission enters none: "pid -"), never the run of a lease nor the run that
+    bound it -- a strand's token hung at a guest and nobody could see why. Each
+    holder line names its own run and the run that binds the lease; a host lease
+    of a rollout (a general lease of the store) shows like any other."""
+
+    arm = TestLeaseKitFinds.arm
+
+    def setUp(self):
+        super().setUp()
+        self.arm("north")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/b", lane="north", now=T0).code)
+
+    def line(self, out, who="welle-x/b"):
+        return next(ln for ln in out.splitlines() if ln.startswith("  %s " % who))
+
+    def test_who_names_the_binding_run(self):
+        own = self.admit(cargo_plan(), strand="welle-x/b")
+        line = self.line(schedule.lease_who(self.db, now=T0 + 60).out)
+        self.assertIn("run %s, bound by %s (%s)" % (own.run, own.run, own.workpackage), line)
+        self.finish(own, {"precheck": "GREEN", "build": "GREEN", "tests": "GREEN",
+                          "export-audit": "GREEN"})
+        guest = self.admit(light_plan(), strand="welle-x/g", minutes=61)
+        self.assertFalse(guest.lease_taken)
+        line = self.line(schedule.lease_who(self.db, now=T0 + 3700).out)
+        self.assertIn("run -, bound by -", line, "a guest binds no lease")
+        # a foreign floor guest never runs under the lease (w3 gastlane); the
+        # holder's own floor pass is the cargo run in tree/ that binds it
+        floor = self.admit(TestFloorPlanNeedsNoLease.floor_plan(), strand="welle-x/b", minutes=62,
+                           queue=False)
+        self.assertEqual("tree", floor.tree)
+        line = self.line(schedule.lease_who(self.db, now=T0 + 3760).out)
+        self.assertIn("run %s, bound by %s (%s)" % (floor.run, floor.run, floor.workpackage), line)
+
+    def test_who_shows_the_host_lease_of_a_rollout(self):
+        # the interface of d82 roll: a host lease is `host:<address>`, its holder
+        # `rollout/<run>` (a rollout) or `messung/<name>` (a measurement)
+        for n, (addr, holder) in enumerate((("192.0.2.10", "rollout/r050"),
+                                            ("127.0.0.1", "messung/latenz"))):
+            self.assertEqual("host:" + addr, schedule.HOST_LEASE_PREFIX + addr)
+            self.assertTrue(store.lease_take(self.db, schedule.HOST_LEASE_PREFIX + addr, holder,
+                                             run="roll-%d" % n, at=schedule._iso(T0)))
+        out = schedule.lease_who(self.db, now=T0 + 600).out
+        self.assertIn("  rollout/r050  host 192.0.2.10  held 10 min, run roll-0", out)
+        self.assertIn("  messung/latenz  host 127.0.0.1  held 10 min, run roll-1", out)
+        self.assertIn("welle-x/b  lane north", out)
+
+
+class TestPoolHold(ScheduleCase):
+    """d82 force (#1680, OR-W3-17/-18/-20/-26): there was no hold of the pool --
+    whoever wanted to give one wave precedence had to end the waiters. `token
+    hold <holder>` admits only that holder while it stands, every waiter keeps its
+    place, `who` names reason and setter; no clock ends it, only `--off`."""
+
+    arm = TestLeaseKitFinds.arm
+    queue = TestLeaseKitFindsWave.queue
+
+    def offered(self):
+        return {r["holder"]: r["offered"] for r in self.db.execute(
+            "SELECT holder, offered FROM lease_entries WHERE resource IS NULL")}
+
+    def test_a_held_pool_admits_only_its_exception(self):
+        self.arm("north", "south")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/a", lane="north", now=T0).code)
+        self.assertEqual(2, schedule.lease_hold(self.db, "welle-x/k", by="coordinator", now=T0).code,
+                         "a hold names its reason")
+        res = schedule.lease_hold(self.db, "welle-x/k", reason="release r050 first", by="coordinator",
+                                  now=T0 + 60)
+        self.assertEqual(0, res.code, res.err)
+        took = schedule.lease_take(self.db, "welle-x/b", now=T0 + 120)
+        self.assertEqual(3, took.code, took.err)
+        self.assertIn("held for welle-x/k", took.err)
+        for strand, plan in (("welle-x/c", cargo_plan()), ("welle-x/g", light_plan()),
+                             ("welle-x/a", cargo_plan())):
+            adm = self.admit(plan, strand=strand, minutes=3)
+            self.assertIsInstance(adm, schedule.Queued, (strand, adm))
+            self.assertIn("held for welle-x/k", adm.reason)
+            self.assertFalse(adm.final, "a hold ends by --off: the wait goes on")
+        self.assertEqual(["welle-x/b", "welle-x/c"], [h for h, _ in self.queue()])
+        mine = schedule.lease_take(self.db, "welle-x/k", now=T0 + 240)
+        self.assertEqual(0, mine.code, mine.err)
+        self.assertEqual("south", mine.lane, "the exception goes past every waiter")
+        who = schedule.lease_who(self.db, now=T0 + 300).out
+        self.assertIn("hold: only welle-x/k is admitted -- release r050 first "
+                      "(set by coordinator at %s)" % schedule._iso(T0 + 60), who)
+        off = schedule.lease_hold(self.db, None, off=True, by="coordinator", now=T0 + 360)
+        self.assertEqual(0, off.code, off.err)
+        self.assertNotIn("hold:", schedule.lease_who(self.db, now=T0 + 360).out)
+        guest = self.admit(light_plan(), strand="welle-x/g", minutes=7)
+        self.assertNotIsInstance(guest, schedule.Queued, guest)
+
+    def test_a_hold_keeps_every_place(self):
+        self.arm("north")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/a", lane="north", now=T0).code)
+        self.assertEqual(3, schedule.lease_take(self.db, "welle-x/b", now=T0 + 10).code)
+        self.assertEqual(3, schedule.lease_take(self.db, "welle-x/c", now=T0 + 20, wait=True).code)
+        self.assertEqual(0, schedule.lease_hold(self.db, "welle-x/k", reason="measure", by="k",
+                                                now=T0 + 30).code)
+        self.assertEqual(0, schedule.lease_release(self.db, "welle-x/a", now=T0 + 60,
+                                                   branch="welle-x/a").code)
+        self.assertEqual({"welle-x/b": None, "welle-x/c": None}, self.offered(),
+                         "a held pool offers its free lane to no waiter")
+        # far beyond the ttl (90 min) and the offer period: nobody drops out
+        late = T0 + 300 * 60
+        self.assertEqual(3, schedule.lease_take(self.db, "welle-x/d", now=late).code)
+        self.assertEqual(["welle-x/b", "welle-x/c", "welle-x/d"], [h for h, _ in self.queue()])
+        self.assertEqual(0, schedule.lease_hold(self.db, None, off=True, by="k", now=late + 60).code)
+        self.assertEqual(3, schedule.lease_take(self.db, "welle-x/e", now=late + 120).code)
+        self.assertEqual(["welle-x/b", "welle-x/c", "welle-x/d", "welle-x/e"],
+                         [h for h, _ in self.queue()], "the hold's time counts for no waiter")
+        self.assertEqual("north", self.offered()["welle-x/b"], "the head of the queue is first again")
+        self.assertEqual("north", schedule.lease_take(self.db, "welle-x/b", now=late + 180).lane)
+
+
+class TestMergeLeavesItsLane(ScheduleCase):
+    """d82 lease (#1680, OR-W3-47/-60/-72): core merges stood 33-40 min in the
+    admission while their strand held a lane -- the merge gate runs under the
+    strand's holder and hung at that lease (guest on it, or a cargo run). A merge
+    pass whose lane only guests use runs at once; one whose lane a cargo run holds
+    takes another free lane: the held lane binds no merge. The objections of W2
+    candlease (#1638, review I1-I4, m1, m3) each have a pin here."""
+
+    arm = TestLeaseKitFinds.arm
+    queue = TestLeaseKitFindsWave.queue
+    holders = TestLeaseKitFindsWave.holders
+
+    def held(self, key):
+        return next(h for h in schedule._load(self.db)["holders"] if h["strand"] == key)
+
+    def test_a_merge_pass_runs_on_a_lane_only_guests_use(self):
+        self.arm("north", "south")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/b", lane="north", now=T0).code)
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="south", now=T0).code)
+        guest = self.admit(light_plan(), strand="welle-x/g", lane_pref="north")
+        self.assertFalse(guest.lease_taken)
+        adm = self.admit(cargo_plan(), strand="welle-x/b", queue=False, merge=True, minutes=1)
+        self.assertEqual("north", getattr(adm, "lane", None), adm)
+        self.assertEqual(adm.run, self.held("welle-x/b")["run"])
+
+    def test_a_merge_leaves_a_lane_a_cargo_run_holds(self):
+        self.arm("north", "south")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/b", lane="north", now=T0).code)
+        own = self.admit(cargo_plan(base="strand"), strand="welle-x/b")
+        self.assertEqual("north", getattr(own, "lane", None), own)
+        adm = self.admit(cargo_plan(), strand="welle-x/b", queue=False, merge=True, minutes=1)
+        self.assertEqual("south", getattr(adm, "lane", None), adm)
+        self.assertEqual("tree", adm.tree)
+        # candlease m1: the merge never touches the strand's lease -- lane and run stay
+        self.assertEqual("north", self.held("welle-x/b")["lane"])
+        self.assertEqual(own.run, self.held("welle-x/b")["run"])
+        self.assertEqual([], self.queue())
+        self.finish(adm, {})
+        self.assertEqual(own.run, self.held("welle-x/b")["run"])
+        self.assertEqual({"welle-x/b": "north"}, self.holders())
+
+    def test_a_merge_leaving_its_lane_waits_ahead_when_no_lane_is_left(self):
+        self.arm("north", "south")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/b", lane="north", now=T0).code)
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="south", now=T0).code)
+        own = self.admit(cargo_plan(base="strand"), strand="welle-x/b")
+        self.assertEqual("north", getattr(own, "lane", None), own)
+        cand = os.path.join(self._tmp.name, "merge-b")
+        os.mkdir(cand)
+        q = self.admit(cargo_plan(), strand="welle-x/b", queue=False, merge=True,
+                       release_tree=cand, minutes=1)
+        self.assertIsInstance(q, schedule.Queued)
+        self.assertEqual([("welle-x/b", None)], self.queue())
+        self.assertEqual(0, schedule.lease_release(self.db, "welle-x/x", now=T0 + 120,
+                                                   branch="welle-x/x").code)
+        adm = self.admit(cargo_plan(), strand="welle-x/b", queue=False, merge=True,
+                         release_tree=cand, minutes=3)
+        self.assertEqual("south", getattr(adm, "lane", None), adm)
+        self.assertEqual([], self.queue(), "the admitted merge leaves the queue")
+        self.assertEqual(own.run, self.held("welle-x/b")["run"])
+
+    def test_a_floor_merge_gate_takes_no_place(self):
+        # candlease I1: a floor gate never waits for a lane it does not need (#1607)
+        self.arm("north")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="north", now=T0).code)
+        adm = self.admit(TestFloorPlanNeedsNoLease.floor_plan(), strand="welle-x/b", queue=False,
+                         merge=True)
+        # w3 gastlane (#1697): the only lane is held by a foreign strand -- the floor
+        # gate waits for its release (not final), still without a place or a lease
+        self.assertIsInstance(adm, schedule.Queued, adm)
+        self.assertFalse(adm.final, adm)
+        self.assertIn("lane north is leased to welle-x/x", adm.reason)
+        self.assertEqual([], self.queue())
+        self.assertEqual(0, schedule.lease_release(self.db, "welle-x/x", now=T0 + 60).code)
+        adm = self.admit(TestFloorPlanNeedsNoLease.floor_plan(), strand="welle-x/b", queue=False,
+                         merge=True, minutes=2)
+        self.assertEqual("north", getattr(adm, "lane", None), adm)
+        self.assertFalse(adm.lease_taken)
+        self.assertEqual([], self.queue())
+
+    def test_a_merge_beside_an_unfit_free_lane_keeps_waiting(self):
+        # candlease I2: the lane is chosen by the admission itself -- a free lane it
+        # would not take (drained) never ends the merge; the refusal is not final
+        self.arm("north", "south")
+        schedule.sync_runners(self.db, [FakeLane("south", threads=24)], states={"south": "drained"})
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="north", now=T0).code)
+        q = self.admit(cargo_plan(), strand="welle-x/b", queue=False, merge=True)
+        self.assertIsInstance(q, schedule.Queued)
+        self.assertFalse(q.final, q)
+
+    def test_a_batch_merge_leaves_a_member_lane_a_cargo_run_holds(self):
+        # candlease I3: a batch speaks for its member's lease; a cargo run there sends
+        # the batch to a free lane, the member's lease and run stay untouched
+        self.arm("north", "south")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/b", lane="north", now=T0).code)
+        own = self.admit(cargo_plan(base="strand"), strand="welle-x/b")
+        adm = self.admit(cargo_plan(), strand="welle-x/a+b", queue=False, merge=True, minutes=1)
+        self.assertEqual("south", getattr(adm, "lane", None), adm)
+        self.assertEqual(own.run, self.held("welle-x/b")["run"])
+        self.finish(adm, {})
+        self.assertEqual({"welle-x/b": "north"}, self.holders())
+
+    def test_a_merge_admitted_on_its_held_lane_leaves_the_queue(self):
+        # d82 fix A I1: a merge that queued in the leaves branch (its lane bound by a
+        # cargo run, no lane left) and is then admitted on its held lane once that
+        # run ended gives its place up -- a phantom place of class merge stood at
+        # the head and took the offer of the next free lane from every waiter.
+        self.arm("north", "south")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/b", lane="north", now=T0).code)
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="south", now=T0).code)
+        own = self.admit(cargo_plan(base="strand"), strand="welle-x/b")
+        self.assertEqual("north", getattr(own, "lane", None), own)
+        cand = os.path.join(self._tmp.name, "merge-b")
+        os.mkdir(cand)
+        q = self.admit(cargo_plan(), strand="welle-x/b", queue=False, merge=True,
+                       release_tree=cand, minutes=1)
+        self.assertIsInstance(q, schedule.Queued)
+        self.assertEqual([("welle-x/b", None)], self.queue())
+        self.finish(own, {"precheck": "GREEN", "build": "GREEN", "tests": "GREEN",
+                          "export-audit": "GREEN"})
+        adm = self.admit(cargo_plan(), strand="welle-x/b", queue=False, merge=True,
+                         release_tree=cand, minutes=61)
+        self.assertEqual("north", getattr(adm, "lane", None), adm)
+        self.assertEqual(adm.run, self.held("welle-x/b")["run"])
+        self.assertEqual([], self.queue(), "the merge admitted on its held lane left the queue")
+        self.assertEqual(0, schedule.lease_release(self.db, "welle-x/x", now=T0 + 3670,
+                                                   branch="welle-x/x").code)
+        res = schedule.lease_take(self.db, "welle-x/c", now=T0 + 3680)
+        self.assertEqual((0, "south"), (res.code, res.lane), res.err)
+
+    def test_a_lane_wide_merge_beside_a_guest_takes_another_free_lane(self):
+        # d82 fix A I3: a real core merge books the whole lane (build/tests are
+        # CPU_LANE). Beside a guest on its held lane it does not fit there -- it
+        # waited for that lane alone (the W3 Ist with another reason) while south
+        # was free. It runs at once on a free lane, beside its strand's lease.
+        self.arm("north", "south")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/b", lane="north", now=T0).code)
+        guest = self.admit(light_plan(), strand="welle-x/g", lane_pref="north")
+        self.assertFalse(guest.lease_taken)
+        wide = make_plan(station("build", cpu=plan_mod.CPU_LANE, cargo=1),
+                         station("tests", cpu=plan_mod.CPU_LANE, after=["build"]))
+        adm = self.admit(wide, strand="welle-x/b", queue=False, merge=True, minutes=1)
+        self.assertEqual("south", getattr(adm, "lane", None), adm)
+        self.assertEqual(24, adm.dispatch["capacity"]["cpu"], "the merge books the whole lane")
+        self.assertFalse(adm.lease_taken)
+        self.assertEqual({"welle-x/b": "north"}, self.holders())
+        self.assertEqual([], self.queue())
+
+    def test_a_lane_a_leaseless_merge_builds_on_is_offered_to_no_one(self):
+        # d82 fix C (review A M9, delta N2): a merge that leaves its lane builds in
+        # the tree/ of a free lane without a lease of its own. That lane stayed free
+        # in `_lanes_left`: the next waiter took its lease and was bound by the
+        # merge's run ("lease in use by run"), `release` refused it until the merge
+        # ended. While the merge lives the lane is offered to no one, then it is.
+        self.arm("north", "south")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/b", lane="north", now=T0).code)
+        own = self.admit(cargo_plan(base="strand"), strand="welle-x/b")
+        self.assertEqual("north", getattr(own, "lane", None), own)
+        merge = self.admit(cargo_plan(), strand="welle-x/b", queue=False, merge=True, minutes=1)
+        self.assertEqual("south", getattr(merge, "lane", None), merge)
+        self.assertFalse(merge.lease_taken)
+        res = schedule.lease_take(self.db, "welle-x/c", now=T0 + 120)
+        self.assertEqual((3, None), (res.code, res.lane), res.err)
+        st = schedule._load(self.db)
+        self.assertEqual([("welle-x/c", None)],
+                         [(w["strand"], (w.get("offered") or {}).get("lane")) for w in st["waiting"]],
+                         "the lane of the leaseless merge was offered")
+        self.assertEqual({"welle-x/b": "north"}, self.holders())
+        self.finish(merge, {})
+        res = schedule.lease_take(self.db, "welle-x/c", now=T0 + 3700)
+        self.assertEqual((0, "south"), (res.code, res.lane), res.err)
+
+    def test_a_lane_a_leaseless_run_builds_on_is_named_so(self):
+        # D82 close (#1712, delta C minor 2): a lane out of the offer only for a
+        # leaseless merge run was "leased to another strand or a waiter ahead" --
+        # no lease there; the line names the run that builds there.
+        self.arm("north", "south")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/b", lane="north", now=T0).code)
+        own = self.admit(cargo_plan(base="strand"), strand="welle-x/b")
+        self.assertEqual("north", getattr(own, "lane", None), own)
+        merge = self.admit(cargo_plan(), strand="welle-x/b", queue=False, merge=True, minutes=1)
+        self.assertEqual("south", getattr(merge, "lane", None), merge)
+        q = self.admit(cargo_plan(), strand="welle-x/c", queue=False, minutes=2)
+        self.assertIsInstance(q, schedule.Queued, q)
+        self.assertIn("lane south: a leaseless run builds there", q.reason)
+        self.assertIn("lane north is leased to another strand or a waiter ahead", q.reason)
+
+    def test_a_lane_wide_merge_with_no_lane_left_waits_for_its_held_lane(self):
+        # d82 fix A I3: no free lane -- the merge waits (not final) and takes its
+        # held lane once the guest there ended; it never books over the guest.
+        self.arm("north", "south")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/b", lane="north", now=T0).code)
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="south", now=T0).code)
+        guest = self.admit(light_plan(), strand="welle-x/g", lane_pref="north")
+        wide = make_plan(station("build", cpu=plan_mod.CPU_LANE, cargo=1),
+                         station("tests", cpu=plan_mod.CPU_LANE, after=["build"]))
+        q = self.admit(wide, strand="welle-x/b", queue=False, merge=True, minutes=1)
+        self.assertIsInstance(q, schedule.Queued, q)
+        self.assertFalse(q.final, q)
+        self.finish(guest, {"unittests": "GREEN"})
+        adm = self.admit(wide, strand="welle-x/b", queue=False, merge=True, minutes=2)
+        self.assertEqual("north", getattr(adm, "lane", None), adm)
+        self.assertEqual(adm.run, self.held("welle-x/b")["run"])
+
+    def test_a_merge_place_goes_with_its_candidate_tree(self):
+        # candlease m3: a merge that ended (its candidate tree discarded) holds no
+        # offer -- the next caller drops its place, no TTL wait
+        self.arm("north")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/x", lane="north", now=T0).code)
+        cand = os.path.join(self._tmp.name, "merge-b")
+        os.mkdir(cand)
+        self.admit(cargo_plan(), strand="welle-x/b", queue=False, merge=True, release_tree=cand)
+        self.assertEqual([("welle-x/b", None)], self.queue())
+        os.rmdir(cand)
+        self.assertEqual(3, schedule.lease_take(self.db, "welle-x/c", now=T0 + 60).code)
+        self.assertEqual([("welle-x/c", None)], self.queue())
+
+
 class TestOverdueLeaseGoesByItself(ScheduleCase):
     """w1 leaseklar (#1620, OR-W1-93): `who` showed a lane lease `STALE: last seen
     N min ago, no live process` and it stayed until someone ran `release --force`.
@@ -3024,6 +4125,42 @@ class TestOverdueLeaseGoesByItself(ScheduleCase):
                 self.assertEqual(0, res.code, res.err)
                 self.assertEqual(["welle-x/a"], self.holders())
                 self.assertIn("STALE", res.out)
+
+    def guest_beside(self, at):
+        """A guest run in its own tree on north, admitted a minute before `at`; the lane
+        root answers its pid 4242, the probe of its tree says the pid is the guest's."""
+        self.answer = [4242]
+        g = self.admit(light_plan(), strand="welle-x/g", minutes=(at - T0) // 60 - 1)
+        self.assertEqual("north", getattr(g, "lane", None), g)
+        self.assertFalse(g.lease_taken)
+        schedule._ws_probe = lambda ln, ws: [4242] if ws.endswith("/" + g.tree) else []
+        return g
+
+    def test_an_overdue_lease_beside_a_guest_goes(self):
+        # d82 fix A I2: only `release` subtracted the guests' pids; the overdue
+        # reclaim probed the whole lane root and kept the lease stale-but-busy
+        # for as long as guests followed guests ("a guest binds no lease").
+        self.guest_beside(self.overdue)
+        res = schedule.lease_who(self.db, now=self.overdue)
+        self.assertEqual(0, res.code, res.err)
+        self.assertEqual([], self.holders(), res.out + res.err)
+
+    def test_an_idle_lease_beside_a_guest_goes_to_the_next_take(self):
+        # d82 fix A I2: the idle reclaim of a take (`_probe_stale_lanes`) as well
+        later = T0 + (schedule.LEASE_IDLE_MIN + 1) * 60
+        self.guest_beside(later)
+        res = schedule.lease_take(self.db, "welle-x/c", lane="north", now=later)
+        self.assertEqual(0, res.code, res.err)
+        self.assertEqual(["welle-x/c"], self.holders())
+
+    def test_a_pid_outside_every_guest_tree_keeps_an_overdue_lease(self):
+        # GH #1228 stays on the reclaim path: a pid no guest owns keeps the lease
+        self.guest_beside(self.overdue)
+        self.answer = [4242, 4343]
+        res = schedule.lease_who(self.db, now=self.overdue)
+        self.assertEqual(0, res.code, res.err)
+        self.assertEqual(["welle-x/a"], self.holders())
+        self.assertIn("but pid 4343 live in the lane tree", res.err)
 
     def test_a_lease_inside_its_deadline_is_neither_probed_nor_freed(self):
         res = schedule.lease_who(self.db, now=T0 + 60)
@@ -3110,6 +4247,146 @@ class WarmTargetGrowth(ScheduleCase):
         self.lanes("north")
         adm = self.admit(self.plan_with_aux())
         self.assertEqual(115, adm.dispatch["budget"]["need_free_g"])
+
+
+class TestCloseLeaseMinors(ScheduleCase):
+    """D82 close (#1712): the content minors of the lease review (berichte/lease.md
+    Teil A, Delta C) that still held on master."""
+
+    arm = TestLeaseKitFinds.arm
+
+    def workpackage(self, wid, at, **doc):
+        self.db.execute("INSERT INTO items (id, type, state, doc, created_at, updated_at) "
+                        "VALUES (?, 'workpackage', 'done', ?, ?, ?)",
+                        (wid, json.dumps(dict(doc, tree="tree")), at, at))
+
+    def test_widest_is_gone(self):
+        # A M3: after narrow_out and --any-lane no product code asked it
+        self.assertFalse(hasattr(schedule, "widest"))
+
+    def test_a_release_leaves_a_lane_a_cargo_run_holds(self):
+        # A M4: `leaves` held for merge only; a release pass whose lease a cargo
+        # run binds waited with "one run per lease" although a lane stood free
+        self.arm("north", "south")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/rel", lane="north", now=T0).code)
+        own = self.admit(cargo_plan(base="strand"), strand="welle-x/rel")
+        self.assertEqual("north", getattr(own, "lane", None), own)
+        adm = self.admit(cargo_plan(), strand="welle-x/rel", mode="release", queue=False, minutes=1)
+        self.assertEqual("south", getattr(adm, "lane", None), adm)
+        self.assertEqual("north", next(h for h in schedule._load(self.db)["holders"]
+                                       if h["strand"] == "welle-x/rel")["lane"])
+
+    def test_the_dry_question_takes_the_write_lock_first(self):
+        # A M5: a bare SAVEPOINT began DEFERRED; the first write had to lift the
+        # lock and met SQLITE_BUSY beside a writer
+        self.arm("north")
+        said = []
+        self.db.set_trace_callback(said.append)
+        try:
+            schedule.admit_dry(self.db, klass="merge", cpu=4, wave="welle-x")
+        finally:
+            self.db.set_trace_callback(None)
+        first = next(s for s in said if s.split()[0].upper() in ("BEGIN", "SAVEPOINT"))
+        self.assertEqual("BEGIN IMMEDIATE", first.strip().upper())
+        self.assertFalse(self.db.in_transaction)
+
+    def test_a_locked_store_is_a_dry_line(self):
+        with unittest.mock.patch.object(schedule, "admit_dry",
+                                        side_effect=sqlite3.OperationalError("database is locked")):
+            code, out, err = schedule._dry_cli(["--class", "merge", "--cpu", "4"],
+                                               {"MECLAW_PIPELINE_DB": os.path.join(self._tmp.name, "pipeline.db")})
+        self.assertEqual((2, ""), (code, out))
+        self.assertIn("database is locked", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_the_last_builds_read_one_doc_per_lane(self):
+        # A M6: every admission parsed every workpackage of tree 'tree' (7899 in
+        # the real store, 0.57 s under BEGIN IMMEDIATE)
+        for i in range(3):
+            self.workpackage("wp-n%d" % i, "2027-01-15T07:0%d:00Z" % i, lane="north",
+                             strand="welle-x/n%d" % i, base="b", repo="meclaw")
+        for i in range(2):
+            self.workpackage("wp-s%d" % i, "2027-01-15T07:0%d:00Z" % i, lane="south",
+                             strand="welle-x/s%d" % i, base="b", repo="meclaw")
+        with unittest.mock.patch.object(schedule.json, "loads", wraps=json.loads) as loads:
+            _warm, last = schedule._last_builds(self.db)
+        self.assertEqual({"north": "welle-x/n2", "south": "welle-x/s1"},
+                         {k: v["strand"] for k, v in last.items()})
+        self.assertEqual(2, loads.call_count)
+
+    def test_the_last_builds_cost_grows_with_the_store_not_its_square(self):
+        # D82 close review (Critical): the correlated subquery read every
+        # workpackage once per workpackage -- 30 s for 7 899 under BEGIN
+        # IMMEDIATE. Counted in SQLite VM steps (progress handler), no clock:
+        # twice the store costs about twice the steps, not four times.
+        def steps(n, first):
+            for i in range(first, n):
+                self.workpackage("wp-c%d" % i, "2027-01-15T07:%02d:%02dZ" % (i // 60 % 60, i % 60),
+                                 lane=("north", "south", "east", "west")[i % 4],
+                                 strand="welle-x/c%d" % i, base="b", repo="meclaw")
+            count = [0]
+
+            def tick():
+                count[0] += 1
+                return 0
+            self.db.set_progress_handler(tick, 100)
+            try:
+                _warm, last = schedule._last_builds(self.db)
+            finally:
+                self.db.set_progress_handler(None, 100)
+            self.assertEqual(4, len(last))
+            return count[0]
+        small = steps(150, 0)
+        big = steps(300, 150)
+        self.assertLess(big, 3 * small, (small, big))
+
+    def test_a_pass_without_base_matches_no_base(self):
+        # A M7 (b): `doc.get("base") == base` matched None == None
+        self.workpackage("wp-n", "2027-01-15T07:00:00Z", lane="north", strand="welle-x/o",
+                         base="b1", repo="meclaw")
+        self.workpackage("wp-s", "2027-01-15T07:00:00Z", lane="south", strand="welle-x/o",
+                         base=None, repo="meclaw")
+        got = schedule._lane_choice(self.db, ["north", "south"], {}, [], wide=False, guest=False,
+                                    strand="welle-x/me", base=None, repo="meclaw")
+        self.assertEqual(["north", "south"], got)
+
+    def test_a_candidate_waiter_keeps_its_class_without_its_row(self):
+        # A M10: an older core's _save drops every class row but merge/release
+        self.arm("north")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/a", lane="north", now=T0).code)
+        key = "welle-x/candidate:0123456789ab-1"
+        self.assertEqual(3, schedule.lease_take(self.db, key, now=T0 + 1, wait=True).code)
+        self.db.execute("DELETE FROM lease_classes")
+        self.db.commit()
+        w = next(w for w in schedule._load(self.db)["waiting"] if w["strand"] == key)
+        self.assertTrue(w.get("candidate"), w)
+
+    def test_the_stale_probe_sees_the_lane_a_leaseless_merge_builds_on(self):
+        # Delta C Minor 1: the pre-probe judged the lanes without
+        # `_mark_leaseless`; `_prune` judged with it -- an idle lease that blocks
+        # a waiter was never probed while a merge built leaseless
+        self.arm("north", "south", "west")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/a", lane="west", now=T0).code)
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/b", lane="north", now=T0).code)
+        own = self.admit(cargo_plan(base="strand"), strand="welle-x/b")
+        self.assertEqual("north", getattr(own, "lane", None), own)
+        merge = self.admit(cargo_plan(), strand="welle-x/b", queue=False, merge=True, minutes=1)
+        self.assertEqual("south", getattr(merge, "lane", None), merge)
+        self.assertEqual(3, schedule.lease_take(self.db, "welle-x/w", now=T0 + 120, wait=True).code)
+        later = T0 + 60 * (schedule.LEASE_IDLE_MIN + 5)
+        self.assertIn("west", schedule._probe_stale_lanes(self.db, "welle-x/w", "", later))
+
+    def test_a_release_below_the_floor_keeps_its_place_of_class_release(self):
+        # Nachzug M1: the one free lane below the disk floor counted as free, so
+        # the release queued without a place (no class, a race for the next lane)
+        self.arm("north", "south")
+        self.assertEqual(0, schedule.lease_take(self.db, "welle-x/a", lane="north", now=T0).code)
+        schedule._disk_probe = lambda ln: 50.0 if getattr(ln, "name", "") == "south" else None
+        res = self.admit(cargo_plan(), strand="welle-x/rel", mode="release", queue=True)
+        self.assertIsInstance(res, schedule.Queued, res)
+        w = [w for w in schedule._load(self.db)["waiting"] if w["strand"] == "welle-x/rel"]
+        self.assertEqual(1, len(w), res)
+        self.assertTrue(w[0].get("release"), w)
 
 
 if __name__ == "__main__":

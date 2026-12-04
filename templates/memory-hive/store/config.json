@@ -82,6 +82,10 @@
         "answers": {
           "type": "text",
           "default": ""
+        },
+        "subject_origin": {
+          "type": "text",
+          "default": ""
         }
       },
       "entities": {

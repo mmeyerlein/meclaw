@@ -1767,6 +1767,114 @@ class ReleaseRecordTest(unittest.TestCase):
         self.assertIn("docs/status.en.md", turnaround.RELEASE_RECORD_FILES)
 
 
+class ReleaseStandTest(unittest.TestCase):
+    """`pipeline.py release stand <commit>`: the commit's tree, the release record
+    read neutrally (D82 #1686, OR-D82-P-7) -- the rule of the release receipt."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.repo = os.path.join(os.path.realpath(self._tmp.name), "r")
+        os.makedirs(self.repo)
+        env = mock.patch.dict(os.environ, {
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        tm.git(self.repo, "init", "-q", "-b", "master")
+        self.a = commit(self.repo, RELEASE_TREE, "a")
+
+    def tree(self, rev):
+        return tm.git(self.repo, "rev-parse", rev + "^{tree}")
+
+    def record(self, version):
+        """A release cut's record on top of HEAD: version bump, section, count, report."""
+        toml = RELEASE_TREE["crates/meclaw-x/Cargo.toml"]
+        return commit(self.repo, {
+            "Cargo.toml": RELEASE_TREE["Cargo.toml"].replace("0.2.0", version),
+            "crates/meclaw-x/Cargo.toml": toml.replace('"0.2.0"', '"%s"' % version),
+            "CHANGELOG.md": "# Changelog\n\n## [Unreleased]\n\n## [%s] - 2026-11-27\n\n- x\n" % version,
+            "docs/status.en.md": "# Status\n\nIt is young. The\n%s release gate ran 12 tests. "
+                                 "More.\n" % version,
+            "plans/w-2026-11-27/berichte/rel-%s.md" % version: "release %s\n" % version}, "cut")
+
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        from pipeline import cli
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = cli.main(["release", "stand"] + list(args))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_two_commits_share_a_stand_only_across_the_record(self):
+        b = self.record("0.3.0")
+        stand = turnaround.release_stand(self.repo, self.a)
+        self.assertEqual(stand, self.tree(self.a))
+        # the cut differs from A in its record alone: one stand, the tree of A
+        self.assertNotEqual(self.tree(b), self.tree(self.a))
+        self.assertEqual(turnaround.release_stand(self.repo, b), stand)
+        self.assertEqual(turnaround.release_record_equal(self.repo, self.a, b), (True, {}))
+        # a second record on top keeps it as well
+        c = self.record("0.3.1")
+        self.assertEqual(turnaround.release_stand(self.repo, c), stand)
+        # the command prints the stand, one line
+        rc, out, err = self.cli(b, "--repo", self.repo)
+        self.assertEqual((rc, out), (0, stand + "\n"), err)
+        # a commit that is none is exit 2, nothing printed
+        rc, out, err = self.cli("no-such-rev", "--repo", self.repo)
+        self.assertEqual((rc, out), (2, ""), err)
+        self.assertIn("release-stand: REFUSED", err)
+
+    def test_a_code_line_moves_the_stand(self):
+        b = self.record("0.3.0")
+        code = commit(self.repo, {"scripts/x.py": "print(1)\n# one line\n"}, "code")
+        stand = turnaround.release_stand(self.repo, code)
+        self.assertEqual(stand, self.tree(code))
+        self.assertNotEqual(stand, turnaround.release_stand(self.repo, b))
+        # a record on top of the code line keeps the new stand
+        self.assertEqual(turnaround.release_stand(self.repo, self.record("0.4.0")), stand)
+        # a manifest change beyond the version moves it
+        dep = commit(self.repo, {"crates/meclaw-x/Cargo.toml":
+                                 RELEASE_TREE["crates/meclaw-x/Cargo.toml"]
+                                 .replace('"0.2.0"', '"0.4.0"').replace('version = "1"', 'version = "2"')})
+        self.assertEqual(turnaround.release_stand(self.repo, dep), self.tree(dep))
+        # a wave record a script reads is a test input, no record: it moves the stand
+        reader = commit(self.repo, {
+            "scripts/r.py": 'P = "plans/w-2026-11-27/berichte/input.md"\n',
+            "plans/w-2026-11-27/berichte/input.md": "one\n"}, "reader")
+        moved = commit(self.repo, {"plans/w-2026-11-27/berichte/input.md": "two\n"}, "input")
+        self.assertEqual(turnaround.release_stand(self.repo, moved), self.tree(moved))
+        self.assertNotEqual(turnaround.release_stand(self.repo, moved),
+                            turnaround.release_stand(self.repo, reader))
+
+    def test_the_walk_stops_at_the_first_foreign_change(self):
+        """Fix-Runde 1 (Review release, Important): the walk needs "empty or
+        not" of `release_offending` -- after the first foreign change it reads
+        neither another change nor a single record (`reuse_tree`,
+        `reuse_readers`); the one rule stays `release_offending`."""
+        code = commit(self.repo, {
+            "scripts/z.py": "print(1)\n", "scripts/y.py": "print(2)\n",
+            "plans/w-2026-11-27/berichte/a.md": "a\n",
+            "plans/w-2026-11-27/berichte/b.md": "b\n"}, "code and records")
+        seen, real = [], turnaround.release_foreign
+
+        def foreign(*args):
+            why = real(*args)
+            seen.append((args[-1], why))
+            return why
+        readers = mock.Mock(side_effect=AssertionError("a record was read"))
+        with mock.patch.object(turnaround, "release_foreign", foreign), \
+                mock.patch.object(turnaround, "reuse_tree", readers), \
+                mock.patch.object(turnaround, "reuse_readers", readers):
+            self.assertEqual(turnaround.release_stand(self.repo, code), self.tree(code))
+        hits = [i for i, (_, why) in enumerate(seen) if why]
+        self.assertEqual([len(seen) - 1], hits)
+        readers.assert_not_called()
+        # the full answer stays the rule's: both foreign paths, named
+        bad = turnaround.release_offending(self.repo, self.a, code)
+        self.assertEqual({"scripts/y.py", "scripts/z.py"}, set(bad))
+
+
 def _receipt(tests=None, cache_from=None, mode="release", verdict="GREEN", station=True,
              run="run-000000000002"):
     st = {"name": "tests", "verdict": "GREEN", "tests": tests, "cache_from": cache_from}

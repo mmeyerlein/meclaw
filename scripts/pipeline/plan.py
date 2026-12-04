@@ -56,12 +56,14 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 # `needs.cpu` is fixed before admission picks a lane; `CPU_LANE` stands for
 # "every thread of the lane" until `resolve_cpu` knows nproc. A cargo station
 # runs at the lane's full width (CARGO_BUILD_JOBS), so it books all of it.
 CPU_LANE = 0
-# `gate-selftest` books one thread per shard of `selftest_shard.py` (GH #1126).
+# `gate-selftest` books one thread per shard of `selftest_shard.py` (GH #1126);
+# in a run without a cargo station it books the lane (`selftest_width`, d82 #1689).
 CPU_SHARDS = -2
 SELFTEST_SHARDS_ENV = "MECLAW_SELFTEST_SHARDS"
 # The floor of the shard count (`selftest_shards`: max(4, nproc // 4)) and the
@@ -99,7 +101,13 @@ NEEDS_KEYS = ("cpu", "colony", "browser_chromium", "browser_webkit", "export", "
 # and books `cargo_aux` (capacity 1, the executor's) instead of `cargo`: they
 # serialize with each other only and run beside `tests`; the chain loses 741 s.
 # Their edges stay (crate-isolation after build, precheck before both).
-AUX_TARGETS = {"crate-isolation": "iso", "clippy": "clippy"}
+# d82 vorlauf (#1689): `unwrap-budget` runs `cargo clippy --workspace` over the
+# default targets and held the shared target beside `build` (start 588 s); it
+# lints in clippy's warm target instead (same crates, the slot serializes the two).
+AUX_TARGETS = {"crate-isolation": "iso", "clippy": "clippy", "unwrap-budget": "clippy"}
+# d82 vorlauf (#1689): `cargo fmt --check` builds nothing -- no target lock, no
+# precheck edge; it booked `cargo` and started at a median of 268 s.
+NO_BUILD = frozenset({"fmt"})
 
 # `clippy` books a side width, not the lane (GH #1162). The integration pass
 # 7b1e0e5 (build01, 12 threads, events.jsonl) started clippy only when `tests`
@@ -125,11 +133,11 @@ NEEDS = {
     "tests": {"cpu": CPU_LANE},
     # KR-TB-1 (d): the release's scenario class (57 units, gate_plan SCENARIO_STATION)
     "scenario-tests": {"cpu": 4},
-    "clippy": {"cargo_aux": 1, "cpu": CLIPPY_CPU},
+    "clippy": {"cargo_aux": 1, "cpu": CLIPPY_CPU, "light": True},
     "doctests": {"cargo": 1, "cpu": CPU_LANE},
     "deny": {"cargo": 1, "cpu": 2},
-    "unwrap-budget": {"cargo": 1, "cpu": 2},
-    "fmt": {"cargo": 1, "cpu": 1},
+    "unwrap-budget": {"cargo_aux": 1, "cpu": 2},
+    "fmt": {"cpu": 1},
     "deny-advisories": {"cargo": 1, "cpu": 1},
     # #1166 M-1: a quarter of a 12-thread lane, so it runs beside the long
     # stations without cargo (scenarios:memory) instead of after them
@@ -143,7 +151,8 @@ NEEDS = {
     # Three colonies at once (OR-TB.S3.14): the Chromium part two (`chromium-part` in
     # .config/nextest.toml), the WebKit part one (`webkit`). Serial Chromium took
     # 420 s on build02, over the WebKit floor of 327 s.
-    "browser:display": {"browser_chromium": 1, "browser_webkit": 1, "colony": 3, "cpu": 4},
+    "browser:display": {"browser_chromium": 1, "browser_webkit": 1, "colony": 3, "cpu": 4,
+                        "light": True},
     # One Chromium test, the lane to itself (`alone`, GH #1191).
     "browser:alone": {"browser_chromium": 1, "colony": 1, "cpu": CPU_LANE},
     "export-tree-tests": {"export": 1, "cargo": 0, "cpu": EXPORT_CPU},
@@ -157,9 +166,20 @@ NEEDS = {
     # pins on purpose (OR-d53-4.z2.11, replaces z2.10's 16): the headroom beside a
     # lane station (`CPU_HEADROOM`), so it runs beside `tests`; the pins overlap
     # the lane's other threads, which the overbooking already admits.
-    "export-tree-kit": {"export": 0, "cargo": 0, "cpu": CPU_HEADROOM},
-    "gate-selftest": {"cpu": CPU_SHARDS},
+    "export-tree-kit": {"export": 0, "cargo": 0, "cpu": CPU_HEADROOM, "light": True},
+    "gate-selftest": {"cpu": CPU_SHARDS, "light": True},
+    # d82 buchung (#1682): the stations that build no cargo and run Python or
+    # scripts only; one thread each (the default), mostly idle.
+    **{name: {"light": True} for name in (
+        "precheck", "roadmap-anchors", "adr-anchors", "claims", "tree-rules",
+        "test-bans-inventory", "test-bans", "corpus-committed", "corpus", "catalogue",
+        "shellcheck", "display-lab", "llm-conformance", "guide-selftest", "corridor",
+        "recall-harness", "persona-cases", "export-selftest")},
 }
+# d82 buchung (#1682): the executor overbooks cpu only for a station marked
+# `light: true` here (`executor._light`); `_station` carries the mark onto the
+# station, `_needs` keeps it out of `needs`. Every other station stays within
+# the run's booking.
 # `export-audit` builds the export tree in release only; integration is a dry run.
 # RT1: the release audit books no `export` slot (capacity 1): it checks in
 # `<export root>/check` (MECLAW_EXPORT_CHECK_TARGET), the tree tests in
@@ -177,10 +197,6 @@ EXPORT_AUDIT_NEEDS = {
 # is no gap: the audit reads only what it waits for, and the pass's own verdict
 # still sums every station.
 AUDIT_READS = ("corpus", "scenarios:builder", "recall-harness", "roadmap-anchors")
-# Kept from the old order: the audit's own selftest (seconds). RT1: no longer the
-# export tree tests -- the audit reads none of their verdict, and the edge put
-# it 233 s serial behind them (export-tree-tests 1633-2166 s, release gate of 0.76.6).
-AUDIT_AFTER_ALSO = ("export-selftest",)
 
 # Stations the resolver marks `cargo` that reuse the binaries of `build`
 # (nextest "reusing builds") and so never take the target lock themselves.
@@ -340,6 +356,24 @@ def selftest_shards(nproc, env=None):
             raise ValueError("%s=%r is not an integer >= 1" % (SELFTEST_SHARDS_ENV, raw))
         return int(raw)
     return max(1, min(max(SELFTEST_SHARDS_DEFAULT, int(nproc) // 4), int(nproc)))
+
+
+def selftest_width(stations):
+    """d82 selftest (#1689): the shards of `gate-selftest` follow the run's booking
+    (the executor hands the resolved `needs.cpu` to the runner as
+    `MECLAW_SELFTEST_SHARDS`). A run without a cargo station -- none holds the
+    target lock, builds aside, consumes a build or is one -- gives it the lane's
+    width (`CPU_LANE`); beside one it keeps `CPU_SHARDS`. The NOTE, or []."""
+    st = next((s for s in stations if s["name"] == "gate-selftest" and s["run"]), None)
+    if st is None or st["needs"].get("cpu") != CPU_SHARDS:
+        return []
+    cargo = [s["name"] for s in stations if s is not st and s["run"] and (
+        s["needs"].get("cargo") or s["needs"].get("cargo_aux")
+        or s["name"] in BUILD_CONSUMERS or s.get("build") is not None)]
+    if cargo:
+        return []
+    st["needs"]["cpu"] = CPU_LANE
+    return ["gate-selftest: the lane's width -- the run has no cargo station"]
 
 
 def resolve_cpu(value, nproc):
@@ -586,18 +620,74 @@ def _rule8_index_file():
     return path
 
 
-def default_resolver(repo_root, mode, files):
+def default_resolver(repo_root, mode, files, neutral=()):
     """`gate_plan.py --format json --explain` of the planned tree, as a
     subprocess. The rule-8 index it builds reaches this process through
-    `_rule8_index_file` -- one build per gate, not two."""
+    `_rule8_index_file` -- one build per gate, not two.
+
+    `neutral` (d82 vorlauf #1689, OR-D82-68): the merge point's own writes
+    (`merge_neutral`), handed over as `--neutral-from`; only a merge gate
+    has them, and it plans the candidate over master, whose gate_plan.py reads
+    the flag since d82 huelle."""
     _rule8_index_file()
-    proc = subprocess.run(
-        [sys.executable, _gate_plan_path(repo_root), "--mode", mode, "--format", "json",
-         "--explain", "--repo", str(repo_root), "--files-from", "-"],
-        input="".join(p + "\n" for p in files), capture_output=True, text=True)
+    gate_plan = _gate_plan_path(repo_root)
+    argv = [sys.executable, gate_plan, "--mode", mode, "--format", "json",
+            "--explain", "--repo", str(repo_root), "--files-from", "-"]
+    with tempfile.TemporaryDirectory(prefix="meclaw-neutral-") as tmp:
+        if neutral:
+            listed = os.path.join(tmp, "neutral")
+            with open(listed, "w", encoding="utf-8") as fh:
+                fh.write("".join(p + "\n" for p in neutral))
+            argv += ["--neutral-from", listed]
+        proc = subprocess.run(argv, input="".join(p + "\n" for p in files),
+                              capture_output=True, text=True)
     if proc.returncode != 0:
         raise ValueError("gate_plan.py failed: %s" % proc.stderr.strip())
     return json.loads(proc.stdout)
+
+
+def strand_heads(repo_root, base):
+    """The strand heads the merge point brings onto `base`: the second parent
+    of every merge commit on the first-parent line base..HEAD, oldest first --
+    a train's members, one merge [HEAD^2]. [] without such a merge or when git
+    cannot read the line."""
+    proc = _git(repo_root, "rev-list", "--first-parent", "--merges", "--reverse",
+                "%s..HEAD" % base, "--", check=False)
+    if proc.returncode != 0:
+        return []
+    heads = []
+    for merge in proc.stdout.split():
+        p2 = _git(repo_root, "rev-parse", "--verify", "--quiet", "%s^2^{commit}" % merge,
+                  check=False)
+        if p2.returncode != 0 or not p2.stdout.strip():
+            return []
+        heads.append(p2.stdout.strip())
+    return heads
+
+
+def merge_neutral(repo_root, base, files):
+    """The paths of `files` the merge point wrote alone (d82 vorlauf #1689,
+    OR-D82-68): `narrow.merge_point_writes(repo, base, "HEAD", files, tip=)`,
+    the resolver reads them neutral. `tip` is the strand heads
+    (`strand_heads`, a train's every member, OR-D82-114): what base..tip
+    touches stays raw, the strands' own pin or version edits are no
+    merge-point write. Without a base or a strand head no path is neutral
+    (fail-closed) -- every path plans as before."""
+    from . import narrow as narrow_mod
+    if not base:
+        return []
+    tip = strand_heads(repo_root, base)
+    if not tip:
+        return []
+    return list(narrow_mod.merge_point_writes(repo_root, base, "HEAD", list(files), tip=tip))
+
+
+def _resolve(resolver, repo_root, mode, files, neutral):
+    """`resolver(repo_root, mode, files)`, with `neutral=` when there is any
+    (D82 close #1712: every resolver of the tree takes it since the train)."""
+    if neutral:
+        return resolver(repo_root, mode, files, neutral=neutral)
+    return resolver(repo_root, mode, files)
 
 
 def derived_corpus(repo_root, files):
@@ -775,9 +865,9 @@ def _needs(name, row, mode):
     if name == "export-audit":
         needs.update(EXPORT_AUDIT_NEEDS.get(mode, EXPORT_AUDIT_NEEDS["integration"]))
     else:
-        needs.update(NEEDS.get(name, {}))
+        needs.update({k: v for k, v in NEEDS.get(name, {}).items() if k in NEEDS_KEYS})
     if row.get("cargo") and name not in REUSE and name not in OWN_TARGET \
-            and name not in AUX_TARGETS:
+            and name not in AUX_TARGETS and name not in NO_BUILD:
         needs["cargo"] = 1
     if name in REUSE:
         needs["cargo"] = 0
@@ -870,6 +960,8 @@ def _station(row, mode, calibration, metadata):
         st["aux_target"] = AUX_TARGETS[name]
     if name == ALONE:
         st["alone"] = True
+    if NEEDS.get(name, {}).get("light"):
+        st["light"] = True
     st["inputs"] = _inputs(name, row)
     st["timeout_min"] = _timeout(name, calibration)
     if name in PRIOR_S:
@@ -1019,6 +1111,39 @@ def _narrow_on():
     return narrow_mod.enabled()
 
 
+# `python3 -I scripts/pipeline/selftest_shard.py unittest`, then the modules
+SELFTEST_HEAD = 4
+
+
+def selftest_reach(rows, files, repo_root):
+    """d82 selftest (#1689): a strand gate's `gate-selftest` runs the test
+    modules its diff reaches and the meta tests (`gate_plan.selftest_reach`);
+    in doubt every module. The plan's NOTE lines. Only a strand gate asks:
+    a train, a release, an integration and a full pass run every script test."""
+    row = next((r for r in rows if r.get("name") == "gate-selftest"), None)
+    if row is None:
+        return []
+    cmd = list(row["cmd"]) if "cmd" in row else list((row.get("cmds") or [[]])[0])
+    if len(cmd) <= SELFTEST_HEAD or not str(cmd[2]).endswith("selftest_shard.py"):
+        return []
+    mods = cmd[SELFTEST_HEAD:]
+    picked = _gp().selftest_reach(mods, list(files), str(repo_root))
+    if picked is None:
+        return ["gate-selftest: every module -- a kit file of the diff reaches no test "
+                "(in doubt, all)"]
+    new = cmd[:SELFTEST_HEAD] + picked
+    if "cmd" in row:
+        row["cmd"] = new
+    else:
+        row["cmds"] = [new] + list(row["cmds"][1:])
+    # D82 close (#1712): a module-wide meta test stands in `mods` too -- meta
+    meta = set(_gp().SELFTEST_META)
+    n = len([u for u in picked if u in mods and u not in meta])
+    row["scope"] = "unittest reach %d/%d modules" % (n, len(mods))
+    return ["gate-selftest: reach %d/%d modules + %d meta -- the strand's diff"
+            % (n, len(mods), len(picked) - n)]
+
+
 def build_plan(repo_root, mode, base, files=None, only=None, calibration=None, *,
                resolver=None, metadata=None, narrow=False, stage=None, strand_run=None,
                wave=None, db=None, full=None, now=None):
@@ -1037,6 +1162,7 @@ def build_plan(repo_root, mode, base, files=None, only=None, calibration=None, *
 
     -> {mode, rev, base, repo, classes, crates, stations, plan_reason,
         critical_path_s, critical_path[, only, stage, notes, full_pass]}"""
+    t0 = time.monotonic()   # d82 vorlauf (#1689): the prelude's seconds, the graph's apart
     repo_root = str(repo_root)
     if mode == "merge":
         mode, stage = "strand", "merge"
@@ -1056,7 +1182,10 @@ def build_plan(repo_root, mode, base, files=None, only=None, calibration=None, *
     # runs behind the real resolver only (a test's fake resolver plans a fake tree)
     real_resolver = resolver is None or resolver is default_resolver
     resolver = resolver or default_resolver
-    raw = resolver(repo_root, mode, list(files))
+    # d82 vorlauf (#1689, OR-D82-68): the merge gate reads the merge point's own
+    # writes neutral (OR-W2-16: 24 pin lines raised an unmoved-master merge)
+    neutral = merge_neutral(repo_root, base, files) if stage == "merge" else []
+    raw = _resolve(resolver, repo_root, mode, list(files), neutral)
     notes = []
     scope = None   # re-check H2 M1: what the tests of a merge/integration are
     graph_info = {}   # welle-validierung-2 3a: a graph the narrowing built (receipt)
@@ -1120,6 +1249,9 @@ def build_plan(repo_root, mode, base, files=None, only=None, calibration=None, *
     elif mode == "integration":
         scope = ("integration", None, None, wave,
                  "narrowing off (narrow=False or MECLAW_GATE_NARROW=0)")
+    if (mode == "strand" and narrow and stage != "merge" and not full and not unreadable
+            and _narrow_on()):   # d82 selftest (#1689): a train, a full pass run everything
+        notes = list(notes or []) + selftest_reach(raw.get("stations") or [], files, repo_root)
     if unreadable:   # GH #1199 (re-checks I2-I4): every station, never a narrower plan
         notes = list(notes or []) + _fail_closed(raw.setdefault("stations", []), mode,
                                                  unreadable)
@@ -1175,8 +1307,8 @@ def build_plan(repo_root, mode, base, files=None, only=None, calibration=None, *
         s["after"] = [a for a in dict.fromkeys(s["after"]) if a in names and a != s["name"]]
     if "export-audit" in names:
         audit = next(s for s in stations if s["name"] == "export-audit")
-        audit["after"] = [n for n in names if n in AUDIT_READS or n in AUDIT_AFTER_ALSO
-                          or n in audit["after"]]
+        # d82 vorlauf (#1689): only what it reads -- `export-selftest` is none of it
+        audit["after"] = [n for n in names if n in AUDIT_READS or n in audit["after"]]
         audit["when"] = {"outcome": "any"}
     stations = _toposort(stations)
     if only:
@@ -1195,6 +1327,7 @@ def build_plan(repo_root, mode, base, files=None, only=None, calibration=None, *
             if s["name"] not in wanted:
                 s["run"] = False
         notes = notes + _only_cut_browser(stations, wanted)
+    notes = list(notes or []) + selftest_width(stations)
     run = [s for s in stations if s["run"]]
     secs = {s["name"]: _seconds(s, calibration) for s in run}
     cp_s, cp = critical_path(run, secs)
@@ -1218,6 +1351,7 @@ def build_plan(repo_root, mode, base, files=None, only=None, calibration=None, *
         doc["full_pass"] = dict(full)
     if graph_info:
         doc["graph_build"] = dict(graph_info)
+    doc["prelude_s"] = round(max(0.0, time.monotonic() - t0 - float(graph_info.get("secs") or 0)), 3)
     if derived and any(s["name"] == "corpus" and s["run"] for s in stations):
         doc["derived"] = dict(derived)
         # A consumer that started beside `corpus` would read either blob; the
@@ -1226,6 +1360,14 @@ def build_plan(repo_root, mode, base, files=None, only=None, calibration=None, *
             if s["name"] in BUILD_CONSUMERS and "corpus" not in s["after"]:
                 s["after"].append("corpus")
     return doc
+
+
+def plan_line_tail(doc):
+    """The plan line's seconds (d82 vorlauf, #1689): `graph=` what this plan
+    spent building the graph (0 when `pre` or another gate of the rev built
+    it), `prelude=` the plan's own time without it."""
+    graph_s = float((doc.get("graph_build") or {}).get("secs") or 0)
+    return " graph=%ds prelude=%ds" % (round(graph_s), round(float(doc.get("prelude_s") or 0)))
 
 
 def _filter_terms(argv, gp):

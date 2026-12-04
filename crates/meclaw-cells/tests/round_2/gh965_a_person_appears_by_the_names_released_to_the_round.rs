@@ -8,8 +8,11 @@
 //! newest-row-per-path bookkeeping, then the cut view of each person and the
 //! name rule of `who.name` / the slot head (`released_name`). So:
 //!
-//! - a person no usable row releases a name part of is ABSENT -- no entry, no
-//!   empty name (and so no empty card on the screen); nobody gets a reference;
+//! - a person no usable row releases the class `name` of (`entry:name` or
+//!   `*`), or none of whose name entries the round may read, is ABSENT -- no
+//!   entry, no empty name (and so no empty card on the screen); nobody gets a
+//!   reference (GH #1553: names are entries of class `name`, each with the
+//!   round it was made in);
 //! - a newer `redact` on the names beats an older release (newest row per path
 //!   wins), and a newer row the round may not use shadows nothing;
 //! - the list is alphabetical by the released name, so the topic's `person`
@@ -81,8 +84,9 @@ fn disclosure(entity: &str, path: &str, release: &str) -> Value {
            "audience": "agent:sam", "audience_set": release})
 }
 
-/// The whole lane: the list question, the disclosure read, the entity read.
-fn listed(disclosures: Value, entities: Value) -> Value {
+/// The whole lane: the list question, the disclosure read, the entity read,
+/// the name-entry read.
+fn listed(disclosures: Value, entities: Value, entries: Value) -> Value {
     let first = ask_list(json!({"asker": "agent:sam", "audience_set": ROUND}));
     assert_eq!(first.len(), 1, "{first:#?}");
     assert_eq!(first[0]["header"]["phase"], "list_disclosure", "{first:#?}");
@@ -105,42 +109,93 @@ fn listed(disclosures: Value, entities: Value) -> Value {
         .iter()
         .find(|m| m["header"]["phase"] == "list_entities")
         .unwrap_or_else(|| panic!("no entity read: {second:#?}"));
-    answer_of(&store_answers(
+    let third = store_answers(
         "list_entities",
         ent["header"]["carry"].as_str().unwrap(),
         entities,
+    );
+    if let Some(a) = third.iter().find(|m| m["header"]["route"] == "answer") {
+        return a.clone();
+    }
+    let names = third
+        .iter()
+        .find(|m| m["header"]["phase"] == "list_entries")
+        .unwrap_or_else(|| panic!("no name-entry read: {third:#?}"));
+    let read: Value = serde_json::from_str(names["messages"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(read["table"], "entries", "{read:#}");
+    assert_eq!(
+        read["where"]["class"], "name",
+        "only name entries: {read:#}"
+    );
+    answer_of(&store_answers(
+        "list_entries",
+        names["header"]["carry"].as_str().unwrap(),
+        entries,
     ))
     .clone()
 }
 
-fn entity(id: &str, display: &str, first: &str, last: &str) -> Value {
-    json!({"entity_id": id, "display_name": display,
-           "aieos": json!({"identity": {"names": {"first": first, "last": last}}}).to_string()})
+fn entity(id: &str, display: &str) -> Value {
+    json!({"entity_id": id, "display_name": display})
 }
+
+/// One name entry (GH #1553): class `name`, `value {part, text}`, valid, made in
+/// the round `round` -- the round asking reads it only when it is a subset.
+fn name(id: &str, subject: &str, part: &str, text: &str, round: &str) -> Value {
+    json!({
+        "id": id, "entity_ref": subject, "class": "name",
+        "value": json!({"part": part, "text": text}).to_string(),
+        "origin": "said", "status": "valid", "audience_set": round,
+        "release": "companion", "purpose": json!(["conduct"]).to_string(),
+        "supersedes": "", "superseded_by": "",
+        "valid_from": "", "valid_until": "", "expires_at": "",
+        "recorded_at": "2026-11-10T10:00:00Z",
+    })
+}
+
+/// A first and a last name entry of `subject`, both made in `round`.
+fn full_name(subject: &str, first: &str, last: &str, round: &str) -> Vec<Value> {
+    vec![
+        name(&format!("{subject}#first"), subject, "first", first, round),
+        name(&format!("{subject}#last"), subject, "last", last, round),
+    ]
+}
+
+/// The round smaller than the one asking: an entry made there is not readable.
+const NARROW: &str = r#"["agent:sam"]"#;
 
 /// Red before GH #965: `op: list` is no op, a request without a subject is
 /// denied (`no_subject`) and the answer carries no `people`.
 #[test]
 fn a_partial_release_shows_exactly_its_parts_and_nobody_else_appears() {
+    let wide = r#"["agent:sam","member:alex","member:bob"]"#;
     let a = listed(
         json!([
-            disclosure("peer:jonas", "aieos.identity.names.first", ROUND),
-            disclosure(
-                "peer:mira",
-                "*",
-                r#"["agent:sam","member:alex","member:bob"]"#
-            ),
-            // released something, but no name part
-            disclosure("peer:hidden", "aieos.motivations", r#"["*"]"#),
+            disclosure("peer:jonas", "entry:name", ROUND),
+            disclosure("peer:mira", "*", wide),
+            // released something, but not the class `name`
+            disclosure("peer:hidden", "entry:core", r#"["*"]"#),
             // released to a SMALLER round than the one asking
-            disclosure("peer:narrow", "*", r#"["agent:sam"]"#),
+            disclosure("peer:narrow", "*", NARROW),
             // the asker itself
             disclosure("agent:sam", "*", r#"["*"]"#),
         ]),
         json!([
-            entity("peer:jonas", "Jonas Berg", "Jonas", "Berg"),
-            entity("peer:mira", "Mira Kowalski", "Mira", "Kowalski"),
+            entity("peer:jonas", "Jonas Berg"),
+            entity("peer:mira", "Mira Kowalski"),
         ]),
+        // Jonas' last name was said in a smaller round: only the first name is
+        // this round's to read.
+        json!(
+            [
+                vec![
+                    name("j1", "peer:jonas", "first", "Jonas", ROUND),
+                    name("j2", "peer:jonas", "last", "Berg", NARROW),
+                ],
+                full_name("peer:mira", "Mira", "Kowalski", wide),
+            ]
+            .concat()
+        ),
     );
     assert_eq!(a["op"], "list");
     assert_eq!(a["ok"], true);
@@ -170,13 +225,26 @@ fn a_partial_release_shows_exactly_its_parts_and_nobody_else_appears() {
 #[test]
 fn a_person_without_a_release_never_appears() {
     let a = listed(
-        json!([disclosure("peer:hidden", "aieos.motivations", r#"["*"]"#)]),
+        json!([disclosure("peer:hidden", "entry:core", r#"["*"]"#)]),
+        json!([]),
         json!([]),
     );
     assert_eq!(a["people"], json!([]), "{a:#}");
-    let mut red = disclosure("peer:jonas", "aieos.identity.names", ROUND);
+    let mut red = disclosure("peer:jonas", "entry:name", ROUND);
     red["mode"] = json!("redact");
-    let a = listed(json!([red]), json!([]));
+    let a = listed(json!([red]), json!([]), json!([]));
+    assert_eq!(
+        a["people"],
+        json!([]),
+        "a redacted name releases nothing: {a:#}"
+    );
+    // The class is released, but every name entry was made in a smaller round:
+    // nothing of the name is this round's, so the person is absent.
+    let a = listed(
+        json!([disclosure("peer:jonas", "entry:name", ROUND)]),
+        json!([entity("peer:jonas", "Jonas Berg")]),
+        json!(full_name("peer:jonas", "Jonas", "Berg", NARROW)),
+    );
     assert_eq!(
         a["people"],
         json!([]),
@@ -272,14 +340,16 @@ fn names(a: &Value) -> Vec<String> {
 /// the empty answer is the newer row's doing and not the redact row's alone.
 #[test]
 fn a_newer_redact_beats_an_older_release() {
-    let jonas = || json!([entity("peer:jonas", "Jonas Berg", "Jonas", "Berg")]);
-    for path in ["aieos.identity.names", "*"] {
+    let jonas = || json!([entity("peer:jonas", "Jonas Berg")]);
+    let said = || json!(full_name("peer:jonas", "Jonas", "Berg", ROUND));
+    for path in ["entry:name", "*"] {
         let a = listed(
             json!([
                 redact("peer:jonas", path, ROUND),
                 disclosure("peer:jonas", path, ROUND)
             ]),
             jonas(),
+            said(),
         );
         assert_eq!(
             a["people"],
@@ -292,6 +362,7 @@ fn a_newer_redact_beats_an_older_release() {
                 redact("peer:jonas", path, ROUND)
             ]),
             jonas(),
+            said(),
         );
         assert_eq!(
             names(&a),
@@ -303,10 +374,11 @@ fn a_newer_redact_beats_an_older_release() {
     // not shadow an older usable release -- R-AF-3 before newest-wins.
     let a = listed(
         json!([
-            redact("peer:jonas", "aieos.identity.names", r#"["agent:sam"]"#),
-            disclosure("peer:jonas", "aieos.identity.names", ROUND),
+            redact("peer:jonas", "entry:name", NARROW),
+            disclosure("peer:jonas", "entry:name", ROUND),
         ]),
         jonas(),
+        said(),
     );
     assert_eq!(names(&a), ["Jonas Berg"], "{a:#}");
 }
@@ -319,13 +391,25 @@ fn the_list_is_alphabetical_by_the_released_name() {
         json!([
             disclosure("peer:a", "*", ROUND),
             disclosure("peer:b", "*", ROUND),
-            disclosure("peer:c", "aieos.identity.names.first", ROUND),
+            disclosure("peer:c", "entry:name", ROUND),
         ]),
         json!([
-            entity("peer:a", "Zoe Adler", "Zoe", "Adler"),
-            entity("peer:b", "Anna Weber", "Anna", "Weber"),
-            entity("peer:c", "Max Roth", "Max", "Roth"),
+            entity("peer:a", "Zoe Adler"),
+            entity("peer:b", "Anna Weber"),
+            entity("peer:c", "Max Roth"),
         ]),
+        // Max's last name was said in a smaller round: only "Max" is released.
+        json!(
+            [
+                full_name("peer:a", "Zoe", "Adler", ROUND),
+                full_name("peer:b", "Anna", "Weber", ROUND),
+                vec![
+                    name("c1", "peer:c", "first", "Max", ROUND),
+                    name("c2", "peer:c", "last", "Roth", NARROW),
+                ],
+            ]
+            .concat()
+        ),
     );
     assert_eq!(names(&a), ["Anna Weber", "Max", "Zoe Adler"], "{a:#}");
 }

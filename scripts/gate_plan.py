@@ -20,6 +20,11 @@ CLASSES (a path can carry several)
                   examples/, benches/, README.md, migrations/, templates/, a
                   toml beside Cargo.toml, build.rs inputs (rule 10 of
                   `test_filter`)
+    version_lines a path of the merge gate's diff whose difference is the merge
+                  point's own writes alone (`narrow.merge_point_writes`, handed in
+                  as `plan(neutral=)`, d82 huelle GH #1685): no other class; it
+                  plans precheck (every path), corpus-committed, and the
+                  catalogue for one under templates/
     workspace     Cargo.toml, Cargo.lock, .cargo/**, .config/nextest.toml,
                   crates/meclaw-testing/**, deny.toml, rust-toolchain*
     corridor      crates/meclaw-colony/src/colony.rs, .github/fixtures/**,
@@ -164,7 +169,10 @@ STATIONS (S strand, I integration, R release, C ci)
     roadmap-anchors adr-anchors claims tree-rules   always
                     (`adr-anchors` runs `scripts/check_required_pins.py` as its
                     second command: the required-pin table against its
-                    markers and the tree, GH #1199 -- rule 12 of `test_filter`)
+                    markers and the tree, GH #1199 -- rule 12 of `test_filter`;
+                    `tree-rules` runs `cache check-readers` as its third: the
+                    lists of tree and version readers among the test binaries
+                    against their signs, GH #1685)
     test-bans-inventory  I/R/C always: `scripts/testing_bans.py --inventory
                     --check` counts every testing ban over the whole tree;
                     NOTE with the count, RED when a ban's count rose over
@@ -200,7 +208,14 @@ STATIONS (S strand, I integration, R release, C ci)
                     mark of the display scenarios, the quarantine grammar of
                     nextest, the roadmap anchor gate and the tests of the
                     `meclaw` binary owner lock -- the lock itself runs in
-                    `precheck`, a manifest diff plans no selftest). In R
+                    `precheck`, a manifest diff plans no selftest). A
+                    strand gate runs the modules its diff reaches and the
+                    meta tests (`selftest_reach`, applied by
+                    `pipeline/plan.py`; d82 selftest #1689); a train, a
+                    full pass, I and C every module. A path of
+                    `SELFTEST_LOCKS` (`.cargo/config.toml`: the lock on the
+                    measured test profile, `test_test_profile`) plans the
+                    station too and runs its lock (D82 close #1712). In R
                     only the modules whose verdict needs the private tree
                     (`private_tree_selftest_modules`: they name
                     `private_tree`, or import a module that does; scope
@@ -221,7 +236,8 @@ STATIONS (S strand, I integration, R release, C ci)
     clippy          rust_src/rust_test/crate_file/workspace  (-p <crates> in S,
                     else --workspace)
     unwrap-budget   rust_src/crate_file/workspace/unwrap_infra; C always (cargo: it
-                    shells out to `cargo clippy --workspace`)
+                    shells out to `cargo clippy --workspace`; the pass books it in
+                    clippy's own target, `pipeline/plan.py` AUX_TARGETS)
     corridor        corridor; C always
     tests           see `test_filter`; planned but not run in C (shards run it);
                     the full suite in R whatever the diff (`test_select`, KR-TB-1 d).
@@ -395,7 +411,8 @@ STATIONS (S strand, I integration, R release, C ci)
                     (`--skip-cargo --rev HEAD`, scope `R1-R17 dry`, cargo:0
                     -- it builds nothing). `--rev HEAD` because the pass
                     judges the tree its receipt was written over; the release
-                    audit keeps the `master` default. The dry run is seconds
+                    audit names it too (`--rev HEAD`, D82 #1686: the gated
+                    commit, never `master`). The dry run is seconds
                     and surfaces the cheap
                     findings of R2b/R2c/R5/R10 -- dead template references
                     in tests, tests reaching into a never-exported root,
@@ -446,11 +463,15 @@ USAGE
 =====
     gate_plan.py --mode {strand,integration,release,ci}
                  (--files-from FILE | --files PATH...) [--repo DIR]
-                 [--format {json,tsv}]
+                 [--neutral-from FILE] [--format {json,tsv}]
     gate_plan.py --print scenario|ignored|persona-sources|env-stations|lane-local|lane-env
                  [--repo DIR]
 
-`--files-from -` reads paths from stdin, one per line.
+`--files-from -` reads paths from stdin, one per line. `--neutral-from FILE`
+(one path per line, same form) names the paths of the diff that plan as
+`plan(neutral=)` -- class `version_lines`, the merge point's own writes
+(d82 huelle GH #1685); the merge gate's plan hands them in when it runs this
+script as a subprocess with `--format json`.
 
 On a build host (`gate.sh --lane`, GH #942) every station runs, the env
 stations against the secret-free `.env` of `--print lane-env`; `--print
@@ -4481,13 +4502,253 @@ def private_tree_selftest_modules(modules, repo):
     return [m for m in modules if m in picked]
 
 
-def plan(paths, mode, repo=None):
-    """The stations this diff must run, cheapest first."""
+# --- d82 selftest (#1689): a strand's gate-selftest runs what its diff reaches
+# Every diff under `scripts/**` ran all ~2 000 script tests (998-1 460 s). A
+# strand gate now runs the test modules its diff reaches -- the changed module
+# and the modules that import it, each through the tests that import them
+# (directly or through a helper under scripts/tests/) or name their path in the
+# source (a test that starts a script as a process) -- and the meta tests
+# always. A train, a release, an integration and a full pass run everything
+# (`pipeline/plan.py` asks only for a strand gate). In doubt, everything: a kit
+# file of the diff that no test reaches selects every module, and a test
+# module whose imports do not resolve (nor read) runs always.
+
+# The meta tests: they judge the kit as a whole (every test module listed, a
+# module the duration table does not know weighed and named, the table in its
+# form, no module-level test, the form rules every script is read against by
+# glob), so no import reaches them.
+SELFTEST_META = (
+    "scripts.tests.test_gate_plan.Classify.test_gate_selftest_runs_every_script_test",
+    "scripts.tests.test_gate_plan.Classify.test_every_runner_test_module_is_in_gate_selftest",
+    "scripts.tests.test_gate_plan.Classify"
+    ".test_every_script_test_module_is_run_by_a_station_of_its_own_diff",
+    "scripts.tests.test_pipeline_selftest_shard.TestClassMode"
+    ".test_an_unknown_module_gets_a_weight_and_a_note",
+    "scripts.tests.test_pipeline_selftest_shard.TestClassMode"
+    ".test_the_committed_table_is_in_the_writers_form",
+    "scripts.tests.test_unittest_shape",
+    "scripts.tests.test_lane_engstelle",
+    # a whole-tree test the imports of a diff do not reach (d82 vorlauf, Fund K)
+    "scripts.tests.test_pipeline_register.KitImports",
+)
+_KIT_TESTS = "scripts/tests/"
+_REACH_IMPORT_RE = re.compile(
+    r"^[ \t]*(?:from[ \t]+(\.*)([\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)"
+    r"|import[ \t]+([^\n#;]+))", re.M)
+_REACH_STRING_RE = re.compile(r"""(['"])([\w./-]{1,200})\1""")
+_REACH_PATHISH = re.compile(r"[\w./-]*\.(?:py|sh|json|toml|lock|txt|yml|yaml)")
+_REACH_DOTTED = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
+_REACH_STD = set(getattr(sys, "stdlib_module_names", ())) | {"__future__"}
+# An import by name at run time (`importlib.import_module(...)`, `__import__(...)`):
+# cli.py imports every verb module of `MODULES`, gate.py its `PRE_MODULE`.
+_REACH_DYNAMIC_RE = re.compile(r"\b(?:import_module|__import__)\(\s*([^,)\n]*)")
+_REACH_LITERAL_RE = re.compile(r"""(['"])(\.*)([\w.]*)\1""")
+_REACH_WORD = re.compile(r"[A-Za-z_]\w*")
+
+
+def _reach_index(repo, files):
+    """`(files, dirs)` of the kit tree under `scripts/` (and the diff's own files)."""
+    idx, dirs = set(files), set()
+    top = os.path.join(repo, "scripts")
+    for d, subdirs, names in os.walk(top):
+        subdirs[:] = [s for s in subdirs if s != "__pycache__"]
+        rel = os.path.relpath(d, repo).replace(os.sep, "/")
+        dirs.add(rel)
+        idx.update("%s/%s" % (rel, n) for n in names)
+    return idx, dirs
+
+
+def _reach_module(name, roots, idx, dirs):
+    """The file (or namespace directory) of the dotted `name` under one of `roots`."""
+    parts = [p for p in name.split(".") if p]
+    if not parts:
+        return None
+    for root in roots:
+        base = "/".join(([root] if root else []) + parts)
+        for cand in (base + ".py", base + "/__init__.py"):
+            if cand in idx:
+                return cand
+        if base in dirs:
+            return base + "/"
+    return None
+
+
+def _reach_named(text, idx, by_base):
+    """The kit files a source names by path (`scripts/x.sh`, `pipeline/y.py`,
+    or a file name alone, e.g. a part of `os.path.join`)."""
+    out = set()
+    for _q, lit in _REACH_STRING_RE.findall(text):
+        lit = lit.lstrip("./")
+        if lit in idx:
+            out.add(lit)
+        elif _REACH_PATHISH.fullmatch(lit):
+            out |= {p for p in by_base.get(lit.rsplit("/", 1)[-1], ())
+                    if "/" not in lit or p.endswith("/" + lit)}
+    return out
+
+
+def _reach_dynamic(text, here, roots, idx, dirs):
+    """The kit modules a source imports by name at run time. A literal names
+    its module; a computed name (cli.py's `f".{name}"` over `MODULES`, gate.py's
+    `PRE_MODULE`) imports the modules the source's own string literals name
+    (dotted, or a module beside it); naming none, in doubt every module of its
+    package."""
+    out = set()
+    for arg in _REACH_DYNAMIC_RE.findall(text):
+        lit = _REACH_LITERAL_RE.fullmatch(arg.strip())
+        if lit:
+            dots, name = lit.group(2), lit.group(3)
+            if dots:
+                base = here
+                for _ in range(len(dots) - 1):
+                    base = base.rsplit("/", 1)[0] if "/" in base else ""
+                hit = _reach_module(name, [base], idx, dirs)
+            else:
+                hit = _reach_module(name, roots, idx, dirs)
+            if hit:
+                out.add(hit)
+            continue
+        named = set()
+        for _q, s in _REACH_STRING_RE.findall(text):
+            if _REACH_DOTTED.fullmatch(s):
+                hit = _reach_module(s, roots, idx, dirs)
+            elif _REACH_WORD.fullmatch(s):
+                hit = _reach_module(s, [here], idx, dirs)
+            else:
+                hit = None
+            if hit and hit.endswith(".py"):
+                named.add(hit)
+        out |= named or {p for p in idx if p.endswith(".py") and p.rsplit("/", 1)[0] == here}
+    return out
+
+
+def _reach_deps(repo, rel, idx, dirs, by_base):
+    """`(deps, odd)` of one kit file: what it imports (and, for a test or a shell
+    script, the files it names by path); odd when an import does not resolve
+    or the file cannot be read."""
+    try:
+        with open(os.path.join(repo, rel), encoding="utf-8") as fh:
+            text = fh.read()
+    except (OSError, UnicodeDecodeError):
+        return set(), True
+    if not rel.endswith(".py"):
+        return _reach_named(text, idx, by_base), False
+    here = rel.rsplit("/", 1)[0]
+    roots = [here, "scripts", ""]
+    deps, odd = set(), False
+    for dots, frm, names, plain in _REACH_IMPORT_RE.findall(text):
+        if plain:
+            for item in plain.split(","):
+                name = item.strip().split(" ")[0]
+                hit = _reach_module(name, roots, idx, dirs)
+                if hit:
+                    deps.add(hit)
+                elif name and name.split(".")[0] not in _REACH_STD:
+                    odd = True
+            continue
+        if dots:
+            base = here
+            for _ in range(len(dots) - 1):
+                base = base.rsplit("/", 1)[0] if "/" in base else ""
+            where = [base]
+        else:
+            where = roots
+        hit = _reach_module(frm, where, idx, dirs) if frm else None
+        if hit:
+            deps.add(hit)
+        for item in names.strip("()").replace("\n", " ").split(","):
+            name = item.strip().split(" ")[0]
+            sub = _reach_module("%s.%s" % (frm, name) if frm else name, where, idx, dirs)
+            if sub:
+                deps.add(sub)
+        if not dots and not hit and frm.split(".")[0] not in _REACH_STD:
+            odd = True
+    deps |= _reach_dynamic(text, here, roots, idx, dirs)
+    if rel.startswith(_KIT_TESTS):
+        deps |= _reach_named(text, idx, by_base)
+        for _q, lit in _REACH_STRING_RE.findall(text):
+            if _REACH_DOTTED.fullmatch(lit):
+                hit = _reach_module(lit, roots, idx, dirs)
+                if hit and not hit.endswith("/"):
+                    deps.add(hit)
+    deps = {d[:-1] if d.endswith("/") else d for d in deps}
+    deps.discard(rel)
+    return deps, odd
+
+
+# A path no kit test imports whose lock is a script test (D82 close #1712,
+# testprofil #1693): its diff plans gate-selftest and runs the lock.
+SELFTEST_LOCKS = {
+    ".cargo/config.toml": ("scripts.tests.test_test_profile",),
+}
+
+
+def selftest_reach(modules, files, repo):
+    """The units of a strand's gate-selftest for the diff `files`: the modules
+    of `modules` (dotted, order kept) the diff reaches, then the meta tests
+    (`SELFTEST_META`) not already in. None -- every module -- when a kit file
+    of the diff reaches no test (in doubt, everything)."""
+    files = _norm(files)
+    idx, dirs = _reach_index(repo, files)
+    by_base = {}
+    for p in idx:
+        by_base.setdefault(p.rsplit("/", 1)[-1], []).append(p)
+    graph, odd = {}, set()
+    for rel in sorted(idx):
+        if (rel.startswith("scripts/") and rel.endswith((".py", ".sh"))
+                and "/fixtures/" not in rel):
+            graph[rel], bad = _reach_deps(repo, rel, idx, dirs, by_base)
+            if bad:
+                odd.add(rel)
+    importers = {}
+    for rel, deps in graph.items():
+        for d in deps:
+            importers.setdefault(d, set()).add(rel)
+    reach = {}
+    for mod in modules:
+        rel = mod.replace(".", "/") + ".py"
+        if rel not in graph or rel in odd:
+            reach[mod] = None   # unreadable or unresolvable: always
+            continue
+        seen, todo = {rel}, [rel]
+        while todo:   # the test and the helpers under scripts/tests/ it imports
+            for d in graph.get(todo.pop(), ()):
+                if d.startswith(_KIT_TESTS) and d not in seen:
+                    seen.add(d)
+                    todo.append(d)
+        reach[mod] = set(seen).union(*(graph.get(h, set()) for h in seen))
+    picked = {m for m, r in reach.items() if r is None}
+    for f in files:
+        if f in SELFTEST_LOCKS:
+            picked |= set(SELFTEST_LOCKS[f]) & set(modules)
+            continue
+        near = {f} | importers.get(f, set())
+        hit = {m for m, r in reach.items() if r is not None and r & near}
+        if not hit and "gate_infra" in _classes_of_path(f):
+            return None
+        picked |= hit
+    out = [m for m in modules if m in picked]
+    out += [u for u in SELFTEST_META
+            if u not in picked and ".".join(u.split(".")[:3]) not in picked]
+    return out
+
+
+def plan(paths, mode, repo=None, neutral=()):
+    """The stations this diff must run, cheapest first.
+
+    `neutral` (d82 huelle mergeplan, GH #1685): the paths of the diff whose
+    difference is the merge point's own writes alone
+    (`narrow.merge_point_writes`). They carry the class `version_lines` and
+    nothing else: precheck (pin-lock, version-lock) still reads every path,
+    corpus-committed runs anyway, the catalogue runs for one under
+    templates/ -- no other station plans for them."""
     if mode not in MODES:
         raise GatePlanError("unknown mode: %s (expected %s)"
                             % (mode, "|".join(MODES)))
-    files = _norm(paths)
-    classes = classify(files)
+    every = _norm(paths)
+    neutral = set(_norm(neutral)) & set(every)
+    files = [p for p in every if p not in neutral]
+    classes = classify(files) | ({"version_lines"} if neutral else set())
     crates = sorted(crates_of(files, repo))
     templates = _templates_of(files)
     examples = _examples_of(files)
@@ -4505,8 +4766,8 @@ def plan(paths, mode, repo=None):
     # stdin closed, because a station that reads it eats the rest of its own
     # command list -- nor on the argv, which an export-sized diff overflows
     # (#1520): in a list file the executor writes (`PATHS_FILE`).
-    if files and not ci:
-        out["precheck"] = precheck_station(files)
+    if every and not ci:
+        out["precheck"] = precheck_station(every)
 
     # --- always: the anchor and claim gates. Seconds, and they are the ones
     # that catch a doc that promised something the code no longer carries.
@@ -4529,7 +4790,11 @@ def plan(paths, mode, repo=None):
     out["tree-rules"] = station(
         "tree-rules", "templates+examples", False,
         [["python3", "scripts/check_tree_rules.py"],
-         ["python3", "scripts/hive_doors.py", "--check"]])
+         ["python3", "scripts/hive_doors.py", "--check"],
+         # d82 huelle (GH #1685): the lists of the readers among the test
+         # binaries (`cache.READERS`) against their signs -- a test that starts
+         # git or reads the version off its list is red on every diff.
+         ["python3", "-m", "scripts.pipeline.cache", "check-readers"]])
     # The testing-bans inventory (VORGABEN § 5.4): a pass and the public CI
     # count the whole tree against the baseline; a strand's added lines are
     # `precheck`'s.
@@ -4588,7 +4853,8 @@ def plan(paths, mode, repo=None):
                 "corpus", "check+librarian", False,
                 [seed + ["--check"], librarian])
 
-    if classes & {"template", "catalogue"} or ir:
+    if (classes & {"template", "catalogue"} or ir
+            or any(p.startswith("templates/") for p in neutral)):
         out["catalogue"] = station(
             "catalogue", "templates/README.md", False,
             [["python3", "scripts/check_catalogue.py"]])
@@ -4599,7 +4865,7 @@ def plan(paths, mode, repo=None):
             "shellcheck", " ".join(globs), False,
             [["shellcheck"] + _shell_files(repo, globs)])
 
-    if "gate_infra" in classes or ci:
+    if "gate_infra" in classes or ci or any(f in SELFTEST_LOCKS for f in files):
         selftest = (
             # One command, every module: the resolver's own tests, the
             # runner's, the strand kit's, the wave retro's and the merge
@@ -4638,6 +4904,8 @@ def plan(paths, mode, repo=None):
               # d58-2 target (#1483): the compare of the window corpus before and after
               "scripts.tests.test_corpus_compare",
               "scripts.tests.test_clock_bans",
+              # d82 testprofil (#1693): the lock on the measured test profile
+              "scripts.tests.test_test_profile",
               "scripts.tests.test_roadmap_anchors",
               "scripts.tests.test_required_pins",
               "scripts.tests.test_pipeline_store",
@@ -4737,7 +5005,10 @@ def plan(paths, mode, repo=None):
               # d53-1 c2 (#1389): the candidate build on every lane
               "scripts.tests.test_pipeline_candidate",
               # d54g gatepipe (#1521): whole lines on a non-blocking stdout, the short station scope
-              "scripts.tests.test_pipeline_gate_stdout"])
+              "scripts.tests.test_pipeline_gate_stdout",
+              # d82 retro (#1691): the long-first group from receipts, the d82 table of a wave
+              "scripts.tests.test_pipeline_longfirst",
+              "scripts.tests.test_retro_d82"])
         scope = "unittest"
         if mode == "release":
             # V8 (#1405, D43 section 7 lever 1): relgate-0781 ran every module
@@ -4807,6 +5078,8 @@ def plan(paths, mode, repo=None):
         # cargo:1 -- it is a Python script, but it runs
         # `cargo clippy --workspace` under the hood, so the runner must give it
         # the same nice/ionice/flock and build budget as any other cargo work.
+        # d82 vorlauf (#1689): the pass books it in clippy's own target
+        # (`pipeline/plan.py` AUX_TARGETS), never the shared one `build` holds.
         out["unwrap-budget"] = station(
             "unwrap-budget", "workspace", True,
             [["python3", ".github/gates/unwrap_budget.py"]])
@@ -5079,13 +5352,16 @@ def plan(paths, mode, repo=None):
         # same commit, which is why the release audit never noticed; from a
         # wave branch they differ and the audit answered with a rev mismatch
         # instead of a verdict (measured 2026-09-04). The integration pass
-        # judges the tree it just gated, so it names it. Release keeps the
-        # `master` default: an export is of master, not of whatever is checked
-        # out.
+        # judges the tree it just gated, so it names it. Release names it too
+        # (D82, #1686): the release gate runs in a detached worktree on the
+        # cut, and the `master` default exported whatever master was when
+        # the audit ran -- a master moved during the gate exported a tree the
+        # gate never judged.
         dry = mode == "integration"
         argv = ["python3", "plans/export-fixtures/make_export.py", "--keep-going"]
         if dry:
-            argv += ["--skip-cargo", "--rev", "HEAD"]
+            argv += ["--skip-cargo"]
+        argv += ["--rev", "HEAD"]
         out["export-audit"] = station(
             "export-audit", "R1-R17 dry" if dry else "R1-R17", not dry,
             [argv + ["--gate-receipt", "{receipt}"]])
@@ -5358,12 +5634,18 @@ def _browser_select(st):
 
 # --- rendering --------------------------------------------------------------
 
-def to_json(paths, mode, repo=None, explain=False):
-    stations = plan(paths, mode, repo)
+def to_json(paths, mode, repo=None, explain=False, neutral=()):
+    """The JSON plan; `neutral` goes to `plan(neutral=)` (CLI `--neutral-from`)."""
+    stations = plan(paths, mode, repo, neutral=neutral)
     files = _norm(paths)
     select = None
     if explain and any(st.name == "tests" for st in stations):
-        select = test_select(files, mode, repo)
+        # w4 floorfix (#1726): the select is what the pipeline builds, so it
+        # reads the files `plan()` planned `tests` from -- the neutral writes
+        # left out. A diff of neutral writes alone runs the t0 floor; a select
+        # over the whole diff built the readers and no `--lib --bins`.
+        gone = set(_norm(neutral))
+        select = test_select([p for p in files if p not in gone], mode, repo)
     rows = []
     for st in stations:
         row = {"name": st.name, "scope": st.scope, "cargo": bool(st.cargo)}
@@ -5433,6 +5715,9 @@ def main(argv=None):
     ap.add_argument("--files-from", metavar="FILE",
                     help="read paths from FILE, one per line ('-' = stdin)")
     ap.add_argument("--files", nargs="*", default=[], metavar="PATH")
+    ap.add_argument("--neutral-from", metavar="FILE",
+                    help="JSON only: read the diff's neutral paths (the merge point's "
+                         "own writes, `plan(neutral=)`) from FILE, one per line")
     ap.add_argument("--repo", metavar="DIR",
                     help="tree the test sources are read from (default: this repo)")
     ap.add_argument("--format", choices=("json", "tsv"), default="tsv")
@@ -5499,12 +5784,25 @@ def main(argv=None):
                     paths += fh.read().splitlines()
             except OSError as exc:
                 ap.error("--files-from %s: %s" % (args.files_from, exc.strerror))
+    neutral = []
+    if args.neutral_from and (args.format != "json" or args.terms):
+        # TSV and `--terms` plan without `neutral=`: a list they would drop
+        # silently plans the merge point's writes as the plain diff.
+        ap.error("--neutral-from %s: only with --format json (the TSV plan and "
+                 "--terms take no neutral list)" % args.neutral_from)
+    if args.neutral_from:
+        try:
+            with open(args.neutral_from, encoding="utf-8") as fh:
+                neutral = [p for p in fh.read().splitlines() if p.strip()]
+        except OSError as exc:
+            ap.error("--neutral-from %s: %s" % (args.neutral_from, exc.strerror))
 
     try:
         if args.terms:
             print(json.dumps(test_terms(paths, args.repo), indent=2, sort_keys=True))
         elif args.format == "json":
-            print(json.dumps(to_json(paths, args.mode, args.repo, explain=args.explain),
+            print(json.dumps(to_json(paths, args.mode, args.repo, explain=args.explain,
+                                     neutral=neutral),
                              indent=2))
         else:
             text = to_tsv(paths, args.mode, args.repo)

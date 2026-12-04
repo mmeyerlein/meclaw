@@ -413,8 +413,10 @@ async fn boot(
 }
 
 /// The collector of talky waits `wait_ms` for the stamp (0: not at all), runs
-/// no speculation, and gets no stamp: talky's edges that carry `in_route`
-/// into `./collector` are cut, on both runs alike.
+/// no speculation, and gets no stamp: talky's edge that carries `in_route`
+/// into `./collector` is cut, on both runs alike. GH #1718 (stack pruef): the
+/// route's hold `./route -> ./collector` on `view_ask` with `wait_ms` went
+/// with the second judge, so the stamp's edge is the one left (was two).
 fn no_stamp_comes(root: &std::path::Path, wait_ms: u64) {
     let talky = root.join("main/m/assistants/scribe/talky");
     override_params_on_disk(
@@ -434,8 +436,8 @@ fn no_stamp_comes(root: &std::path::Path, wait_ms: u64) {
         .collect();
     assert_eq!(
         edges.len() - kept.len(),
-        2,
-        "talky's two stamp edges into its collector were cut"
+        1,
+        "talky's one stamp edge into its collector was cut"
     );
     cfg["params"]["graph"]["edges"] = Value::Array(kept);
     write_json(&path, &cfg);

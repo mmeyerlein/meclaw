@@ -986,7 +986,7 @@ fn curator_template_shape() {
                        "last_seq", "priority", "audience_set", "at"],
         "notes": ["source", "note_id", "text", "scope", "until", "priority",
                   "audience_set", "session_id", "at", "used_turn", "item", "receipt",
-                  "not_session", "not_live"],
+                  "not_session", "not_live", "note_class"],
         "snapshots": ["seq", "call_id", "session_id", "turn_id", "body", "cut", "sent", "at",
                       "audience_set"],
     });
@@ -997,7 +997,8 @@ fn curator_template_shape() {
     // GH #1451 `notes.item`; GH #1477 `notes.receipt` (D58 note, a `once`
     // note's sender value, written only when a note carries one); GH #1436
     // (GH #1517) `notes.not_session` and `notes.not_live` (a carried note: the
-    // session and the running session that never show it, `carry_notes`).
+    // session and the running session that never show it, `carry_notes`);
+    // GH #1717 `notes.note_class` (the class of a note, `keep_classes`).
     assert_eq!(schema.as_object().unwrap().len(), 12, "twelve tables");
     // The llm cell stamps `cost` as a fraction; the store knows `int`, `text`
     // and `json`, and only `json` says what the column holds (review M4).

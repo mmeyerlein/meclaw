@@ -382,8 +382,9 @@ class PlanForm(Satellite):
     def test_register_plan_form_matches_plan_py(self):
         plan = register.build_plan(self.root, "release", None, pipeline_dir="/kit/scripts/pipeline",
                                    python="/usr/bin/python3", slots=["7930", "7931"])
-        # w3 slotclaim (#1677): a plan with slot stations names their pool (`lab_slots`)
-        self.assertEqual(W3_PLAN_FIELDS | {"lab_slots"}, set(plan))
+        # w3 slotclaim (#1677): a plan with slot stations names their pool (`lab_slots`);
+        # d82 (#1681/#1695): and the run's need from it (`lab_slot_need`)
+        self.assertEqual(W3_PLAN_FIELDS | {"lab_slots", "lab_slot_need"}, set(plan))
         self.assertEqual(["7930", "7931"], plan["lab_slots"])
         self.assertEqual("release", plan["mode"])
         self.assertEqual(git(self.root, "rev-parse", "HEAD"), plan["rev"])
@@ -628,6 +629,68 @@ class SlotRanges(unittest.TestCase):
         self.assertEqual(["lab"], by["lab-ops"]["after"])
 
 
+class OwnBuildFolder(unittest.TestCase):
+    """#1695 (d82 satkit): orga's unit -> apply -> lab ran one after
+    another only because every colony station's resolve rebuilt the shared
+    build/lib (`_after_colony`), not because data flowed. A station that names
+    `build_env` gets its own build folder through that variable and shares no
+    library with its neighbours: the only edges left are the data edge after
+    `set` and the ones the register writes itself."""
+
+    def plan(self, stations):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "orga")
+            write(root, "pipeline/stations.json",
+                  json.dumps(registry(stations, repo="orga")) + "\n")
+            plan = register.build_plan(root, "release", None, files=[], **LANE)
+        return root, {s["name"]: s for s in plan["stations"]}
+
+    def orga_like(self, own):
+        extra = {"build_env": "ORGA_BUILD"} if own else {}
+        return [station("unit", ["x/**"], needs={"cpu": 2, "colony": 3}, **extra),
+                station("inline", ["templates/**"]),
+                station("set", ["sets/**"]),
+                station("doors", ["sets/**"], after=["set"]),
+                station("apply", ["x/**"], needs={"colony": 1}, after=["set"], **extra),
+                slot_station("lab", 4, 8, after=["set"], **extra),
+                station("abnahme", ["x/**"], needs={"colony": 1}, after=["lab"], **extra)]
+
+    def test_stations_without_shared_state_run_side_by_side(self):
+        root, by = self.plan(self.orga_like(own=True))
+        self.assertEqual(["set"], by["unit"]["after"])
+        self.assertEqual(["set"], by["apply"]["after"])
+        self.assertEqual(["set"], by["lab"]["after"])
+        # the register's own edge stays (abnahme shares lab's slots, see the report)
+        self.assertEqual({"lab", "set"}, set(by["abnahme"]["after"]))
+        # every such station runs with a build folder of its own
+        folders = {}
+        for name in ("unit", "apply", "lab", "abnahme"):
+            argv = by[name]["cmds"][0]["argv"]
+            self.assertEqual("env", argv[0], name)
+            var, _, path = argv[1].partition("=")
+            self.assertEqual("ORGA_BUILD", var)
+            self.assertTrue(path.startswith(os.path.join(root, "build") + os.sep), path)
+            folders[name] = path
+        self.assertEqual(4, len(set(folders.values())))
+        # set builds where it always built: no folder of its own
+        self.assertNotIn("env", by["set"]["cmds"][0]["argv"][:1])
+
+    def test_a_shared_build_folder_keeps_the_colony_chain(self):
+        _, by = self.plan(self.orga_like(own=False))
+        self.assertEqual(["set"], by["unit"]["after"])
+        self.assertEqual({"set", "unit"}, set(by["apply"]["after"]))
+        self.assertEqual({"set", "unit", "apply"}, set(by["lab"]["after"]))
+
+    def test_build_env_must_be_a_variable_name(self):
+        for bad in ("", "orga build", "1X", 3, "MECLAW_PIPELINE_DB"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = os.path.join(tmp, "orga")
+                write(root, "pipeline/stations.json", json.dumps(registry(
+                    [station("a", ["x/**"], build_env=bad)], repo="orga")) + "\n")
+                with self.assertRaisesRegex(register.RegisterError, "build_env", msg=repr(bad)):
+                    register.load_register(root)
+
+
 # --- the colony density (GH #1163, welle-tb S5) -----------------------------------
 
 def density_station(name, cpw=None, **extra):
@@ -641,7 +704,7 @@ def density_station(name, cpw=None, **extra):
 
 
 def _density_plan(stations, lane_cpu=12, environ=None, slots=None, workers=None, lane_cores=6,
-                  colony_slots=None):
+                  colony_slots=None, lane_colony=None):
     reg = registry(stations)
     if colony_slots is not None:
         reg["colony_slots"] = colony_slots
@@ -650,7 +713,8 @@ def _density_plan(stations, lane_cpu=12, environ=None, slots=None, workers=None,
         write(root, "pipeline/stations.json", json.dumps(reg) + "\n")
         return register.build_plan(root, "release", None, files=[], slots=slots,
                                    workers=workers, lane_cpu=lane_cpu, lane_cores=lane_cores,
-                                   environ={} if environ is None else environ)
+                                   environ={} if environ is None else environ,
+                                   **({"lane_colony": lane_colony} if lane_colony else {}))
 
 
 def _stations(plan):
@@ -705,6 +769,48 @@ class ColonyDensity(unittest.TestCase):
         self.assertEqual((8, "MECLAW_COLONY_DENSITY=8"),
                          register.colony_density(12, environ={register.DENSITY_ENV: "8"},
                                                  lane_cores=6))
+
+    def test_the_density_is_capped_at_the_colonies_of_the_lane(self):
+        """#1711 (d82 dichte): the plan sized the density for 8 cores while the target
+        lane hosts 6 colonies -- admission: `lane build01 can never take the pass:
+        needs colony 8 > 6`. The density is capped at the lane's colonies (the
+        admission's own count, `schedule.admission_capacity`) and the plan says so;
+        the admission then takes the pass."""
+        from pipeline import schedule
+        self.assertEqual((6, "lane cores 8, one colony per core, capped at 6 colonies of the lane"),
+                         register.colony_density(16, environ={}, lane_cores=8, lane_colony=6))
+        plan = _density_plan([density_station("lab")], lane_cpu=16, lane_cores=8, lane_colony=6)
+        st = _stations(plan)["lab"]
+        self.assertEqual((6, 6), (st["parallel"]["workers"], st["needs"]["colony"]))
+        self.assertEqual(6, len(_slots_of(st)))
+        self.assertIn("colony density 6 (lane cores 8, one colony per core, capped at 6 colonies "
+                      "of the lane), nproc 16; lab 6 workers x 1 colony, cpu 16", plan["notes"])
+        cap = schedule.admission_capacity(dict({k: 0 for k in schedule.CAPACITY_KEYS},
+                                               cpu=16, colony=6))
+        # D82 close (#1712, dichte review): the admission's own reading, not a copy
+        need, never = schedule.lane_need(plan["stations"], cap)
+        self.assertEqual([], never, need)
+        # the override is capped too, and the reason says both
+        self.assertEqual((6, "MECLAW_COLONY_DENSITY=8, capped at 6 colonies of the lane"),
+                         register.colony_density(16, environ={register.DENSITY_ENV: "8"},
+                                                 lane_cores=8, lane_colony=6))
+        # the lane cap and a smaller slot pool: the smaller wins, both said
+        self.assertEqual((4, "lane cores 8, one colony per core, capped at 6 colonies of the lane, "
+                             "capped at 4 slots"),
+                         register.colony_density(16, environ={}, lane_cores=8, lane_colony=6,
+                                                 pool=["0", "1", "2", "3"]))
+
+    def test_a_lane_with_as_many_colonies_as_cores_keeps_the_density(self):
+        """#1711: a lane whose colonies are at least its cores changes nothing; no lane
+        capacity known (a plan without lane) is today's density."""
+        for lane_colony in (12, 16, None):
+            with self.subTest(lane_colony=lane_colony):
+                self.assertEqual((12, "lane cores 12, one colony per core"),
+                                 register.colony_density(24, environ={}, lane_cores=12,
+                                                         lane_colony=lane_colony))
+        plan = _density_plan([density_station("lab")], lane_cpu=24, lane_cores=12, lane_colony=12)
+        self.assertEqual(12, _stations(plan)["lab"]["needs"]["colony"])
+        self.assertFalse([n for n in plan["notes"] if "colonies of the lane" in n], plan["notes"])
 
     def test_register_build04_runs_twelve_colonies_unless_the_satellite_has_fewer_slots(self):
         """build04 (cores=12) runs 12 colonies; a satellite whose lab owns fewer port
@@ -928,6 +1034,45 @@ def _listed(cmd, root):
     proc = subprocess.run(cmd["argv"] + ["--list"], cwd=os.path.join(root, cmd["cwd"]),
                           capture_output=True, text=True, timeout=2 * kit_time.HANG)
     return proc.returncode, proc.stdout.strip().splitlines()
+
+
+class GateSwitchesReachTheSatellitePlanner(Satellite):
+    """#1695 fix round 1 (K): `gate --cache off` (or MECLAW_GATE_CACHE=off, read by
+    `gate.parse`) and `gate --full` reach the satellite's planner as `cache=`/`full=`;
+    the planner itself reads no cache variable."""
+
+    def planner_kwargs(self, argv, env=None):
+        from pipeline import gate
+        with mock.patch.dict(os.environ, env or {}):
+            if not env:
+                os.environ.pop("MECLAW_GATE_CACHE", None)
+            o = gate.parse(["release", "--repo", self.root] + argv, io.StringIO())
+            with mock.patch.object(gate.satellites, "build_plan",
+                                   wraps=register.build_plan) as bp:
+                gate._satellite_plan(o, self.root)
+        return bp.call_args.kwargs
+
+    def test_gate_cache_off_and_full_reach_the_satellite_planner(self):
+        self.assertEqual("off", self.planner_kwargs(["--cache", "off"]).get("cache"))
+        self.assertEqual("off", self.planner_kwargs([], {"MECLAW_GATE_CACHE": "off"}).get("cache"))
+        self.assertIs(True, self.planner_kwargs(["--full"]).get("full"))
+        plain = self.planner_kwargs([])
+        self.assertEqual(("on", False), (plain.get("cache"), plain.get("full")))
+
+
+class NightFullStaysOutside(unittest.TestCase):
+    """#1695 fix round 1 (K, review M4): the night's full switch set around the
+    test run never reaches a test -- `isolate()` drops it like the other outer
+    run variables and `restore()` hands it back."""
+
+    def test_the_night_full_switch_does_not_leak_into_a_test(self):
+        with mock.patch.dict(os.environ, {"MECLAW_SATELLITE_FULL": "1"}):
+            store_isolation.isolate()
+            try:
+                self.assertNotIn("MECLAW_SATELLITE_FULL", os.environ)
+            finally:
+                store_isolation.restore()
+            self.assertEqual("1", os.environ.get("MECLAW_SATELLITE_FULL"))
 
 
 class SatelliteForms(unittest.TestCase):
@@ -1448,8 +1593,8 @@ class PinFixture(unittest.TestCase):
         doc = dict({"set": "s-" + version, "version": version}, **doc)
         write(root or self.sat, "sets/%s.json" % version, json.dumps(doc, indent=2) + "\n")
 
-    def pins(self, root=None):
-        return register.set_pins(root or self.sat, self.core, home=self.home)
+    def pins(self, root=None, **kw):
+        return register.set_pins(root or self.sat, self.core, home=self.home, **kw)
 
 
 class SetPins(PinFixture):
@@ -1773,6 +1918,48 @@ class CandidatePins(CandidateFixture):
         self.assertIn("origin.json", str(cm.exception))
 
 
+class CandidateInRelease(CandidateFixture):
+    """OR-W4-90 (#1721): a release ships a released core. In the release
+    stage (modes release and ci) the set the release ships -- the highest
+    `sets/<semver>.json` -- may not name `meclaw_candidate`; older sets
+    carry the field historically and never block a release."""
+
+    def test_release_refuses_the_shipped_set_with_a_candidate(self):
+        self.candidate_set(self.candidate())  # sets/0.50.json, the highest set
+        for mode in ("release", "ci"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(register.RegisterError, r"candidate_in_release") as cm:
+                    self.pins(mode=mode)
+                self.assertIn("candidate_in_release: sets/0.50.json names meclaw_candidate %s"
+                              % self.core_sha[:12], str(cm.exception))
+                self.assertIn("cut the core release and pin it", str(cm.exception))
+
+    def test_release_takes_an_older_set_with_a_candidate(self):
+        self.candidate_set(self.candidate())
+        self.set("0.51", {"meclaw_core": self.core_sha[:9]})  # the shipped set, no candidate
+        for mode in ("release", "ci"):
+            with self.subTest(mode=mode):
+                got = self.pins(mode=mode)
+                self.assertEqual(["kb/bin/meclaw-" + self.core_sha[:12]],
+                                 [c["rel"] for c in got.candidates])
+
+    def test_strand_and_integration_take_a_candidate_as_today(self):
+        self.candidate_set(self.candidate())
+        for mode in (None, "strand", "integration"):
+            with self.subTest(mode=mode):
+                got = self.pins(mode=mode)
+                self.assertEqual(["kb/bin/meclaw-" + self.core_sha[:12]],
+                                 [c["rel"] for c in got.candidates])
+
+    def test_the_gate_hands_the_release_mode_to_set_pins(self):
+        from pipeline import gate
+        self.candidate_set(self.candidate())
+        gate._satellite_transport(self.sat, True, core_root=self.core, home=self.home, mode="strand")
+        with self.assertRaisesRegex(register.RegisterError, r"candidate_in_release: sets/0\.50\.json"):
+            gate._satellite_transport(self.sat, True, core_root=self.core, home=self.home,
+                                      mode="release")
+
+
 @unittest.skipUnless(shutil.which("rsync"), "rsync not installed")
 class CandidatePinPush(CandidateFixture):
     """`push_pins` checks the candidate on the lane like the releases."""
@@ -1799,6 +1986,108 @@ class CandidatePinPush(CandidateFixture):
                 with self.assertRaisesRegex(lane.LaneError, r"candidate ") as cm:
                     self.push(there)
                 self.assertIn("candidate %s" % self.core_sha[:12], str(cm.exception))
+
+
+class FixedColonyAboveTheLane(unittest.TestCase):
+    """#1695 (d82 satkit): a fixed `needs.colony` over what the lane
+    hosts was "never" (admission: `can never take the pass: needs colony 8 > 6`).
+    Now the station books as many colonies as the lane has, keeps its booking in
+    `colony_booked` and the plan says so in a note line."""
+
+    def plan(self, stations, lane_cpu=12, lane_cores=6, colony_slots=None):
+        reg = registry(stations, repo="orga")
+        if colony_slots is not None:
+            reg["colony_slots"] = colony_slots
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "orga")
+            write(root, "pipeline/stations.json", json.dumps(reg) + "\n")
+            return register.build_plan(root, "release", None, files=[], lane_cpu=lane_cpu,
+                                       lane_cores=lane_cores, environ={})
+
+    def test_a_fixed_colony_count_above_the_lane_degrades_and_says_so(self):
+        from pipeline import schedule
+        lane = schedule.colony_capacity(6, 12)
+        booked = lane + 2
+        plan = self.plan([slot_station("lab", 4, booked),
+                          station("e2e", ["x/**"], needs={"colony": booked})])
+        by = _stations(plan)
+        for name in ("lab", "e2e"):
+            with self.subTest(station=name):
+                self.assertEqual(lane, by[name]["needs"]["colony"])
+                self.assertEqual(booked, by[name]["colony_booked"])
+                self.assertIn("%s: colony %d > lane %d -- runs with %d (as many as the lane has)"
+                              % (name, booked, lane, lane), " | ".join(plan["notes"]))
+        # the slot station gets one slot per colony the lane has, never more
+        self.assertEqual(lane, len(_slots_of(by["lab"])))
+        # the admission's demand on that lane fits: no "never"
+        demand = schedule._demand_on(plan["stations"], 12, lane)
+        self.assertLessEqual(demand["colony"], lane)
+
+    def test_the_plan_names_its_lab_slot_need(self):
+        # d82 slots (#1681): the admission takes `lab_slot_need` of the pool, not all
+        plan = self.plan([slot_station("lab", 2, 3), slot_station("lab2", 2, 2)], colony_slots=8)
+        self.assertEqual([str(i) for i in range(8)], plan["lab_slots"])
+        self.assertEqual(5, plan["lab_slot_need"])
+        # after the density and the cap: a booking over the lane needs what the lane has
+        from pipeline import schedule
+        lane = schedule.colony_capacity(6, 12)
+        plan = self.plan([slot_station("lab", 4, lane + 2)])
+        self.assertEqual(lane, plan["lab_slot_need"])
+        # a station that does not run needs no slot; no slot station, no field
+        plan = self.plan([station("e2e", ["x/**"], needs={"colony": 1})])
+        self.assertNotIn("lab_slot_need", plan)
+
+    def test_a_pool_below_the_lane_caps_it_too(self):
+        plan = self.plan([slot_station("lab", 2, 5)], colony_slots=3)
+        st = _stations(plan)["lab"]
+        self.assertEqual(3, st["needs"]["colony"])
+        self.assertEqual(5, st["colony_booked"])
+        self.assertIn("lab: colony 5 > lane 3 (colony slots 3)", " | ".join(plan["notes"]))
+
+    def test_a_count_the_lane_holds_stays_as_booked(self):
+        plan = self.plan([slot_station("lab", 2, 3)])
+        st = _stations(plan)["lab"]
+        self.assertEqual(3, st["needs"]["colony"])
+        self.assertNotIn("colony_booked", st)
+        self.assertFalse(any("as many as the lane has" in n for n in plan.get("notes") or []))
+
+
+class NightFullSwitch(unittest.TestCase):
+    """#1695 (d82 satkit): the night's full pass of a satellite
+    neither selects nor asks the store. `MECLAW_SATELLITE_FULL=1` in the
+    planner's environment (or `build_plan(full=True)`, `register plan --full`)
+    plans every station of the stage, hands every selecting station
+    `--select-all` and says so in the plan."""
+
+    STATIONS = [station("unit", ["tests/**"], select="imports",
+                        cmds=[{"argv": ["{python}", "{pipeline}/unit_runner.py", "--root", "{root}",
+                                        "--by", "file", "--include", "tests/test_*.py"],
+                               "cwd": "{root}"}]),
+                station("docs", ["docs/**"])]
+
+    def plan(self, environ, files=("docs/a.md",)):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "coding")
+            write(root, "pipeline/stations.json", json.dumps(registry(self.STATIONS)) + "\n")
+            return register.build_plan(root, "strand", None, files=list(files), environ=environ)
+
+    def test_the_night_switch_plans_full_from_the_environment(self):
+        plain = _stations(self.plan({}))
+        self.assertEqual(["docs"], list(plain))
+        plan = self.plan({"MECLAW_SATELLITE_FULL": "1"})
+        by = _stations(plan)
+        self.assertEqual({"unit", "docs"}, set(by))
+        argv = by["unit"]["cmds"][0]["argv"]
+        self.assertIn("--select-all=full: all stations", argv)
+        self.assertFalse([a for a in argv if a.startswith("--changed=")], argv)
+        self.assertTrue(by["unit"]["run"])
+        self.assertIn("full pass (MECLAW_SATELLITE_FULL=1): no selection, no store",
+                      " | ".join(plan["notes"]))
+
+    def test_the_night_switch_reads_only_one_and_zero(self):
+        self.assertEqual(["docs"], list(_stations(self.plan({"MECLAW_SATELLITE_FULL": "0"}))))
+        with self.assertRaisesRegex(register.RegisterError, "MECLAW_SATELLITE_FULL"):
+            self.plan({"MECLAW_SATELLITE_FULL": "yes"})
 
 
 if __name__ == "__main__":

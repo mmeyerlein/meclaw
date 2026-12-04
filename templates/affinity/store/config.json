@@ -11,13 +11,65 @@
         "display_name": "text",
         "canonical_name": "text",
         "owner_member": "text",
-        "aieos": "json",
-        "aieos_version": "text",
         "mx": "json",
         "status": "text",
         "supersedes": "text",
         "source": "text",
         "confidence": "int",
+        "recorded_at": "text"
+      },
+      "classes": {
+        "name": "text",
+        "protected": "int",
+        "purpose_default": "json",
+        "speaker_only": "int",
+        "internal": "int",
+        "direct": "int"
+      },
+      "entries": {
+        "id": "text",
+        "entity_ref": "text",
+        "class": "text",
+        "value": "json",
+        "origin": "text",
+        "status": "text",
+        "quote_ref": "json",
+        "told_by": "text",
+        "source_ref": "text",
+        "purpose": "json",
+        "release": "text",
+        "audience_set": "json",
+        "consent": "json",
+        "valid_from": "text",
+        "valid_until": "text",
+        "expires_at": "text",
+        "supersedes": "text",
+        "superseded_by": "text",
+        "proposal_id": "text",
+        "decided_by": "text",
+        "recorded_at": "text"
+      },
+      "protected_entries": {
+        "id": "text",
+        "entity_ref": "text",
+        "class": "text",
+        "value": "json",
+        "origin": "text",
+        "status": "text",
+        "quote_ref": "json",
+        "told_by": "text",
+        "source_ref": "text",
+        "purpose": "json",
+        "release": "text",
+        "audience_set": "json",
+        "consent": "json",
+        "valid_from": "text",
+        "valid_until": "text",
+        "expires_at": "text",
+        "supersedes": "text",
+        "superseded_by": "text",
+        "proposal_id": "text",
+        "decided_by": "text",
         "recorded_at": "text"
       },
       "relations": {
@@ -80,7 +132,39 @@
         "decided_by": "text",
         "decided_at": "text",
         "recorded_at": "text",
-        "supersedes": "text"
+        "supersedes": "text",
+        "class": {
+          "type": "text",
+          "default": ""
+        },
+        "origin": {
+          "type": "text",
+          "default": ""
+        },
+        "quote_ref": {
+          "type": "json",
+          "default": {}
+        },
+        "quote": {
+          "type": "text",
+          "default": ""
+        },
+        "told_by": {
+          "type": "text",
+          "default": ""
+        },
+        "purpose": {
+          "type": "json",
+          "default": []
+        },
+        "release": {
+          "type": "text",
+          "default": ""
+        },
+        "reason": {
+          "type": "text",
+          "default": ""
+        }
       },
       "audit": {
         "id": "text",
@@ -171,8 +255,8 @@
     ]
   },
   "description": {
-    "purpose": "The domain itself: curated person and agent records as whole AIeOS documents (the `aieos` column), everything meclaw adds next to them in the `mx` namespace, and the four decision tables AIeOS has no vocabulary for -- relations, trust, disclosure and an append-only audit. `relations` is cut exactly on the traverse signature (src/dst/kind/weight), so 'who is X to Y over two hops' is ONE store op and not a script. Since affinity@3.2.0 one more table stands beside them and is not domain at all: `port_scratch`, the notepad the transfer lane parks one import part and its probe result under, because a code cell holds no state between hops and a store cannot return two result sets at once. It is written and read by `./porter` alone, it never travels in an export, and nothing else in this hive looks at it (GH #471).",
+    "purpose": "The domain itself: curated person and agent records as ENTRIES (affinity@4.0.0, GH #1552). `entities` holds who somebody is to the record -- kind, display name, owner and everything meclaw keeps beside them in the `mx` namespace -- and no document any more. What is known about somebody is one row per fact: `entries`, or `protected_entries` for a class the `classes` seed marks protected (the two share one schema and are only ever appended to: a new state is a new row, the old one changes only its status and `superseded_by`). `classes` is the closed vocabulary of the entries, one seed row per class (protected, default purpose, speaker-only, internal, direct); a new class is a new seed row. Beside them the four decision tables -- relations, trust, disclosure and an append-only audit. `relations` is cut exactly on the traverse signature (src/dst/kind/weight), so 'who is X to Y over two hops' is ONE store op and not a script. Since affinity@3.2.0 one more table stands beside them and is not domain at all: `port_scratch`, the notepad the transfer lane parks one import part and its probe result under, because a code cell holds no state between hops and a store cannot return two result sets at once. It is written and read by `./porter` alone, it never travels in an export, and nothing else in this hive looks at it (GH #471).",
     "use_when": "Inside the affinity hive only. It is written by ./gate and read by ./brief and ./push; ./porter reads every domain table and writes only the two the store keys itself plus its own `port_scratch`. A further writer is a bug even where the substrate allows it (see the hive README, `Data sovereignty`).",
-    "not_in_scope": "No schema enforcement -- a store column is text/int/json and nothing else, so AIeOS conformance is ./gate's job and only ./gate's. No row-level visibility either: whoever holds an edge to this cell reads unfiltered, which is why the audience filter lives in ./brief and why the port discipline is the whole guarantee. No deletes are ever emitted against it by this template (correction = a new row plus `supersedes`), but the op exists -- No-Delete here is a promise of the template, not of the substrate."
+    "not_in_scope": "No schema enforcement -- a store column is text/int/json and nothing else, so whether a class exists, who may write an entry and how far it may be released is ./gate's job and only ./gate's. No row-level visibility either: whoever holds an edge to this cell reads unfiltered, which is why the audience filter lives in ./brief and why the port discipline is the whole guarantee. No deletes are ever emitted against it by this template (correction = a new row plus `supersedes`), but the op exists -- No-Delete here is a promise of the template, not of the substrate."
   }
 }

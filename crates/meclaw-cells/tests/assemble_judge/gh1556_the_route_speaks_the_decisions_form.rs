@@ -230,14 +230,11 @@ fn gh1556_the_request_label_stands_without_earlier_words() {
     )
     .0;
     assert_eq!(on(&out, "decide")["decide"]["state"], json!(labelled));
-    // ... and for a turn that may be sharpened.
-    let sharpen = [
-        ("second_judge", json!("second")),
-        ("sharpen", json!(["path"])),
-    ];
+    // ... and for a turn of a composition with bars (GH #1718, was: a turn
+    // that may be sharpened by a second judge).
     let out = run_cell(
         ROUTE,
-        &sharpen,
+        &[("sure", json!({"path": 0.9}))],
         lane("in_turn", json!({}), ctx(), said_now()),
     )
     .0;
@@ -297,29 +294,26 @@ fn gh1556_the_hop_keeps_the_raw_request() {
         "{out:?}"
     );
 
-    // A turn that may be sharpened: the second judge reads the raw request.
-    let sharpen = [
-        ("second_judge", json!("second")),
-        ("sharpen", json!(["path"])),
-    ];
-    let out = run_cell(
-        ROUTE,
-        &sharpen,
-        lane("in_turn", json!({}), ctx(), said_now()),
-    )
-    .0;
-    assert_eq!(on(&out, "decide")["header"]["state"], json!(TEXT));
+    // GH #1718 (was: a turn that may be sharpened carries the raw request for
+    // the second judge): nobody reads the raw request after a whole turn's
+    // decide call any more, so it rides on no hop -- bars or not.
+    let bars = [("sure", json!({"path": 0.9841}))];
+    let out = run_cell(ROUTE, &bars, lane("in_turn", json!({}), ctx(), said_now())).0;
+    assert!(
+        on(&out, "decide")["header"].get("state").is_none(),
+        "{out:?}"
+    );
     let back = lane(
         "in_view",
         json!({"state": TEXT, "asked_at": in_time()}),
         ctx(),
         json!([]),
     );
-    let mut over = sharpen.to_vec();
+    let mut over = bars.to_vec();
     over.push(("context_turns", json!(2)));
     let out = run_cell(ROUTE, &over, back).0;
     let decide = on(&out, "decide");
-    assert_eq!(decide["header"]["state"], json!(TEXT));
+    assert!(decide["header"].get("state").is_none(), "{out:?}");
     assert_eq!(
         decide["decide"]["state"],
         json!(format!("The request now:\n{TEXT}"))

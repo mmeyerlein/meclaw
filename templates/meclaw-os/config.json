@@ -114,6 +114,18 @@
           "because": "an outcome that was decided rather than answered: the broker spending a grant (ok or denied plus a reason_code), or an organisation acknowledging a proposed change to a member's record. TWO senders, ONE lane -- a caller subscribes to the lane, not to whoever raised it. Derived from access@2.3.2 and org Since 1.9.0 the model registry raises it too, for every command on `in_hand` (GH #855)."
         },
         {
+          "route": "entry_proposed",
+          "because": "a new proposal of an entry about a member's record (affinity 4.0.0, GH #1552), carried out of the organisation to the judge that decides it. This level neither reads nor judges it; what waits is read with `open_proposals`. Derived from org"
+        },
+        {
+          "route": "entry_changed",
+          "because": "an entry of a member's record became or stopped being valid (affinity 4.0.0, GH #1552): entity and class, never the value. This level carries the notice across untouched. Derived from org"
+        },
+        {
+          "route": "entries_result",
+          "because": "the answer to an `entries_query` or `open_proposals` that came in on `in_propose` (affinity 4.0.0, GH #1552), on its way back to the asker; a question this level lets through must be able to get its answer out. Derived from org"
+        },
+        {
           "route": "mutate",
           "because": "the change the control loop decided on, as an ordinary params update naming the cell it belongs to; a colony that draws no edge for it runs a loop that measures and receipts and changes nothing, which is a legitimate way to run it. Derived from argus@1.0.0 Since R6 (GH #425) this lane has TWO senders: the control loop, and the SUBMITTER that carries an agentically drafted manifest to the same door under the requester's own identity. That is the shape this file already runs twice -- `ack` and `error` each carry two senders on one lane, and a caller subscribes to the lane rather than to whoever raised it. One lane means one privileged edge out of the shell, and one privileged edge means one audit trail, which is the whole of R6's guardrail. Since GH #556 the second sender raises it one hive deeper: the submitter is an occupant of the FRONT DOOR now, so what this level sees is `./operator -> .` where it used to see `./submit -> .`. The lane, the door and the audit trail are the same one -- only the station the manifest passes on the way is gone."
         },
@@ -573,6 +585,42 @@
           "from": "./orgs",
           "to": ".",
           "condition": "has(hop.route) && hop.route == 'ack'",
+          "modifier": {
+            "delete_context": [
+              "operator_caller",
+              "requester_build_op",
+              "sub_sha"
+            ]
+          }
+        },
+        {
+          "from": "./orgs",
+          "to": ".",
+          "condition": "has(hop.route) && hop.route == 'entry_proposed'",
+          "modifier": {
+            "delete_context": [
+              "operator_caller",
+              "requester_build_op",
+              "sub_sha"
+            ]
+          }
+        },
+        {
+          "from": "./orgs",
+          "to": ".",
+          "condition": "has(hop.route) && hop.route == 'entry_changed'",
+          "modifier": {
+            "delete_context": [
+              "operator_caller",
+              "requester_build_op",
+              "sub_sha"
+            ]
+          }
+        },
+        {
+          "from": "./orgs",
+          "to": ".",
+          "condition": "has(hop.route) && hop.route == 'entries_result'",
           "modifier": {
             "delete_context": [
               "operator_caller",

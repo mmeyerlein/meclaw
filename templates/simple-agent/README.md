@@ -1,4 +1,4 @@
-# `simple-agent@2.4.9`
+# `simple-agent@3.0.0`
 
 Version 1 was a sealed agent with its own affinity, its own access and fixed grants; that
 line is frozen as the max-agent (`simple-agent@1.1.4`, its own directory beside this one).
@@ -202,17 +202,50 @@ sibling's birth, a builder block elsewhere and the colony's container write noth
 agent's: each `subscribe` books a new row and pushes a pack. A receipt without the two keys (a
 colony before GH #1312) keeps the reading before: every manifest, and a single mutation whose
 `scope` is the agent, lies under it, or is the level it was born into. The steps, one after the acknowledgement
-of the one before: `upsert_entity` (`entity:<agent_id>`, kind agent, the AIeOS document of
-`enrol/identity`, `mx.brain` from `enrol/charter`), one `set_disclosure` per `enrol/disclose`
-entry (default `aieos` to the agent itself; `mx.brain` too with a charter), `subscribe` with
+of the one before: `upsert_entity` (`entity:<agent_id>`, kind agent, `display_name` from the
+name entries, `mx.brain` from `enrol/charter`, no document), one `replace_entries` per identity
+class (`name`, then `core`), one `set_disclosure` per `enrol/disclose` entry (default
+`entry:name` and `entry:core` to the agent itself; `mx.brain` too with a charter), `subscribe` with
 `slots: ["identity"]` and, with a charter, a second one with `slots: ["brain"]` (affinity
 refuses both slots in one request). The steps leave the rim on `affinity_propose` with
 `context.sa_enrol` naming the step and come back on `in_propose_ack`, which the rim hands to
-`./enrol` rather than the door; the embedder's edge stamps the subscriber `agent:<agent_id>`
+`./enrol` rather than the door, over an edge that restores the budget (GH #1727): all steps run
+in the trace of one receipt, and without it the last ack of an agent one level deeper came home
+with 6 of 64 decisions. Every ack moves the enrolment one step forward and the last one ends it,
+so the restored budget cannot circle; the embedder's edge stamps the subscriber `agent:<agent_id>`
 for `subscribe` and `agent:<agent_id>/brain` for `subscribe_brain`. Every op is an upsert or
-a newest-wins append, so a receipt that comes again writes the same rows again. A refused step
+a newest-wins append; a `replace_entries` with the identity the affinity already holds writes
+nothing there (`unchanged`, GH #1728), so a boot adds no identity row and wakes no reader. A refused step
 leaves the rim as `error` with `enrol_refused` (`step`, `reason_code`), and the turns go on.
-An empty `enrol/identity` enrols nothing.
+An empty `enrol/identity_entries` enrols nothing.
+
+**Identity entries.** The agent's identity is a list of entries, not a document (GH #1553;
+affinity 4.0.0 keeps no AIeOS document). `enrol/identity_entries` holds `{class, value}` with
+class `name` (`value` `{part, text}`, part one of `first`, `middle`, `last`, `nickname`) or
+`core` (`value` `{text}`, one sentence of the agent's core). Per class one `replace_entries`
+(`entity_ref`, `class`, `entries`) leaves as the agent itself, every entry with origin `set`
+(the manifest set it, nobody said it) and `audience_set` the agent; both classes are written on
+every enrolment, an empty one as an empty list, so an entry the manifest drops is dropped at the
+affinity too. Affinity takes the write because an agent may set entries of origin `set` about
+its own entity (`agent:<agent_id>` on `entity:<agent_id>`); each written row supersedes the
+current one of its class, and the agent writing about any other entity is refused `not_allowed`. An entry of another
+class, without a text, or a name without a known part is
+dropped, and said ([#1728](https://github.com/mmeyerlein/meclaw/issues/1728)): one stderr line and one `error`
+on the rim, `enrol_refused` with `step` `entries`, `reason_code` `identity_entry_invalid`, the count in
+`dropped` and the classes held back in `held`. A mistake never costs what the affinity holds: a class with a
+dropped entry is not replaced -- its well-formed entries wait for the corrected manifest -- and with a dropped
+`name` entry no `upsert_entity` leaves either, so neither the record nor the name falls back to the rest
+of the parts or the `agent_id`; the enrolment starts at the entries. The other classes enrol as before, and a
+manifest of malformed entries only enrols nothing but the `error`. The list order is the seed order: the
+identity slot lists the `core` entries as written. `display_name` is first, middle and last name, the nickname
+alone without them, the `agent_id` without any name entry. The identity slot then carries the released name
+parts, `kind` and the valid `core` entries (affinity README, brief).
+
+```json
+{"identity_entries": [
+  {"class": "name", "value": {"part": "first", "text": "Ava"}},
+  {"class": "core", "value": {"text": "Answer in two sentences."}}]}
+```
 
 **Brief.** With `brief_slots` set (`["peer", "channel"]`) and a turn that names a
 `counterpart`, the collector asks `brief` once at the turn's opening, with the turn's round as
@@ -221,7 +254,14 @@ without a round (`no_round`): the leg parks empty and the turn goes on without a
 turn without a counterpart asks nothing.
 
 **Relationships.** The agent writes its own entry through the tool `affinity_propose` (`op`
-one of `add_relation`, `retract_relation`, `set_trust`, `propose`, `upsert_entity`). The call
+one of `add_relation`, `retract_relation`, `set_trust`, `propose`, `upsert_entity`). A fact
+about a person is one proposed entry -- `propose` with `class`, `value`, `origin`, `quote_ref`
+(the turn, never the words) and `quote` (the person's own words, kept only until the judge
+decides) -- never a document. The door hands `upsert_entity` on without `owner_member` and
+`status`, and without `display_name` for the agent's own entity (`entity:<agent_id>`): the
+model does not rename the agent, its name is the enrolment's, and the colony's
+affinity refuses that write without one (`display_name_empty`). Another entity the model
+creates with its `display_name`; its rename the affinity refuses `not_allowed`. The call
 leaves the rim on `affinity_propose` with `agent_id` and the round on its hop; the embedder's
 edge stamps the actor `agent:<agent_id>` and sends it to the colony affinity's `in_propose`.
 The answer comes back on `in_propose_ack` and is the tool's result in its round; a rejected
@@ -273,12 +313,13 @@ and `./llm-registry` of the level it is born into, the grants in that level's
   "scope": "/", "name": "agent", "agent_id": "ava", "model": "example-provider/brain-model",
   "credential": {"cred_ref": "cred:openrouter", "subject": "colony:example",
                  "expires_at": "2099-01-01T00:00:00.000000Z"},
-  "identity": {"…": "an AIeOS document"}, "tools_enabled": ["weather"],
+  "identity_entries": [{"class": "name", "value": {"part": "first", "text": "Ava"}}],
+  "tools_enabled": ["weather"],
   "app_id": "meclaw-example simple-agent-colony"}}
 ```
 
 `model` is the brain's start value (`ctx.model`); `strong` names the second brain's and
-switches it on at the door; `identity`, `charter` and `disclose` go to `./enrol`,
+switches it on at the door; `identity_entries`, `charter` and `disclose` go to `./enrol`,
 `start_memories` to the door, `tools_enabled` to `./tool_gate`, and `app_id`/`referer` to
 `x_title`/`http_referer` of every model cell: both brains, the curator summarizer, the four memory
 cells and the embedder (GH #1315). One grant per consumer of the credential
@@ -307,7 +348,7 @@ is no deep merge: overriding `collector` replaces only the top-level key named.
 | `door` | `store_read_ms` | 10000 | how long a new child life of the door waits for `./door_store` to answer its read before it asks again |
 | `door` | `strong` | `""` | the model (or registry subscription) of `./strong`; empty = no second brain. Set `strong`'s `model` (or its `in_model` subscription) to the same |
 | `door` | `tools_allow`, `tools_deny` | `[]` | the tool scope of every turn; **an allow list also filters client tools** |
-| `enrol` | `agent_id`, `identity`, `charter`, `disclose` | `agent`, `{}`, `{}`, `["aieos"]` | the enrolment (above); keep `agent_id` equal to the door's |
+| `enrol` | `agent_id`, `identity_entries`, `charter`, `disclose` | `agent`, `[]`, `{}`, `["entry:name", "entry:core"]` | the enrolment and the identity entries (above); keep `agent_id` equal to the door's |
 | `tool_gate` | `tools_enabled` | `[]` | the own tool families on offer: `bash`, `file`, `edit`, `web` (web_fetch, web_search), `weather`; none by default. A family not named is off the menu and a call of it never reaches `./tools`: it goes to the door like any name the agent does not serve, so a client tool of the turn by that name (the caller's `bash`) leaves on the rim. Each menu tick tells the door the enabled families (lane `tools_enabled`); the core tools (`memory_recall`, `history_*`) are never touched |
 | `collector/assemble` | `max_iter`, `round_idle_ms` | 16, 120000 | the loop cap; the idle window of a round |
 | `tools/file`, `tools/edit` | `base_path` | `workspace` | the file root, a directory of this agent's tools hive; set both to the same value to move it |

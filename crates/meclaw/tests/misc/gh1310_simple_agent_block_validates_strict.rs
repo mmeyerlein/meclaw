@@ -284,6 +284,88 @@ fn the_example_readme_apply_commits_the_block() {
     );
 }
 
+/// Strang abnehmer (#1713): the example colony grows its agent on the new
+/// major. The wish names the agent by entries, the rendering pins
+/// `simple-agent@3`, the seed's `./affinity` is the living affinity and not
+/// the frozen `affinity@3.13.0`, and the README's `--apply` commits a block
+/// whose enrolment carries the wish's entries and no AIeOS document.
+#[test]
+fn the_example_colony_applies_on_the_new_major() {
+    if !repo("examples/simple-agent-colony/grow.json").is_file()
+        || !repo("templates/simple-agent/config.json").is_file()
+        || !repo("templates/llm-registry/config.json").is_file()
+    {
+        return;
+    }
+    let wish = read_json(&repo("examples/simple-agent-colony/wish.json"));
+    let entries = wish["params"]["identity_entries"].clone();
+    assert!(wish["params"].get("identity").is_none(), "{wish}");
+    let grow = read_json(&repo("examples/simple-agent-colony/grow.json"));
+    let node = &grow["manifest"][0]["diff"]["add_nodes"][0];
+    let reference = node["template"].as_str().expect("a template");
+    let living = read_json(&repo("templates/simple-agent/template.json"))["version"]
+        .as_str()
+        .expect("a version")
+        .to_string();
+    assert_eq!(
+        reference,
+        format!("simple-agent@{living}"),
+        "the example grows the living simple-agent: {reference}"
+    );
+    let live = read_json(&repo("templates/affinity/template.json"));
+    let marker = read_json(&repo(
+        "examples/simple-agent-colony/seed/main/affinity/config.json",
+    ));
+    assert_eq!(
+        marker["cell"]["template"].as_str(),
+        Some(format!("affinity@{}", live["version"].as_str().expect("a version")).as_str()),
+        "the seed pins the living affinity"
+    );
+    let td = tempfile::TempDir::new().expect("tempdir");
+    copy_tree(
+        &repo("examples/simple-agent-colony/seed/main"),
+        &td.path().join("main"),
+    );
+    let mut names = BTreeSet::new();
+    env_tokens(&repo("templates"), &mut names);
+    let body: String = names.iter().map(|k| format!("{k}=dummy-{k}\n")).collect();
+    std::fs::write(td.path().join(".env"), body).expect("the env file");
+    let out = Command::new(env!("CARGO_BIN_EXE_meclaw"))
+        .arg("--root")
+        .arg(td.path())
+        .arg("--templates")
+        .arg(repo("templates"))
+        .arg("--apply")
+        .arg(repo("examples/simple-agent-colony/grow.json"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run meclaw --apply");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the example does not apply on the new major:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let enrol_path = td.path().join("main/agent/enrol/config.json");
+    let enrol = read_json(&enrol_path);
+    assert_eq!(
+        enrol["params"]["identity_entries"], entries,
+        "the enrolment carries the wish's entries: {enrol}"
+    );
+    assert_eq!(
+        enrol["params"]["disclose"],
+        serde_json::json!(["entry:name", "entry:core"]),
+        "{enrol}"
+    );
+    let raw = std::fs::read_to_string(&enrol_path).expect("the enrolment");
+    assert!(
+        !raw.contains("AIEOS"),
+        "no document in the enrolment: {raw}"
+    );
+}
+
 /// A hive directory with `edges` as its graph.
 fn hive(dir: &Path, edges: Value) {
     write_json(

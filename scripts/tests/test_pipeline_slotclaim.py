@@ -88,11 +88,46 @@ class SlotClaim(ts.ScheduleCase):
         sent = {s["name"]: s for s in adm.dispatch["stations"]}
         self.assertEqual("4,5", self.lab_ops_slots({"stations": [sent["lab-ops"]]}))
 
+    # d82 slots (#1681, OR-W3-49): the run's start hands out its slots from the
+    # free ones of its repository on the lane; the plan names how many it takes
+    # (`lab_slot_need`, set by the satellite's register at plan time).
+    def need(self, plan, n):
+        plan["lab_slot_need"] = n
+        return plan
+
+    def test_two_runs_of_one_repo_get_disjoint_slots(self):
+        first = self.sat_admit(self.need(self.plan(("tests/lab_ops/a.py",)), 2), "welle-x/a")
+        self.assertIsInstance(first, schedule.Admission, first)
+        second = self.sat_admit(self.need(self.plan(("tests/lab_ops/a.py",)), 2), "welle-x/b")
+        self.assertIsInstance(second, schedule.Admission, second)
+        self.assertEqual(("north", "north"), (first.lane, second.lane))
+        self.assertEqual(["0", "1"], first.lab_slots)
+        self.assertEqual(["2", "3"], second.lab_slots)
+        # the workpackage holds them until its close
+        self.assertEqual(["2", "3"], json.loads(self.wp(second)["doc"])["slots_held"])
+
+    def test_a_run_waits_when_the_slot_pool_is_short(self):
+        first = self.sat_admit(self.need(self.plan(), 6), "welle-x/a")
+        self.assertIsInstance(first, schedule.Admission, first)
+        self.assertEqual([str(i) for i in range(6)], first.lab_slots)
+        second_plan = self.need(self.plan(), 4)
+        second = self.sat_admit(second_plan, "welle-x/b")
+        self.assertIsInstance(second, schedule.Queued, second)
+        self.assertIn("lab slots", second.reason)
+        self.assertIn(first.run, second.reason)
+        self.finish(first, {"lab": "GREEN", "lab-ops": "GREEN"})
+        again = self.sat_admit(second_plan, "welle-x/b")
+        self.assertIsInstance(again, schedule.Admission, again)
+        self.assertEqual(["0", "1", "2", "3"], again.lab_slots)
+
     def test_a_pass_of_another_repository_is_no_claim(self):
         # orga's slots are orga's ports: a soul2me pass does not wait for them
         first = self.sat_admit(self.plan(), "welle-x/a")
         self.assertIsInstance(first, schedule.Admission, first)
-        other = schedule.admit(self.db, self.plan(), repo="orga", mode="strand",
+        # d82 buchung (#1682): lab + lab-ops book 6 colonies side by side and the lane
+        # admits at most ports.SLOT_COUNT (8): the other pass brings lab-ops alone
+        # (2) -- on the same slots 4,5, which only bind its own repository
+        other = schedule.admit(self.db, self.plan(files=("tests/lab_ops/a.py",)), repo="orga", mode="strand",
                                strand="welle-x/c", wave="welle-x", base=ts.BASE,
                                lane_pref=None, now=ts.T0, wait=False)
         self.assertIsInstance(other, schedule.Admission, other)

@@ -36,7 +36,6 @@ templates/objects/tools/config.json merge=script-inline
 templates/talky/errors/config.json merge=script-inline
 templates/talky/route/config.json merge=script-inline
 templates/talky/schemas/config.json merge=script-inline
-templates/talky/screen_judge/config.json merge=script-inline
 templates/talky/splitter/config.json merge=script-inline
 # script-inline: end
 

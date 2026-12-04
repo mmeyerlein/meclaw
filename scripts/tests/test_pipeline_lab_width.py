@@ -269,7 +269,9 @@ class TestScenarioStations(LabCase):
         """Stations that book no colony get no slots -- a value left in the lane's
         environment never reaches them -- and run at their booked thread."""
         for name in ("recall-harness",):
-            self.assertNotIn(name, pl.NEEDS)          # one thread, no colony
+            # one thread, no colony (d82 buchung #1682: a `light` mark books nothing)
+            self.assertEqual({}, {k: v for k, v in pl.NEEDS.get(name, {}).items()
+                                  if k != "light"})
         d = self.dispatch([self.lab_station("recall-harness", 0)])
         d["+env"][SLOTS] = "0,1,2,3,4,5,6,7"
         rc, evs = self.run_exec(d)

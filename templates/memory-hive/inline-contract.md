@@ -130,7 +130,14 @@ about the knee. The model's own rebuttal is not asked for here: the close pass w
 (`answers`), and the turn refuses it. GH #1456 added one paragraph (2,598): `wellbeing: true`
 marks a fact that says how the person is doing right now, in body or mind -- a closed class the
 model sets at the fact, because the curator's wellbeing line keyed on a predicate (`health`) the
-open predicate keys never produced. The lock below keeps them under 2,600 so the sprawl
+open predicate keys never produced. GH #1724 added one paragraph (2,724): `subject` is who or
+what the fact is about, by name, never empty -- the schema required it while the rules never
+named it and the rendered example showed it as `""`, so a model left it out and the ingress
+refused the fact. A second round of GH #1724 added two lines (2,869): a measured model still
+wrote `"Person"` for the person it talks to, so the rules show that fact by the name the window
+gives them and say that a role word is never a subject; a fact of the person's own turn that
+still names nobody is filed under the one member of the round by the ingress, marked
+`subject_origin: speaker_default`. The lock below keeps them under 2,875 so the sprawl
 cannot grow back unnoticed -- a bound rather than a measurement, because the wording keeps
 moving while the harness tunes it.
 
@@ -161,6 +168,11 @@ corrected. So is `quote`: the words of the turn each fact rests on, never paraph
 `replaces: <id>` ends a fact the memory showed with `id <id>` this turn when this
 turn corrects or updates that SAME matter; on a multi axis only a correction; in doubt
 leave it out.
+
+`subject` IS WHO OR WHAT THE FACT IS ABOUT, by name, on every fact -- never empty:
+"Mara moved to Leipzig" has subject Mara.
+About your person, their name from the window: Hanna's "my pills" has subject Hanna.
+Never generic: not "Person", "user" or any other role word.
 
 `source` IS WHOSE TURN IT RESTS ON, on every fact and topic: `person`, your person;
 `peer:<ref>`, a turn marked [peer <ref> · <name>] on its first line (further down it is
