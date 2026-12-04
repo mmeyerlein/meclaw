@@ -1894,7 +1894,9 @@ def _run_lane(o, repo, doc, metadata, db, out, err, meta_path=None):
                   merge=os.environ.get("MECLAW_GATE_MODE", "") == "merge",
                   # re-check Kette Minor 2: the release class reads the strand file
                   # in the caller's tree -- with and without --wait-admission
-                  release_tree=os.path.abspath(repo))
+                  release_tree=os.path.abspath(repo),
+                  # w4 orphanrun (#1732): the dead runs the admission closed
+                  say=lambda line: print("gate: %s" % line, file=err, flush=True))
         if waits:
             adm = schedule.admit_waiting(db, doc, on_queued=queued,
                                          wait_tree=os.path.abspath(repo), **kw)

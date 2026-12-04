@@ -12,6 +12,15 @@ crates are internals and move without notice.
 
 ## [Unreleased]
 
+## [0.92.2] — 2026-12-04
+
+0.92.2 fixes the check of a heard turn: when talky's silent call writes no text, its splitter still sends the answer check the call names, so a checker that joins its verdict with the sections of the same turn gets its half ([#1735](https://github.com/mmeyerlein/meclaw/issues/1735)). It carries the content of 0.92.0: what a colony knows about a person is one entry per fact, with a judge on the way in ([#1552](https://github.com/mmeyerlein/meclaw/issues/1552), [#1728](https://github.com/mmeyerlein/meclaw/issues/1728)); agents enrol with entries ([#1553](https://github.com/mmeyerlein/meclaw/issues/1553)); see the 0.92.0 section below for every change.
+
+### Fixed
+
+- **talky: a silent call that writes no text still sends its answer check ([#1735](https://github.com/mmeyerlein/meclaw/issues/1735)).** The silent call of a heard turn (`context.call_kind` `sections`) writes only its sections and no answer text, as its instructions demand, and the splitter's `answer_checks()` sent no `answer_check` for an empty answer: the check of the spoken answer never left the composite, and a checker that joins its verdict with the sections of the same turn rejected the turn as unjoined. In a silent call the splitter now sends the checks the stamp `context.call_check` names, also without text; the curator hands the checker the spoken answer the wall holds (`verify_answer`). A silent call without `call_check` and a turn of its own without text send no check, as before. The cogny splitter is the same script byte for byte.
+- **Template versions (#1735):** third digit, `cogny@5.18.1`, `talky@10.0.1`; third digit for the pins that follow, `assistant@4.1.5`, `builder@2.0.1`, `builder-librarian@2.2.125`, `figure@3.0.1`, `meclaw-os@2.6.1`, `member@3.0.1`, `memory-hive@4.1.1`, `org@2.3.1`, `simple-agent@3.0.1`.
+
 ## [0.92.1] — 2026-12-04
 
 0.92.1 replaces 0.92.0: a test that judged the wall clock is now proven by events ([#1731](https://github.com/mmeyerlein/meclaw/issues/1731)); no product change since 0.92.0. It carries the content of 0.92.0: what a colony knows about a person is one entry per fact, with a judge on the way in ([#1552](https://github.com/mmeyerlein/meclaw/issues/1552), [#1728](https://github.com/mmeyerlein/meclaw/issues/1728)); agents enrol with entries ([#1553](https://github.com/mmeyerlein/meclaw/issues/1553)); talky's second judge and screen judge are gone ([#1718](https://github.com/mmeyerlein/meclaw/issues/1718), [#1719](https://github.com/mmeyerlein/meclaw/issues/1719)); see the 0.92.0 section below for every change.

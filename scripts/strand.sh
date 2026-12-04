@@ -285,7 +285,10 @@
 # tree. Any other answer, or none, refuses with the reason and exit 2. A run
 # closed `stopped/lost` (its lease, run and runner stay until the deadline) is
 # open too (#1228 round 3), and `token take` closes such a run -- or an
-# `active` one whose driver died -- by itself on the same checks.
+# `active` one whose driver died -- by itself on the same checks; so does the
+# admission of every gate pass and each round of `--wait-admission` (#1732,
+# journal `by=admission`): a live driver (a scope still starting) or a lane
+# without an answer keeps the run.
 #
 # THE HEADER BLOCK is the point of all of it. Every report starts with a YAML
 # block (strang, branch, issues, basis, gate, commits) and

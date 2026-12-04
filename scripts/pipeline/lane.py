@@ -30,8 +30,9 @@ WHAT TRAVELS is exactly the tree a local gate would see -- the semantics of
 `lane_sync.sh push`, kept byte for byte where both sides meet:
 
   * the commit by `git push` (plus the refs `github-main` and `master` when
-    this clone has them, and the `origin` URL when it is a plain https URL
-    without credentials);
+    this clone has them, the release tags `refs/tags/v*` and no other tag --
+    the orga gate reads `git show v<version>:...` in the lane tree, GH #1730 --
+    and the `origin` URL when it is a plain https URL without credentials);
   * the uncommitted rest as an overlay measured against HEAD -- every staged
     or unstaged change of a tracked file, every untracked file that is not
     ignored, every deletion;
@@ -1230,6 +1231,11 @@ def push(lane, repo_root, tree_name, cargo, slot=None, kit=None, mirrors=(), ass
         if subprocess.run(["git", "-C", top, "rev-parse", "--verify", "--quiet", "refs/heads/" + ref],
                           capture_output=True).returncode == 0:
             refs.append("refs/heads/%s:refs/heads/%s" % (ref, ref))
+    # GH #1730: the orga gate reads `git show v<version>:...` in the lane tree;
+    # without the tags it was red on every lane. Only the release family
+    # travels. A pattern that matches no tag pushes nothing and exits 0
+    # (measured 04.12. with git 2.43), so a clone without tags needs no test.
+    refs.append("refs/tags/v*:refs/tags/v*")
     res = _git_push(lane, top, bare, refs)
     if res.returncode != 0:
         raise LaneError(2, "git push to %s failed (%s)" % (lane.name, _tail(res.stderr)))

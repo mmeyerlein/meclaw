@@ -131,7 +131,7 @@ fn shipped() -> bool {
 fn a_manifest() -> Value {
     json!([
         {"scope": "/os/orgs/acme", "ctx": {},
-         "diff": {"add_nodes": [{"name": "scribe", "template": "member@3.0.0"}]}}
+         "diff": {"add_nodes": [{"name": "scribe", "template": "member@3.0.1"}]}}
     ])
 }
 

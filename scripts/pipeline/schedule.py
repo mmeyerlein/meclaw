@@ -1034,7 +1034,7 @@ def _target_g(db, lane, aux=(), cold=False):
 # --- admission -----------------------------------------------------------------------------
 
 def admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, wait, tree_name=None,
-          wait_tree="", queue=True, merge=False, release_tree=""):
+          wait_tree="", queue=True, merge=False, release_tree="", say=None):
     """Admit one pass: `Admission`, or `Queued` (exit 3), or `ScheduleError` (exit 2).
 
     Admission never blocks: a queued strand keeps its place in the lease
@@ -1049,9 +1049,19 @@ def admit(db, plan, *, repo, mode, strand, wave, base, lane_pref, now, wait, tre
     and a pass without a holder take no queue place: a waiter that never takes
     its offer blocks the pool (kit find (h), ledger 03:35). A merge gate (`merge`)
     takes one even with `queue=False` (d82 lease #1680): its place is its
-    candidate tree's (`release_tree`) and goes with it."""
+    candidate tree's (`release_tree`) and goes with it. `say(line)` hears the
+    runs the admission closed as dead (and a close that failed)."""
     _ensure(db)
     now = _now(now)
+    # w4 orphanrun (#1732): a killed gate driver left its run `active` (scope
+    # gone, load 0) and every `--wait-admission` behind it hung until a hand-run
+    # `lanes release` -- four times on 04.12., run-4d4f115011c6 on build01 35 min.
+    # `take` swept such runs, the admission only the ones past deadline + grace
+    # (`_close_orphans`). Same sweep, same checks (`release_run`): a live driver
+    # (its scope still starting) or a lane without an answer keeps the run.
+    # Outside the transaction: the lane probes are ssh.
+    if _armed(db):
+        _say_dead_runs(_close_dead_runs(db, now, by=ADMISSION_BY), say)
     lane_procs = _probe_stale_lanes(db, strand or wave or "", lane_pref or "", now, batch=True)
     # d82 lease L4: like the lane tree probe, outside the transaction
     disk_free = _release_disk(db, lane_pref, strand or wave or "") if mode == "release" else None
@@ -2417,6 +2427,8 @@ def release_run(db, lane, run, *, by, probe, now=None):
 
 
 LOST_PROBE_BY = "lost-probe"
+# the journal's `by` of a dead run the admission closed (w4 orphanrun #1732)
+ADMISSION_BY = "admission"
 # Re-check v2-r3-lease m3: a lane that gave no answer for a run is asked again
 # for it only after this window -- every `take` sweeps, and a dead lane cost each
 # one an ssh connect timeout (10 s). Fail-closed: the run keeps its lease meanwhile.
@@ -2433,13 +2445,26 @@ def _unanswered_lately(db, run, lane, now):
     return row is not None and now - _epoch(row["at"]) < LOST_PROBE_RETRY_S
 
 
-def _close_dead_runs(db, now):
+def _say_dead_runs(swept, say):
+    """Word the result of `_close_dead_runs` for `say` (None: silent)."""
+    if say is None:
+        return
+    closed, faults = swept
+    for lost_run, lost_lane in closed:
+        say("closed the dead run %s on lane %s -- its driver, scope, workspace and "
+            "tree are gone (stopped/aborted, reason orphan)" % (lost_run, lost_lane))
+    for fault in faults:
+        say("kept the run %s -- the close failed" % fault)
+
+
+def _close_dead_runs(db, now, by=LOST_PROBE_BY):
     """#1228 round 3: close every run `_live_runs` still counts -- `stopped/lost`, or
     `active` with its driver dead (a SIGKILL ends no `finally`) -- whose lane probe
     finds it gone: `release_run`'s checks, unchanged: no live local driver (asked
     first, no ssh for a live one), the scope gone, nothing in its workspace or tree. Any refusal, a probe
     without an answer included, keeps the run and its lease (fail-closed, I1).
-    Runs BEFORE the verb's transaction (ssh probes). Returns ([(run, lane)], faults):
+    Runs BEFORE the verb's transaction (ssh probes) -- in `take` and in the
+    admission (`admit`, every round of `--wait-admission`, by `ADMISSION_BY`). Returns ([(run, lane)], faults):
     a fault is an exception other than a refusal, kept for a line (never a silent
     "no answer", re-check tv-kit fix14 H2)."""
     if _lane_override is not None:
@@ -2458,7 +2483,7 @@ def _close_dead_runs(db, now):
             ln = _lane_named(db, r["lane"])
             if ln is None:
                 continue
-            release_run(db, ln, r["run"], by=LOST_PROBE_BY, probe=mod, now=now)
+            release_run(db, ln, r["run"], by=by, probe=mod, now=now)
         except ProbeUnanswered as e:
             # lease re-check m3: the note sits inside the fail-closed net -- a
             # locked store here keeps the run and its lease and says so as a fault
@@ -4325,12 +4350,7 @@ def lease_take(db, holder, *, lane=None, ttl=None, tree="", now=None, branch=Non
     ctx = _Ctx(db, _now(now), branch, path)
     key, want = holder, lane or ""
     if _armed(db):
-        lost_closed, lost_faults = _close_dead_runs(db, ctx.now)
-        for lost_run, lost_lane in lost_closed:
-            ctx.say("closed the dead run %s on lane %s -- its driver, scope, workspace and "
-                    "tree are gone (stopped/aborted, reason orphan)" % (lost_run, lost_lane))
-        for fault in lost_faults:
-            ctx.say("kept the run %s -- the close failed" % fault)
+        _say_dead_runs(_close_dead_runs(db, ctx.now), ctx.say)
     ctx.lane_procs = _probe_stale_lanes(db, key, want, ctx.now)
     try:
         with _tx(db):

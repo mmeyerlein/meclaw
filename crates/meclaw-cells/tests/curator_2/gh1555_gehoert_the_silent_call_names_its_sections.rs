@@ -640,3 +640,127 @@ fn the_check_reads_the_words_the_wall_holds() {
         got[0].body
     );
 }
+
+/// The talky's splitter, as shipped, over one completion of `turns` under
+/// the context `ctx`, its knob `answer_check` naming `claims` and asking for
+/// the turn's sources: every message it emitted, in emission order.
+fn split_silent(ctx: &Value, turns: Value) -> Vec<Value> {
+    let path = repo("templates/talky/splitter/config.json");
+    let mut params = read_json(&path)["params"].clone();
+    if let Some(p) = params.as_object_mut() {
+        p.remove("script_inline");
+        p.insert("answer_check".into(), json!(["claims"]));
+        p.insert("answer_check_sources".into(), json!("turn+recall"));
+    }
+    let doc = json!({"header": {"hop": {"finish_reason": "stop"}, "context": ctx},
+                     "messages": turns, "params": params});
+    let out = meclaw_testing::run_shipped_script(
+        &meclaw_testing::shipped_script(&path.to_string_lossy()),
+        &meclaw_testing::code_stdin(&doc).to_string(),
+    );
+    assert!(
+        out.status.success(),
+        "the splitter exited non-zero: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    match meclaw_core::serde_json::from_slice::<Value>(&out.stdout).expect("json") {
+        Value::Array(a) => a,
+        one => vec![one],
+    }
+}
+
+/// GH #1735 (w4 teil-4, K2): the silent call does what it is told and writes
+/// no answer, only its sections -- measured in the soul2me run w4-teil-4
+/// (scherbe b04s0, L19179: the block alone). Until this pin the splitter sent
+/// no `answer_check` for an answer with no text, so the check of the spoken
+/// answer never left, the checker that joins it with the turn's sections
+/// never got its half (L19288 `profile_unjoined`), and the check ran only
+/// when the model broke the silent rule and wrote prose. Now a silent call's
+/// check leaves without text of its own, passes talky's edges to the curator,
+/// and reaches the checker with the words the person heard; a turn of its own
+/// with no text still sends none.
+#[test]
+fn a_silent_call_without_words_still_checks_the_spoken_answer() {
+    if !shipped() {
+        return;
+    }
+    let (mut h, sent) = silent_calls(&[("policy", CHECK, json!(["claims"]))]);
+    assert_eq!(sent.len(), 1, "one silent call: {:?}", h.stderr);
+    let call = &sent[0];
+    let mut ctx = obj(lifted(call));
+    for k in ["curator_call", "turn_id", "session_id", "iter"] {
+        if let Some(v) = call.hop.get(k) {
+            ctx.insert(k.into(), v.clone());
+        }
+    }
+    let ctx = Value::Object(ctx);
+    // The silent answer as the run measured it: the block, no word beside it.
+    let block = json!({"memory": {"nothing_new": true, "facts": [],
+                                  "topic": {"movement": "continue"}},
+                       "claims": {"items": []}});
+    let silent = json!([{"origin": "assistant", "type": "text",
+                         "text": format!("```sidecar\n{block}\n```")}]);
+    let out = split_silent(&ctx, silent.clone());
+    let checks: Vec<&Value> = out
+        .iter()
+        .filter(|m| m["header"]["route"] == json!("answer_check"))
+        .collect();
+    assert_eq!(checks.len(), 1, "the silent call's check leaves: {out:?}");
+    let check = checks[0];
+    assert_eq!(check["header"]["section"], json!("claims"), "{check}");
+    assert_eq!(
+        check["header"]["answer_check_sources"],
+        json!("turn+recall"),
+        "{check}"
+    );
+    // Over talky's edges: to the curator on `in_answer_check`.
+    let passed = through("talky", "./splitter", ctx.clone(), check["header"].clone());
+    assert_eq!(passed.len(), 1, "{passed:?}");
+    assert_eq!(passed[0].to, "./curator");
+    assert_eq!(passed[0].hop["route"], json!("in_answer_check"));
+    // And the checker gets the spoken answer, the positive receipt.
+    let mut hop = check["header"].clone();
+    if let Some(m) = hop.as_object_mut() {
+        m.remove("route");
+    }
+    let mut body = check.clone();
+    if let Some(m) = body.as_object_mut() {
+        m.remove("header");
+    }
+    h.out.clear();
+    h.lane("in_answer_check", ctx.clone(), hop, body);
+    let got = h.routed("answer_check");
+    assert_eq!(got.len(), 1, "{:?} {:?}", h.out, h.stderr);
+    assert!(got[0].hop.get("sources_error").is_none(), "{:?}", got[0]);
+    assert_eq!(
+        got[0].body["verify_answer"],
+        json!(SPOKEN),
+        "the spoken answer: {:?}",
+        got[0].body
+    );
+    // A turn of its own with no text keeps the rule: no check of nothing.
+    let own = split_silent(&typed(&ctx), silent.clone());
+    assert!(
+        own.iter()
+            .all(|m| m["header"]["route"] != json!("answer_check")),
+        "a turn of its own with no text sends no check: {own:?}"
+    );
+    // A silent call whose policy checks no section (knob 2 empty, as
+    // shipped) sends no check either: none would have an edge out of the
+    // splitter, so each would end as a dead letter on every heard turn.
+    let (_, plain) = silent_calls(&[]);
+    assert_eq!(plain.len(), 1, "one silent call");
+    let mut pctx = obj(lifted(&plain[0]));
+    for k in ["curator_call", "turn_id", "session_id", "iter"] {
+        if let Some(v) = plain[0].hop.get(k) {
+            pctx.insert(k.into(), v.clone());
+        }
+    }
+    let unchecked = split_silent(&Value::Object(pctx), silent);
+    assert!(
+        unchecked
+            .iter()
+            .all(|m| m["header"]["route"] != json!("answer_check")),
+        "a silent call its policy checks not sends no check: {unchecked:?}"
+    );
+}

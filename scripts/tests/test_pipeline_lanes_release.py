@@ -394,6 +394,87 @@ class TestReleaseLostRun(ReleaseRunCase):
         self.assertEqual([], self.fake.asked, "a live driver keeps the run before the lane is asked")
 
 
+class TestAdmissionClosesOrphan(ReleaseRunCase):
+    """w4 orphanrun (#1732): a gate driver that was killed left its run `active`
+    (no `pipe-<run>.scope` any more, load 0) and the waiting passes hung in
+    `--wait-admission` until somebody ran `lanes release` by hand -- the fourth
+    time on 04.12., run-4d4f115011c6 on build01 for 35 min. `token take` closed
+    such a run by itself (`_close_dead_runs`), the admission did not. Now the
+    admission sweeps on the same checks (`release_run`, unchanged): a live
+    driver (its scope still starting) or a lane without an answer keeps the run."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(0, schedule.lease_init(self.db, lanes="north",
+                                                lanes_file=self.lanes_file, now=T0).code)
+
+    def waiter(self, minutes=6, said=None):
+        plan = cargo_plan()
+        return schedule.admit(self.db, plan, repo="meclaw", mode="strand", strand="welle-x/b",
+                              wave="welle-x", base=plan["base"], lane_pref=None,
+                              now=T0 + 60 * minutes, wait=True,
+                              say=said.append if said is not None else None)
+
+    def assert_kept(self, adm):
+        self.assertEqual(("active",), (self.wp(adm)["state"],))
+        for name in ("tests", "slow-tests"):
+            self.assertEqual("dispatched", self.task_run(adm.task_runs[name])["state"])
+        self.assertEqual([], self.journal("run_closed"))
+
+    def test_the_admission_closes_an_orphaned_active_run_and_admits_the_waiter(self):
+        adm = self.orphan()
+        self.assertTrue(adm.lease_taken, "the orphan holds the lane lease")
+        said = []
+        with mock.patch.object(schedule, "_alive", lambda pid: False):
+            res = self.waiter(said=said)
+        self.assertIsInstance(res, schedule.Admission, "the waiter gets the lane")
+        self.assertEqual("north", res.lane)
+        self.assertEqual(("stopped", "aborted"), (self.wp(adm)["state"], self.wp(adm)["reason"]))
+        for name in ("tests", "slow-tests"):
+            tr = self.task_run(adm.task_runs[name])
+            self.assertEqual(("failed", "orphan"), (tr["state"], tr["reason"]))
+        closed = self.journal("run_closed")
+        self.assertEqual([(adm.run, "north", "orphan", "admission")],
+                         [(c["run"], c["runner"], c["reason"], c["by"]) for c in closed])
+        self.assertTrue(any(adm.run in s for s in said), said)
+
+    def test_the_waiting_admission_closes_the_orphan_in_its_first_round(self):
+        adm = self.orphan()
+        plan = cargo_plan()
+        def waited(*args):
+            raise AssertionError("the waiter blocked on the wake file: the orphan was kept")
+        with mock.patch.object(schedule, "_alive", lambda pid: False), \
+                mock.patch.object(schedule.select, "select", waited):
+            res = schedule.admit_waiting(
+                self.db, plan, repo="meclaw", mode="strand", strand="welle-x/b",
+                wave="welle-x", base=plan["base"], lane_pref=None, now=T0 + 360,
+                tree_name=None)
+        self.assertIsInstance(res, schedule.Admission, getattr(res, "reason", ""))
+        self.assertEqual(("stopped", "aborted"), (self.wp(adm)["state"], self.wp(adm)["reason"]))
+
+    def test_a_live_driver_keeps_its_run_in_the_start_window(self):
+        # the scope is not started yet (unit inactive, empty workspace), the driver lives
+        adm = self.orphan()
+        self.fake.unit = "inactive"
+        with mock.patch.object(schedule, "_alive", lambda pid: True):
+            res = self.waiter()
+        self.assertIsInstance(res, schedule.Queued)
+        self.assert_kept(adm)
+        self.assertEqual([], self.fake.asked, "a live driver keeps the run before the lane is asked")
+
+    def test_a_silent_lane_keeps_the_run(self):
+        for unit, procs in ((None, ()), ("active", ()), ("inactive", (3131,))):
+            with self.subTest(unit=unit, procs=procs):
+                self.tearDown()
+                self.setUp()
+                adm = self.orphan()
+                self.fake.unit, self.fake.procs = unit, list(procs)
+                with mock.patch.object(schedule, "_alive", lambda pid: False):
+                    res = self.waiter()
+                self.assertIsInstance(res, schedule.Queued)
+                self.assert_kept(adm)
+
+
 def setUpModule():
     store_isolation.isolate()
 

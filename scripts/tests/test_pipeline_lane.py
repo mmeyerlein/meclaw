@@ -411,6 +411,35 @@ class TestLanePush(LaneTestCase):
         self.assertEqual(here, git(bare, "rev-parse", "github-main").strip())
         self.assertEqual(here, git(self.wt(), "rev-parse", "github-main").strip())
 
+    def tag_release(self):
+        """An annotated release tag and a tag of another family on the first commit."""
+        first = git(self.repo, "rev-list", "--max-parents=0", "HEAD").strip()
+        git(self.repo, "tag", "-a", "v0.0.1", "-m", "release 0.0.1", first)
+        git(self.repo, "tag", "nightly-x", first)
+
+    def assert_release_tags_travelled(self, bare, tree):
+        # GH #1730: the orga gate reads `git show v<meclaw>:...` in the lane
+        # tree; the tags never reached the bare repository and the gate was red.
+        self.assertEqual("tag", git(bare, "cat-file", "-t", "v0.0.1").strip())
+        self.assertEqual("first\n", git(tree, "show", "v0.0.1:README.md"))
+        # only the release family travels
+        self.assertEqual("v0.0.1", git(bare, "tag", "-l").strip())
+
+    def test_lane_pushes_the_release_tags_and_no_other(self):
+        self.tag_release()
+        self.push()
+        self.assert_release_tags_travelled(self.remote / "meclaw.git", self.wt())
+
+    def test_lane_sync_pushes_the_release_tags_and_no_other(self):
+        # the twin: `lane_sync.sh push` over the fake ssh, the same refs
+        self.tag_release()
+        env = dict(os.environ, MECLAW_LANE_CARGO="0", MECLAW_LANE_NAME="lane-a")
+        res = subprocess.run(["bash", str(LANE_SYNC), "push", "builder@lane-a.invalid", "kit"],
+                             cwd=str(self.repo), env=env, capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL, timeout=kit_time.HANG)
+        self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+        self.assert_release_tags_travelled(self.remote / "meclaw.git", self.wt())
+
     def test_lane_origin_only_plain_https(self):
         for url, want in (("https://user:tok3n@git.example.invalid/x.git", ""),
                           ("git@git.example.invalid:x/y.git", ""),

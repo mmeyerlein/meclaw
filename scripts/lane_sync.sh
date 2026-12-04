@@ -110,6 +110,8 @@
 #     of this machine, never a credential;
 #   * the refs `github-main` and `master`, when this clone has them: the
 #     export audit diffs against the first and a release exports the second;
+#   * the release tags `refs/tags/v*` and no other tag (GH #1730): the orga
+#     gate reads `git show v<version>:...` in the host's tree;
 #   * the URL of `origin` for the export audit's drift check, but only a plain
 #     `https://` URL without credentials -- anything else stays here;
 #   * `workshop/tools/node_modules`, the browser drivers' one npm install
@@ -883,6 +885,11 @@ cmd_push() {
         git rev-parse --verify --quiet "refs/heads/$ref" >/dev/null \
             && refs+=("refs/heads/$ref:refs/heads/$ref")
     done
+    # GH #1730: the orga gate reads `git show v<version>:...` in the host's
+    # tree; without the tags it was red on every lane. Only the release family
+    # travels. A pattern that matches no tag pushes nothing and exits 0
+    # (measured 04.12. with git 2.43), so a clone without tags needs no test.
+    refs+=("refs/tags/v*:refs/tags/v*")
     lane_git_push "$target" "$ROOT/meclaw.git" "${refs[@]}" || die "git push to $target failed"
     url=$(git remote get-url origin 2>/dev/null || true)
     case "$url" in

@@ -621,8 +621,9 @@ fn gh_d54g_listennote_a_cut_silent_answer_reaches_no_collector() {
 }
 
 /// I1 (a), shipped (GH #1555 knob 2 off): with the composite's `answer_check`
-/// set, the silent call's answer (a sentence beside its block) sends no check
-/// out of talky -- neither straight to the rim (without sources) nor through
+/// set, the silent call's answer (a sentence beside its block) writes no check
+/// (GH #1735: only the sections the stamp `call_check` names) and none leaves
+/// talky -- neither straight to the rim (without sources) nor through
 /// the curator (with `answer_check_sources`), and the curator lets none out
 /// either.
 #[test]
@@ -641,12 +642,24 @@ fn gh_d54g_listennote_shipped_a_silent_answer_sends_no_answer_check() {
         ],
     ] {
         let emitted = split_as(&call, &answer, "stop", &over);
+        // GH #1735: a silent call checks only the sections its policy's
+        // stamp `call_check` names, so with knob 2 off the splitter writes
+        // no check at all (until then it wrote one that no edge took).
         assert!(
             emitted
                 .iter()
-                .any(|m| m["header"]["route"] == json!("answer_check")),
-            "{over:?}: the splitter writes its check: {emitted:?}"
+                .all(|m| m["header"]["route"] != json!("answer_check")),
+            "{over:?}: the splitter writes no check of a silent call: {emitted:?}"
         );
+        // The edges refuse such a check all the same, and let an ordinary
+        // answer's check out.
+        let mut hdr = json!({"route": "answer_check", "section": "claims",
+                             "turn_id": TURN, "section_written": "0"});
+        if let Some((_, v)) = over.iter().find(|(k, _)| *k == "answer_check_sources") {
+            hdr["answer_check_sources"] = v.clone();
+        }
+        let emitted = vec![json!({"header": hdr, "messages": [], "section": "claims",
+                                  "verify_answer": "I have noted that."})];
         for (p, m) in out_of_splitter(&emitted, &ctx) {
             assert!(
                 p.to != "." && p.hop.get("route") != Some(&json!("in_answer_check")),
