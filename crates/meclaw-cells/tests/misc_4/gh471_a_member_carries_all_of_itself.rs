@@ -538,7 +538,7 @@ fn member_manifest(export_dir: Option<&std::path::Path>) -> Value {
         // member is named bare, and the path it lands at is unchanged.
         "scope": "/members",
         "diff": {
-            "add_nodes": [{"name": MEMBER, "template": "member@3.0.1",
+            "add_nodes": [{"name": MEMBER, "template": "member@3.0.2",
                            "override_params": over}],
             "add_edges": container_edges(),
         }

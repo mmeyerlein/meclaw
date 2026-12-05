@@ -12,6 +12,15 @@ crates are internals and move without notice.
 
 ## [Unreleased]
 
+## [0.92.3] — 2026-12-05
+
+0.92.3 fixes the window of a heard turn's silent call: when an earlier turn of the window carries the curator's past frame "their own words", the words of the heard turn now carry the "now" frame too, so the label no longer points a model that annotates the turn at an earlier sentence ([#1738](https://github.com/mmeyerlein/meclaw/issues/1738)). It carries the content of 0.92.0: what a colony knows about a person is one entry per fact, with a judge on the way in ([#1552](https://github.com/mmeyerlein/meclaw/issues/1552), [#1728](https://github.com/mmeyerlein/meclaw/issues/1728)); agents enrol with entries ([#1553](https://github.com/mmeyerlein/meclaw/issues/1553)); see the 0.92.0 section below for every change.
+
+### Fixed
+
+- **curator: the silent call of a heard turn frames that turn's words as the person's own ([#1738](https://github.com/mmeyerlein/meclaw/issues/1738)).** The person's words get the frame `[the person, now -- their own words to you]` only when something stands before them in their element (#1337), so in the silent sections call (`call_kind` `sections`) an earlier turn that opened the window with a folded recall carried the past frame `[the person -- their own words]` while the words of the heard turn stood bare. The only label "their own words" pointed at the earlier turn, and a model asked for the words of this turn copied the earlier sentence, which the checks then rejected. In a silent sections call the words of the heard turn now carry the "now" frame as soon as an earlier element of the window carries the past frame. Main calls and a window without a past frame are unchanged.
+- **Template versions (#1738):** third digit, `curator@4.3.1`; third digit for the pins that follow, `assistant@4.1.6`, `builder@2.0.2`, `builder-librarian@2.2.126`, `cogny@5.18.2`, `figure@3.0.2`, `meclaw-os@2.6.2`, `member@3.0.2`, `memory-hive@4.1.2`, `org@2.3.2`, `simple-agent@3.0.2`, `talky@10.0.2`.
+
 ## [0.92.2] — 2026-12-04
 
 0.92.2 fixes the check of a heard turn: when talky's silent call writes no text, its splitter still sends the answer check the call names, so a checker that joins its verdict with the sections of the same turn gets its half ([#1735](https://github.com/mmeyerlein/meclaw/issues/1735)). It carries the content of 0.92.0: what a colony knows about a person is one entry per fact, with a judge on the way in ([#1552](https://github.com/mmeyerlein/meclaw/issues/1552), [#1728](https://github.com/mmeyerlein/meclaw/issues/1728)); agents enrol with entries ([#1553](https://github.com/mmeyerlein/meclaw/issues/1553)); see the 0.92.0 section below for every change.

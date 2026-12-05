@@ -101,6 +101,9 @@ worked examples listed in [`templates/README.md`](templates/README.md), where
 One line per release. Details in [CHANGELOG.md](CHANGELOG.md) and the
 [GitHub releases](https://github.com/mmeyerlein/meclaw/releases).
 
+- v0.92.3: 0.92.3 fixes the window of a heard turn's silent call: when an earlier turn of the window carries the
+  curator's past frame "their own words", the words of the heard turn now carry the "now" frame too, so the label no
+  longer points a model that annotates the turn at an earlier sentence.
 - v0.92.2: 0.92.2 fixes the check of a heard turn: when talky's silent call writes no text, its splitter still sends
   the answer check the call names, so a checker that joins its verdict with the sections of the same turn gets its
   half.

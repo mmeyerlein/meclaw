@@ -1,4 +1,4 @@
-# `builder@2.0.1`
+# `builder@2.0.2`
 
 The intake that turns a structural wish into a **manifest** — an ordered list of
 mutation declarations, ready to be submitted by whoever asked for it.
