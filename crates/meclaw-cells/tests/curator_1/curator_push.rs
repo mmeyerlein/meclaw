@@ -275,7 +275,7 @@ fn query_of(m: &Msg) -> String {
 }
 
 /// A window text without its short id: with the talky's `short_ids` on,
-/// somebody else's words and a tool result begin with `[#<12 hex>] ` (GH #892).
+/// somebody else's words and a tool result begin with `[#<12 to 16 hex>] ` (GH #892, #1741).
 fn bare(text: &str) -> &str {
     let b = text.as_bytes();
     let id = b.len() >= 16
@@ -1083,7 +1083,8 @@ fn the_hygiene_stands_in_the_talky_instructions() {
         hygiene.contains("ask them instead of guessing"),
         "{hygiene}"
     );
-    assert!(hygiene.contains("[#<12 hex digits>]"), "{hygiene}");
+    // GH #1741: a later occurrence of a content carries four hex digits more.
+    assert!(hygiene.contains("[#<12 to 16 hex digits>]"), "{hygiene}");
     assert!(hygiene.contains("history_read"), "{hygiene}");
     // The family is sent whole: the collector's leaf stands beside it.
     assert!(instructions["mode"].is_object());

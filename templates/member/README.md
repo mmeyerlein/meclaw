@@ -1,4 +1,4 @@
-# `member@3.0.2`
+# `member@3.0.3`
 
 One person, as a level. **Eight holders, three open containers and no cell of
 its own** — eleven nodes and one hundred and seven edges.
@@ -1171,7 +1171,7 @@ The whole arrangement, as three mutations. The member first:
 
 ```json
 {"scope": "<org>/members", "diff": {
-  "add_nodes": [{"name": "alex", "template": "member@3.0.2"}]
+  "add_nodes": [{"name": "alex", "template": "member@3.0.3"}]
 }}
 ```
 
@@ -1180,7 +1180,7 @@ lanes (`../assistant/README.md` § *Instantiating* writes them out):
 
 ```json
 {"scope": "<member>", "diff": {
-  "add_nodes": [{"name": "assistants/scribe", "template": "assistant@4.1.6"}],
+  "add_nodes": [{"name": "assistants/scribe", "template": "assistant@4.1.7"}],
   "add_edges": [
     {"from": "./assistants", "to": "./assistants/scribe",
      "condition": "has(hop.route) && hop.route == 'in_turn' && has(context.assistant) && context.assistant == 'scribe'"},

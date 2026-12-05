@@ -1,6 +1,6 @@
 {
   "cell": {
     "type": "ref",
-    "template": "memory-hive@4.1.2"
+    "template": "memory-hive@4.1.3"
   }
 }

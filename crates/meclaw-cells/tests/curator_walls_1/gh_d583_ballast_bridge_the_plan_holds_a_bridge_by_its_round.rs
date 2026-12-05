@@ -100,14 +100,25 @@ fn wall(bridged: &[i64], order: &str) -> (Vec<Value>, Vec<Value>) {
 /// row above it), its `gc` classes and its estimate, with the constants the
 /// estimate reads.
 fn plan_of(rows: &[Value], marks: &[Value]) -> Value {
-    let probe = "(lambda o: {'bridged': o['plan'].get('bridged') or [], \
+    plan_counted(rows, marks, false)
+}
+
+/// [`plan_of`], with the occurrence ids of the rows counted first when
+/// `counted` (GH #1741: `occ_note`, as a curate does before its plan).
+fn plan_counted(rows: &[Value], marks: &[Value], counted: bool) -> Value {
+    let plan = "(lambda o: {'bridged': o['plan'].get('bridged') or [], \
                  'cover': o['plan']['cover'], 'ballast': o['gc']['classes'].get('ballast'), \
                  'estimate': o['estimate'], 'rate': CHARS_PER_TOKEN})(\
                  window_plan(ARGS['rows'], [], [], [], {}, ARGS['as_of'], [], [], 0, None, \
                  collect_only=True, bridges=ARGS['marks']))";
+    let probe = if counted {
+        format!("(occ_note([ARGS['rows']]), {plan})[1]")
+    } else {
+        plan.to_string()
+    };
     let (out, err) = policy_scope(
         json!({"keep_recent": 1, "keep_recent_tokens": null}),
-        probe,
+        &probe,
         json!({"rows": rows, "as_of": AS_OF_MS, "marks": marks}),
     );
     assert!(!err.contains("Traceback"), "{err}");
@@ -193,4 +204,20 @@ fn an_answer_before_the_bridge_is_no_result() {
     let (rows, marks) = wall(&[1], "urb");
     let out = plan_of(&rows, &marks);
     assert_eq!(out["bridged"], json!([]), "the bridge stays raw: {out}");
+}
+
+/// GH #1741: the second bridge of one wording carries an occurrence id in
+/// the window, while its mark names the bridge by its content (the hash id
+/// of the side call's answer). Both bridges are still left out.
+#[test]
+fn gh1741_shortid_a_second_bridge_of_one_wording_is_still_left_out() {
+    let (rows, marks) = wall(&[1, 2], "ubr");
+    let out = plan_counted(&rows, &marks, true);
+    assert_eq!(bridged_turns(&out), vec!["r1", "r2"], "{out}");
+    assert_eq!(
+        out["bridged"][1]["ids"],
+        json!([format!("{BRIDGE}0001")]),
+        "the plan holds the second bridge under its occurrence id: {out}"
+    );
+    assert_eq!(out["ballast"], json!(2), "{out}");
 }

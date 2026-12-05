@@ -1630,7 +1630,12 @@ fn equal_hits_come_newest_first() {
     let (m, p) = h.history("history_search", json!({"query": "needle"}));
     assert_eq!(error_of(&m), "", "{p}");
     assert_eq!(hit_seqs(&p), [3, 2, 1], "equal hits, newest first: {p}");
-    assert_eq!(ids(&p, "hits"), [short(&c), short(&b), short(&a)], "{p}");
+    // GH #1741: the later row of the block carries its occurrence id.
+    assert_eq!(
+        ids(&p, "hits"),
+        [format!("{}0001", short(&c)), short(&b), short(&a)],
+        "{p}"
+    );
 }
 
 /// The seqs of an answer's hits, in its order.
@@ -5043,4 +5048,120 @@ fn a_negative_time_budget_answers_an_empty_check_and_refuses_a_full_one() {
             "time_budget_ms {budget}: no row answers, a row is too slow"
         );
     }
+}
+
+/// GH #1741 (w4 Fable review voll-4c N5): two rows of one content on the
+/// wall -- the window shows the first under the hash id and the second under
+/// the hash id and its count in four hex digits (`./policy` `occ_id`). The
+/// read names each its own row, the search shows each under its own id, and
+/// a count past the rows names nothing.
+#[test]
+fn gh1741_shortid_an_occurrence_id_reads_its_own_row() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::new();
+    let yes = user("Yes, please do that.");
+    let hash = h.sow(1_000, "s1", "t1", "user", &yes, &at(28, 9));
+    h.sow(2_000, "s1", "t2", "user", &yes, &at(28, 10));
+    let first = short(&hash);
+    let second = format!("{first}0001");
+    let (m, p) = h.history("history_read", json!({"id": second}));
+    assert_eq!(error_of(&m), "", "{p}");
+    let b = &p["blocks"][0];
+    assert_eq!(b["id"], second.as_str(), "{p}");
+    assert_eq!(b["seq"], 2_000, "the second row: {p}");
+    assert_eq!(b["turn_id"], "t2");
+    assert_eq!(b["block"], yes);
+    let (m, p) = h.history("history_read", json!({"id": first}));
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(p["blocks"][0]["seq"], 1_000, "the first row: {p}");
+    assert_eq!(p["blocks"][0]["id"], first.as_str());
+    let (_, p) = h.history("history_search", json!({"query": "please do that"}));
+    let mut got = ids(&p, "hits");
+    got.sort();
+    assert_eq!(got, vec![first.clone(), second.clone()], "{p}");
+    let (m, _) = h.history("history_read", json!({"id": format!("{first}0002")}));
+    assert_eq!(error_of(&m), "not_found");
+}
+
+/// GH #1741 (review I2): a round-less call -- the window and the rebuild
+/// count an occurrence over the round-less rows of every session
+/// (`./policy` `rebuild_where`), so the history counts the same rows: the
+/// row of the running session that follows the same words of another
+/// session carries the occurrence id the window showed, and a read of that
+/// id names it. The other session's row stays out of every answer.
+#[test]
+fn gh1741_shortid_a_roundless_read_counts_the_rows_the_window_counts() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::new();
+    h.audience = Some("[]".to_string());
+    h.round = json!("[]");
+    let yes = user("Yes, please do that.");
+    let hash = h.sow(1_000, "s-other", "t1", "user", &yes, &at(28, 9));
+    h.sow(2_000, "s-now", "t2", "user", &yes, &at(28, 10));
+    let second = format!("{}0001", short(&hash));
+    let (m, p) = h.history("history_read", json!({"id": second}));
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(
+        p["blocks"][0]["seq"], 2_000,
+        "the running session's row: {p}"
+    );
+    assert_eq!(p["blocks"][0]["id"], second.as_str(), "{p}");
+    let (_, p) = h.history("history_search", json!({"query": "please do that"}));
+    assert_eq!(ids(&p, "hits"), vec![second.clone()], "{p}");
+}
+
+/// GH #1741 (review M): a release names one occurrence -- TRIM's mark of
+/// the second row's id (`./intake` keeps its sixteen digits) makes that row
+/// `released` and its read a re-read; the first row of the same words is
+/// not released.
+#[test]
+fn gh1741_shortid_a_released_occurrence_reads_as_released_alone() {
+    if !shipped() {
+        return;
+    }
+    let mut h = Hive::new();
+    let yes = user("Yes, please do that.");
+    let hash = h.sow(1_000, "s1", "t1", "user", &yes, &at(28, 9));
+    h.sow(2_000, "s1", "t2", "user", &yes, &at(28, 10));
+    let first = short(&hash);
+    let second = format!("{first}0001");
+    // `./intake` writes the id without `#` (OR-KY.T.4), all sixteen digits.
+    h.mark(5_000, "s1", "t2", "release", &second[1..]);
+    let (m, p) = h.history("history_read", json!({"id": second}));
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(
+        p["blocks"][0]["released"], true,
+        "the second is released: {p}"
+    );
+    assert_eq!(
+        h.rows("SELECT value FROM marks WHERE kind = 'reread'")
+            .len(),
+        1,
+        "its read is a re-read"
+    );
+    let (m, p) = h.history_in("s-now", "t-first", "history_read", json!({"id": first}));
+    assert_eq!(error_of(&m), "", "{p}");
+    assert_eq!(p["blocks"][0]["released"], false, "the first is not: {p}");
+    let (m, p) = h.history_in(
+        "s-now",
+        "t-range",
+        "history_read",
+        json!({"from_turn": "t1", "to_turn": "t2"}),
+    );
+    assert_eq!(error_of(&m), "", "{p}");
+    let flags: Vec<(Value, Value)> = p["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| (b["id"].clone(), b["released"].clone()))
+        .collect();
+    assert_eq!(
+        flags,
+        vec![(json!(first), json!(false)), (json!(second), json!(true))],
+        "a range flags each row by its own id: {p}"
+    );
 }

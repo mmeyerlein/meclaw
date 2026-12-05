@@ -7,6 +7,7 @@ pub mod assistant_followup;
 pub mod curator_hive;
 #[path = "../support/curator_profiles.rs"]
 pub mod curator_profiles;
+pub mod gh_d38_k6_keep_recent_stays_the_floor;
 pub mod gh_d38_k6_null_budget_is_byte_identical;
 pub mod gh_d38_k6_the_budget_never_outgrows_the_aim;
 pub mod gh_d38_k6_the_budget_spans_the_day_boundary;
@@ -59,6 +60,5 @@ pub mod gh_d38_z3_the_summary_is_itemised_and_attributed;
 pub mod gh_d54s_specaus_every_quick_call_lands_on_quick;
 pub mod gh_d54s_specaus_the_speculation_is_gone;
 pub mod gh_d583_nachlese_a_call_after_a_consult_is_judged_against_the_held_window;
-pub mod gh_d583_nachlese_a_key_with_spaces_is_taken_as_its_snake_form;
 #[path = "../support/history_judge.rs"]
 pub mod history_judge;

@@ -74,14 +74,25 @@ fn wall(asked: &[i64]) -> (Vec<Value>, Vec<Value>) {
 /// The plan of a rebuild that only collects (the cover stays at 0), its
 /// `gc` classes and its estimate, with the constants the estimate reads.
 fn plan_of(rows: &[Value], marks: &[Value]) -> Value {
-    let probe = "(lambda o: {'asked': [a['t'] for a in o['plan'].get('asked') or []], \
+    plan_counted(rows, marks, false)
+}
+
+/// [`plan_of`], with the occurrence ids of the rows counted first when
+/// `counted` (GH #1741: `occ_note`, as a curate does before its plan).
+fn plan_counted(rows: &[Value], marks: &[Value], counted: bool) -> Value {
+    let plan = "(lambda o: {'asked': [a['t'] for a in o['plan'].get('asked') or []], \
                  'cover': o['plan']['cover'], 'ballast': o['gc']['classes'].get('ballast'), \
                  'estimate': o['estimate'], 'rate': CHARS_PER_TOKEN, 'form': FORM_CHARS})(\
                  window_plan(ARGS['rows'], [], [], [], {}, ARGS['as_of'], [], [], 0, None, \
                  collect_only=True, asked=ARGS['marks']))";
+    let probe = if counted {
+        format!("(occ_note([ARGS['rows']]), {plan})[1]")
+    } else {
+        plan.to_string()
+    };
     let (out, err) = policy_scope(
         json!({"keep_recent": 1, "keep_recent_tokens": null}),
-        probe,
+        &probe,
         json!({"rows": rows, "as_of": AS_OF_MS, "marks": marks}),
     );
     assert!(!err.contains("Traceback"), "{err}");
@@ -130,4 +141,15 @@ fn a_raw_round_of_the_same_wording_counts_whole() {
         json!(estimate_with(&rows, 1, &out)),
         "the newest round goes out whole: {out}"
     );
+}
+
+/// GH #1741: the second asked round of one wording carries occurrence ids
+/// in the window, while the judge's mark names what it saw by content (the
+/// hash ids). Both rounds are still held as asked.
+#[test]
+fn gh1741_shortid_a_second_asked_round_of_one_wording_is_still_held() {
+    let (rows, marks) = wall(&[1, 2]);
+    let out = plan_counted(&rows, &marks, true);
+    assert_eq!(out["asked"], json!(["r1", "r2"]), "{out}");
+    assert_eq!(out["ballast"], json!(4), "two blocks per round: {out}");
 }

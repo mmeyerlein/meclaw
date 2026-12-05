@@ -101,6 +101,9 @@ worked examples listed in [`templates/README.md`](templates/README.md), where
 One line per release. Details in [CHANGELOG.md](CHANGELOG.md) and the
 [GitHub releases](https://github.com/mmeyerlein/meclaw/releases).
 
+- v0.92.4: 0.92.4 gives every row of the curator's window that carries a short id an id of its own: when the same
+  words stand in the window twice (a person who says "Yes." twice), the later row now carries an occurrence id, so
+  releasing or shortening one leaves the other standing and `history_read` reads the row that was named.
 - v0.92.3: 0.92.3 fixes the window of a heard turn's silent call: when an earlier turn of the window carries the
   curator's past frame "their own words", the words of the heard turn now carry the "now" frame too, so the label no
   longer points a model that annotates the turn at an earlier sentence.

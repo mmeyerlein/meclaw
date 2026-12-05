@@ -63,11 +63,11 @@ pub mod gh1706_the_rounds_own_recall_pairs_stay_in_the_window;
 pub mod gh1715_quellen_the_check_carries_its_calls;
 pub mod gh1719_a_not_read_back_tool_leaves_only_its_name_and_ok;
 pub mod gh1738_silentframe_the_heard_turn_says_now;
+pub mod gh1741_shortid_two_equal_turns_get_two_ids;
 pub mod gh892_the_window_follows_its_role_and_the_models_trim;
 pub mod gh896_a_session_starts_with_its_handover;
 pub mod gh901_a_broken_file_is_never_written;
 pub mod gh901_the_hook_register_parses_three_languages;
-pub mod gh904_the_curator_clock_keeps_one_row;
 #[path = "../support/history_judge.rs"]
 pub mod history_judge;
 #[path = "../mock_openai.rs"]

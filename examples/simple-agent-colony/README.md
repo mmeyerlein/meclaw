@@ -32,7 +32,7 @@ serves, or let the llm-registry push one.
 
 What the block draws:
 
-- the node `./agent` from `simple-agent@3.0.2`, `ctx.model` its brain's start value, its enrolment
+- the node `./agent` from `simple-agent@3.0.3`, `ctx.model` its brain's start value, its enrolment
   with the wish's `identity_entries` (two name parts and one core sentence) and their release
   `entry:name`, `entry:core` to the agent itself;
 - per consumer cell the ask to `./access` and the sealed answer back by its grant, the grants
